@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from . import main
 from .lib import average_user_embedding as prior_module
 from .lib import inflight
+from .lib.request_less_history import get_request_less_history_service
 from .main import (
     _es_connections_per_node,
     _is_deployed_environment,
@@ -204,7 +205,9 @@ def test_feed_request_duration_recorded_from_handler_marks(marks_start, fails, e
 
 def _stub_startup_services(monkeypatch) -> None:
     """Stub every lifespan dependency that would need cloud access."""
-    monkeypatch.setattr(main, "AsyncElasticsearch", MagicMock(return_value=AsyncMock()))
+    # Elasticsearch.options() is synchronous even on its async client.
+    es = MagicMock(close=AsyncMock())
+    monkeypatch.setattr(main, "AsyncElasticsearch", MagicMock(return_value=es))
     monkeypatch.setattr(main, "SlowQueryLoggingES", lambda es: es)
     metrics = MagicMock(shutdown=AsyncMock())
     monkeypatch.setattr(main, "MetricCollector", MagicMock(return_value=metrics))
@@ -222,16 +225,20 @@ def _stub_startup_services(monkeypatch) -> None:
         "FirestoreFeedCache",
     ):
         monkeypatch.setattr(main, name, MagicMock())
-    for name in ("PopularityCache", "FollowedUsersCache", "FirestoreUserHistoryCache"):
+    for name in (
+        "PopularityCache", "FollowedUsersCache", "FirestoreUserHistoryCache", "RequestLessHistoryService"
+    ):
         monkeypatch.setattr(main, name, MagicMock(return_value=MagicMock(drain=AsyncMock())))
     for name in ("close_http_client", "close_perspective_client", "stop_eventloop_monitor"):
         monkeypatch.setattr(main, name, AsyncMock())
+    monkeypatch.setattr(main.xrpc, "drain_background_tasks", AsyncMock())
     monkeypatch.setattr(main, "get_posthog_client", lambda: None)
 
 
 @pytest.mark.parametrize("configured", [False, True])
+@pytest.mark.parametrize("producer_timeout", [False, True])
 def test_lifespan_loads_prior_once_and_keeps_api_available_on_failure(
-    monkeypatch, tmp_path, configured
+    monkeypatch, tmp_path, configured, producer_timeout
 ):
     """Optional prior loading cannot take unrelated API routes offline."""
     from pathlib import Path
@@ -254,16 +261,45 @@ def test_lifespan_loads_prior_once_and_keeps_api_available_on_failure(
     load = MagicMock(wraps=prior_module._load_average_user_embedding)
     monkeypatch.setattr(prior_module, "_load_average_user_embedding", load)
     _stub_startup_services(monkeypatch)
+    shutdown_order = []
+    es = MagicMock(close=AsyncMock(side_effect=lambda: shutdown_order.append("es")))
+    monkeypatch.setattr(main, "AsyncElasticsearch", MagicMock(return_value=es))
+    history_service = MagicMock(
+        drain=AsyncMock(side_effect=lambda: shutdown_order.append("history"))
+    )
+    history_constructor = MagicMock(return_value=history_service)
+    monkeypatch.setattr(main, "RequestLessHistoryService", history_constructor)
+
+    async def drain_producers():
+        assert get_request_less_history_service() is history_service
+        shutdown_order.append("producers")
+        if producer_timeout:
+            raise TimeoutError
+
+    monkeypatch.setattr(main.xrpc, "drain_background_tasks", drain_producers)
+    db = MagicMock()
+    monkeypatch.setattr(main, "init_firestore_client", MagicMock(return_value=db))
+    db.close.side_effect = lambda: shutdown_order.append("firestore")
 
     local_app = FastAPI(lifespan=main.lifespan)
     local_app.include_router(main.health.router)
     with TestClient(local_app) as client:
         assert (prior_module.get_average_user_embedding() is not None) is configured
+        assert get_request_less_history_service() is history_service
+        assert local_app.state.request_less_history is history_service
+        es.options.assert_called_once_with(
+            max_retries=0,
+            retry_on_timeout=False,
+            request_timeout=main.HYDRATION_TIMEOUT_SECONDS,
+        )
+        history_constructor.assert_called_once_with(db, es.options.return_value)
         assert client.get("/health").status_code == 200
         assert client.get("/health").status_code == 200
         load.assert_called_once_with(str(uri))
 
     assert prior_module.get_average_user_embedding() is None
+    assert get_request_less_history_service() is None
+    assert shutdown_order == ["producers", "history", "es", "firestore"]
 
 
 def _api_routes(routes):
