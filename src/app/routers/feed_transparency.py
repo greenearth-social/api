@@ -23,6 +23,7 @@ from google.cloud.firestore import AsyncClient
 from ..documents import FeedPreferencesDocument, FeedSnapshotDocument, PipelineItemMeta
 from ..feeds import FEEDS, canonical_feed_name
 from ..lib.feed_cache import DEFAULT_TTL_SECONDS
+from ..lib.feed_settings_analytics import record_feed_settings_state
 from ..lib.firebase_auth import FirebaseUser
 from ..lib.firestore import (
     StaleFeedPreviewError,
@@ -344,7 +345,9 @@ async def record_settings_visit(
 ) -> None:
     """Idempotently record the user's first authenticated Settings visit."""
     db: AsyncClient = request.app.state.firestore
-    await mark_settings_visited(db, f"did:plc:{user_doc_id}")
+    user_did = f"did:plc:{user_doc_id}"
+    if await mark_settings_visited(db, user_did):
+        await record_feed_settings_state(db, user_did)
 
 
 @router.get(

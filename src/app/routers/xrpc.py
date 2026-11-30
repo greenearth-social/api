@@ -52,6 +52,7 @@ from ..lib.feed_cache import DEFAULT_TTL_SECONDS, FeedCache
 from ..lib.feed_context import FeedContextPayload, decode_feed_context, encode_feed_context
 from ..lib.feed_debug import FeedDebugRecorder
 from ..lib.feed_preferences import configured_controls, resolve_feed_preferences
+from ..lib.feed_settings_analytics import record_feed_settings_state
 from ..lib.firestore import (
     FEED_DEBUG_RETENTION_DAYS,
     claim_accepted_feed_slate,
@@ -1436,7 +1437,8 @@ async def _record_interactions(db, interactions: list[Interaction]) -> None:
 
     for did in post_seen_users:
         try:
-            await record_user_post_seen(db, did)
+            if await record_user_post_seen(db, did):
+                await record_feed_settings_state(db, did)
         except Exception:
             logger.exception("Failed to classify PostSeen activity for user '%s'", did)
 
