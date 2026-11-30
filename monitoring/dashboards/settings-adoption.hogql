@@ -10,6 +10,7 @@ WITH user_settings AS (
         )) AS opened_settings,
         max(if(
             event = 'feedSettingsState'
+            AND toString(properties.settings_state_version) = '2'
             AND toString(properties.has_saved_settings) IN ('true', '1'),
             1, 0
         )) AS saved_settings

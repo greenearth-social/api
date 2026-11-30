@@ -13,6 +13,8 @@ from .posthog_client import annotate_event_properties, get_posthog_client
 
 logger = logging.getLogger(__name__)
 
+SETTINGS_STATE_VERSION = 2
+
 
 def track_feed_settings_state(
     client: Posthog, user: UserDocument, observed_at: datetime
@@ -26,6 +28,7 @@ def track_feed_settings_state(
                 "presumed_pinned": user.presumed_pinned,
                 "settings_opened": user.settings_visited_at is not None,
                 "has_saved_settings": has_saved_feed_preferences(user),
+                "settings_state_version": SETTINGS_STATE_VERSION,
             }
         ),
         timestamp=observed_at,

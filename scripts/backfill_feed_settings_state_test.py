@@ -53,5 +53,6 @@ async def test_backfill_counts_real_pinned_users_without_recent_activity(execute
         assert capture["timestamp"] == observed_at
         assert capture["properties"]["settings_opened"] is True
         assert capture["properties"]["has_saved_settings"] is True
+        assert capture["properties"]["settings_state_version"] == 2
     else:
         client.capture.assert_not_called()

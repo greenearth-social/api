@@ -18,6 +18,9 @@ VISITED_AT = datetime(2026, 10, 1, tzinfo=UTC)
         ({}, False, False),
         ({"settings_visited_at": VISITED_AT}, True, False),
         ({"feed_preferences": {"random": FeedPreferencesDocument(freshness=5)}}, False, True),
+        ({"politics": 1.0}, False, False),
+        ({"social_radius": 2, "freshness": 2, "politics": 1.0}, False, False),
+        ({"feed_preferences": {"your-feed": FeedPreferencesDocument(politics=1.0)}}, False, True),
         ({"settings_visited_at": VISITED_AT, "social_radius": 4}, True, True),
         ({"feed_preferences": {"cold-start": FeedPreferencesDocument(freshness=1)}}, False, False),
     ],
@@ -42,6 +45,7 @@ async def test_reports_current_settings_for_presumed_pinned_users(
         "presumed_pinned": True,
         "settings_opened": opened,
         "has_saved_settings": saved,
+        "settings_state_version": feed_settings_analytics.SETTINGS_STATE_VERSION,
         "surface": EVENT_SURFACE,
         "schema_version": EVENT_SCHEMA_VERSION,
     }
