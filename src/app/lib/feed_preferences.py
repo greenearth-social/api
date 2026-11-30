@@ -91,6 +91,16 @@ def resolve_feed_preferences(
     return FeedPreferencesDocument.model_validate(values)
 
 
+def has_saved_feed_preferences(user: UserDocument) -> bool:
+    """Recognize public-feed entries and legacy settings that still affect a public feed."""
+    return any(
+        preference_source(feed_name) in user.feed_preferences
+        or resolve_feed_preferences(user, feed_name) != resolve_feed_preferences(None, feed_name)
+        for feed_name, feed in FEEDS.items()
+        if feed.public and feed.controls
+    )
+
+
 @overload
 def control_value(
     user: UserDocument | None,

@@ -1146,9 +1146,31 @@ class TestPostSeenClassification:
         db.transaction.return_value = transaction
 
         with patch("app.lib.firestore.async_transactional", side_effect=lambda func: func):
-            await record_user_post_seen(db, USER_DID, seen_at=seen_at)
+            assert await record_user_post_seen(db, USER_DID, seen_at=seen_at) is False
 
         transaction.set.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("existing", "newly_pinned"),
+        [
+            ({}, False),
+            ({"post_seen_days_utc": ["2026-09-19"]}, True),
+            ({"presumed_pinned": True, "post_seen_days_utc": ["2026-09-19"]}, False),
+        ],
+    )
+    async def test_record_post_seen_reports_only_the_pinning_transition(self, existing, newly_pinned):
+        seen_at = datetime(2026, 9, 20, 10, 0, tzinfo=UTC)
+        db = MagicMock()
+        ref = db.collection.return_value.document.return_value
+        ref.get = AsyncMock(return_value=_mock_doc_snapshot(True, existing))
+
+        with patch("app.lib.firestore.async_transactional", side_effect=lambda func: func):
+            assert await record_user_post_seen(db, USER_DID, seen_at=seen_at) is newly_pinned
+
+        transaction = db.transaction.return_value
+        expected_pinned = newly_pinned or existing.get("presumed_pinned", False)
+        assert transaction.set.call_args.args[1]["presumed_pinned"] is expected_pinned
 
     @pytest.mark.asyncio
     async def test_backfill_transaction_merges_with_live_values(self):
@@ -1199,7 +1221,9 @@ class TestSettingsVisit:
         db.transaction.return_value = transaction
 
         with patch("app.lib.firestore.async_transactional", side_effect=lambda func: func):
-            await mark_settings_visited(db, USER_DID, visited_at=visited_at + timedelta(days=1))
+            assert not await mark_settings_visited(
+                db, USER_DID, visited_at=visited_at + timedelta(days=1)
+            )
 
         transaction.set.assert_not_called()
 
@@ -1214,7 +1238,7 @@ class TestSettingsVisit:
         db.transaction.return_value = transaction
 
         with patch("app.lib.firestore.async_transactional", side_effect=lambda func: func):
-            await mark_settings_visited(db, USER_DID, visited_at=visited_at)
+            assert await mark_settings_visited(db, USER_DID, visited_at=visited_at)
 
         written = transaction.set.call_args.args[1]
         assert written["settings_visited_at"] == visited_at

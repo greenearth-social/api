@@ -3794,7 +3794,8 @@ class TestSendInteractions:
         assert rec.call_count == 2
 
     @pytest.mark.asyncio
-    async def test_seen_event_records_seen_posts(self):
+    @pytest.mark.parametrize("newly_pinned", [False, True])
+    async def test_seen_event_records_seen_posts(self, newly_pinned):
         from app.routers.xrpc import Interaction, _record_interactions
 
         seen = "app.bsky.feed.defs#interactionSeen"
@@ -3806,7 +3807,8 @@ class TestSendInteractions:
         with (
             patch("app.routers.xrpc.record_interaction", new_callable=AsyncMock),
             patch("app.routers.xrpc.record_seen_posts", new_callable=AsyncMock) as seen_rec,
-            patch("app.routers.xrpc.record_user_post_seen", new_callable=AsyncMock) as classify,
+            patch("app.routers.xrpc.record_user_post_seen", return_value=newly_pinned) as classify,
+            patch("app.routers.xrpc.record_feed_settings_state") as track,
         ):
             await _record_interactions(db, interactions)
 
@@ -3814,6 +3816,10 @@ class TestSendInteractions:
             db, "did:plc:u", ["at://post/1", "at://post/2"], load_test=False
         )
         classify.assert_awaited_once_with(db, "did:plc:u")
+        if newly_pinned:
+            track.assert_awaited_once_with(db, "did:plc:u")
+        else:
+            track.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_non_seen_events_do_not_record_seen_posts(self):

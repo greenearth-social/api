@@ -1,0 +1,51 @@
+-- All-time cohort. Omit dashboard filters so the date picker cannot shrink it.
+WITH user_settings AS (
+    SELECT
+        distinct_id,
+        max(if(event = 'feedSettingsState', 1, 0)) AS observed_as_pinned,
+        max(if(
+            event = 'settingsViewed'
+            OR toString(properties.settings_opened) IN ('true', '1'),
+            1, 0
+        )) AS opened_settings,
+        max(if(
+            event = 'feedSettingsState'
+            AND toString(properties.has_saved_settings) IN ('true', '1'),
+            1, 0
+        )) AS saved_settings
+    FROM events
+    WHERE distinct_id LIKE 'did:%'
+        AND (
+            (
+                event = 'feedSettingsState'
+                AND properties.surface = 'greenearth_api'
+                AND toString(properties.presumed_pinned) IN ('true', '1')
+            )
+            OR (
+                event = 'settingsViewed'
+                AND properties.surface = 'greenearth_web'
+                AND properties.environment = 'production'
+            )
+        )
+    GROUP BY distinct_id
+), totals AS (
+    SELECT
+        count() AS cohort_size,
+        countIf(opened_settings = 1) AS opened_users,
+        countIf(saved_settings = 1) AS saved_users
+    FROM user_settings
+    WHERE observed_as_pinned = 1
+    HAVING count() > 0
+)
+SELECT
+    tupleElement(measure, 2) AS "Measure",
+    tupleElement(measure, 3) AS "Users",
+    if(tupleElement(measure, 1) = 0, NULL,
+        tupleElement(measure, 3) / nullIf(cohort_size, 0)) AS "Share of cohort"
+FROM totals
+ARRAY JOIN [
+    (0, 'Presumed-pinned users', cohort_size),
+    (1, 'Opened Settings', opened_users),
+    (2, 'Saved settings', saved_users)
+] AS measure
+ORDER BY tupleElement(measure, 1)

@@ -1707,6 +1707,33 @@ number of posts actually served. Requests that never reach the session record �
 logged-out callers, load-test traffic, and the AppView's one-item reachability
 check — emit no `feedLoaded` at all, so the distribution reflects real loads.
 
+### Settings adoption
+
+`feedSettingsState` records `presumed_pinned`, `settings_opened`, and
+`has_saved_settings` for real users in the presumed-pinned cohort. The API
+captures it after classification, a first authenticated Settings visit, or a
+preference save. A saved public-feed entry counts even when its values match
+the defaults. Legacy preferences count when they affect a public feed.
+
+After deploying the API, run the backfill against the matching Firestore
+database and PostHog project. The first command counts the cohort. The second
+requires the project's capture key in `GE_POSTHOG_API_KEY` and seeds the cohort.
+
+```bash
+GE_FIRESTORE_PROJECT=greenearth-471522 GE_FIRESTORE_DATABASE=greenearth-prod \
+  pipenv run python scripts/backfill_feed_settings_state.py
+GE_FIRESTORE_PROJECT=greenearth-471522 GE_FIRESTORE_DATABASE=greenearth-prod \
+  pipenv run python scripts/backfill_feed_settings_state.py --execute
+```
+
+Run the [Settings adoption query](monitoring/dashboards/settings-adoption.hogql)
+in PostHog and reconcile its presumed-pinned count with the Firestore backfill
+count, allowing for users classified after the scan. Save it as the Settings
+adoption SQL insight on the [production dashboard](https://us.posthog.com/project/509275/dashboard/1942861).
+The query counts each DID once across live and backfilled events, includes
+historical production web Settings opens, and reports lifetime shares. Format
+the `Share of cohort` column as a percentage with one decimal place in PostHog.
+
 ### User identity
 
 `distinct_id` is the user's `did:plc:…` on both surfaces (the frontend's Firebase

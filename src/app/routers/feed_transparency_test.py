@@ -19,6 +19,7 @@ from ..documents import (
     ModelScoreMeta,
     PipelineItemMeta,
     PoliticsAdjustmentMeta,
+    UserDocument,
 )
 from ..lib.firestore import StaleFeedPreviewError
 from ..main import app
@@ -48,13 +49,21 @@ def client(block_statuses) -> Generator[TestClient]:
     app.dependency_overrides.pop(verify_firebase_auth, None)
 
 
-@patch("app.routers.feed_transparency.mark_settings_visited", new_callable=AsyncMock)
-def test_settings_visit_is_authenticated_and_idempotent_at_the_api_boundary(mock_mark, client):
-    response = client.post("/api/feeds/settings-visit")
+def test_settings_visit_is_authenticated_and_only_tracks_the_first_visit(client):
+    with (
+        patch(
+            "app.routers.feed_transparency.mark_settings_visited", side_effect=[True, False]
+        ) as mark,
+        patch("app.routers.feed_transparency.record_feed_settings_state") as track,
+    ):
+        for _ in range(2):
+            response = client.post("/api/feeds/settings-visit")
+            assert response.status_code == 204
+            assert response.content == b""
 
-    assert response.status_code == 204
-    assert response.content == b""
-    mock_mark.assert_awaited_once_with(app.state.firestore, "did:plc:test-user")
+    assert mark.await_count == 2
+    mark.assert_awaited_with(app.state.firestore, "did:plc:test-user")
+    track.assert_awaited_once_with(app.state.firestore, "did:plc:test-user")
 
 
 # ---------------------------------------------------------------------------
@@ -1490,17 +1499,35 @@ def test_get_preferences_returns_stored_value(mock_get_user, client):
 
 @patch("app.lib.user_preferences.delete_most_recent_seen_bucket")
 @patch("app.lib.user_preferences.patch_user_feed_preferences")
-def test_patch_preferences_updates_only_selected_feed(mock_patch_prefs, mock_delete_seen, client):
-    from ..documents import FeedPreferencesDocument
-
+@pytest.mark.parametrize("presumed_pinned", [False, True])
+def test_patch_preferences_updates_only_selected_feed(
+    mock_patch_prefs, mock_delete_seen, client, presumed_pinned
+):
     mock_patch_prefs.return_value = FeedPreferencesDocument(
         freshness=4,
         purpose=0.65,
     )
-    response = client.patch(
-        "/api/feeds/preferences/best-of-friends",
-        json={"freshness": 4},
-    )
+    analytics = MagicMock()
+
+    async def read_saved_user(_db, user_did):
+        mock_patch_prefs.assert_awaited_once()
+        return UserDocument(
+            user_did=user_did,
+            presumed_pinned=presumed_pinned,
+            feed_preferences={"best-of-friends": mock_patch_prefs.return_value},
+        )
+
+    with (
+        patch("app.lib.feed_settings_analytics.get_user", side_effect=read_saved_user),
+        patch("app.lib.feed_settings_analytics.get_posthog_client", return_value=analytics),
+    ):
+        response = client.patch("/api/feeds/preferences/best-of-friends", json={"freshness": 4})
+
+    if presumed_pinned:
+        assert analytics.capture.call_args.kwargs["properties"]["has_saved_settings"] is True
+    else:
+        analytics.capture.assert_not_called()
+
     assert response.status_code == 200
     assert response.json() == {"freshness": 4, "purpose": 0.65}
     args = mock_patch_prefs.await_args.args
