@@ -1650,7 +1650,8 @@ Keep the boolean flag disabled initially and enable it for a small cohort by
 user DID. A missing flag or failed flag lookup leaves the positive ranking path
 unchanged. Disabling the flag stops requestLess reads and the second inference
 pass; setting `REQUEST_LESS_COEFFICIENT` in `rankers/heavy_ranker.py` to zero also
-skips flag evaluation. Logged-out, probe, and load-test traffic skip this path.
+skips flag evaluation. Logged-out traffic skips this path; probe and load-test
+traffic follow the same flag gating as ordinary requests.
 Feedback recording and ingestion-triggered hydration remain enabled regardless
 of the ranking flag. Flag changes affect newly generated rankings, not cached
 feed responses.
@@ -1662,7 +1663,7 @@ default 2.5-second ranker timeout), measured from the start of prediction.
 Failures or missed deadlines leave the positive scores intact.
 
 `rank.request_less.outcome_count` records one outcome per heavy-ranker call:
-`disabled`, `flag_off`, `no_features`, `applied`, `timeout`, `error`,
+`disabled`, `flag_off`, `missing_features`, `applied`, `timeout`, `error`,
 `invalid_output`, or `cancelled`. `rank.request_less.duration_ms` measures the
 optional path when it starts. Both use the existing metric collector and
 inherited endpoint/traffic labels; inference and hydration metrics remain in
