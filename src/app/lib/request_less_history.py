@@ -36,7 +36,7 @@ from .request_cache import request_cache_scope
 from .user_history_cache import (
     USER_HISTORY_CACHE_BACKGROUND_TIMEOUT_SECONDS,
     USER_HISTORY_CACHE_READ_TIMEOUT_SECONDS,
-    USER_HISTORY_LIMIT,
+    USER_HISTORY_MODEL_LIMIT,
 )
 
 logger = logging.getLogger(__name__)
@@ -112,7 +112,7 @@ class _StoredItem(BaseModel):
 class _StoredHistory(BaseModel):
     """One user's Firestore document, containing their latest distinct URIs.
 
-    Recording prunes all entries to USER_HISTORY_LIMIT, including pending and
+    Recording prunes all entries to USER_HISTORY_MODEL_LIMIT, including pending and
     exhausted entries. Version fields identify the schema and embedding model;
     successful features remain stored until the entry is evicted.
     """
@@ -248,7 +248,7 @@ class RequestLessHistoryService:
             history.items = sorted(
                 by_uri.values(), key=lambda item: (item.received_at, item.at_uri),
                 reverse=True,
-            )[:USER_HISTORY_LIMIT]
+            )[:USER_HISTORY_MODEL_LIMIT]
             transaction.set(ref, history.model_dump())
 
         await self._run_transaction(merge)

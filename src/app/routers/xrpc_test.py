@@ -3976,6 +3976,7 @@ class TestSendInteractions:
             "did:plc:first", "did:plc:second",
         ]
 
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("newly_pinned", [False, True])
     async def test_seen_event_records_seen_posts(self, newly_pinned):
         from app.routers.xrpc import Interaction, _record_interactions

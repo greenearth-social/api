@@ -165,7 +165,7 @@ async def test_record_keeps_only_newest_bounded_history_including_pending_items(
     store, monkeypatch, clock
 ):
     service = _service(store, monkeypatch)
-    count = history_module.USER_HISTORY_LIMIT + 3
+    count = history_module.USER_HISTORY_MODEL_LIMIT + 3
     await _record(
         service,
         USER,
@@ -174,7 +174,7 @@ async def test_record_keeps_only_newest_bounded_history_including_pending_items(
 
     history = await service.retrieve(USER)
 
-    assert len(history.items) == history_module.USER_HISTORY_LIMIT
+    assert len(history.items) == history_module.USER_HISTORY_MODEL_LIMIT
     assert [item.at_uri for item in history.items] == [
         f"at://post/{index}" for index in range(count - 1, 2, -1)
     ]
@@ -307,7 +307,7 @@ async def test_completion_does_not_resurrect_pruned_history(store, monkeypatch, 
         USER,
         {
             f"at://post/{index}": NOW + timedelta(seconds=index + 1)
-            for index in range(history_module.USER_HISTORY_LIMIT)
+            for index in range(history_module.USER_HISTORY_MODEL_LIMIT)
         },
     )
 
@@ -325,7 +325,7 @@ async def test_old_attempt_cannot_match_a_pruned_then_recreated_uri(store, monke
         USER,
         {
             f"at://post/{index}": NOW + timedelta(seconds=index + 1)
-            for index in range(history_module.USER_HISTORY_LIMIT)
+            for index in range(history_module.USER_HISTORY_MODEL_LIMIT)
         },
     )
     await _record(service, USER, {URI: NOW + timedelta(hours=1)})
@@ -842,7 +842,7 @@ async def test_eviction_during_last_attempt_suppresses_failure_and_exhaustion_me
             USER,
             {
                 f"at://post/{index}": clock[0] + timedelta(seconds=index)
-                for index in range(history_module.USER_HISTORY_LIMIT)
+                for index in range(history_module.USER_HISTORY_MODEL_LIMIT)
             },
         )
         if outcome == "exception":
@@ -1133,7 +1133,7 @@ async def test_concurrent_record_merges_keep_latest_receipts_and_prune_the_combi
 ):
     first = _service(store, monkeypatch)
     second = _service(store, monkeypatch)
-    limit = history_module.USER_HISTORY_LIMIT
+    limit = history_module.USER_HISTORY_MODEL_LIMIT
     first_batch = {f"at://post/{index}": NOW + timedelta(seconds=index) for index in range(limit)}
     second_batch = {
         f"at://post/{index}": NOW + timedelta(seconds=index) for index in range(limit, limit * 2)
