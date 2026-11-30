@@ -119,7 +119,8 @@ def ranking_surfaces(monkeypatch):
                     UserHistoryItem(
                         "at://history/liked", NOW.isoformat(), [1.0, 0.0], "did:plc:liked", 3
                     ),
-                ]
+                ],
+                raw_like_count=1,
             )
         ),
     )

@@ -36,9 +36,12 @@ def inference(monkeypatch):
     monkeypatch.setattr(
         heavy_module,
         "fetch_user_history_features",
-        AsyncMock(return_value=UserHistory([
-            UserHistoryItem("at://liked", RECEIVED_AT.isoformat(), VECTOR, POSITIVE_AUTHOR, 5),
-        ])),
+        AsyncMock(return_value=UserHistory(
+            [
+                UserHistoryItem("at://liked", RECEIVED_AT.isoformat(), VECTOR, POSITIVE_AUTHOR, 5),
+            ],
+            raw_like_count=1
+        )),
     )
 
     async def predict(_embeddings, authors, *_args, **_kwargs):

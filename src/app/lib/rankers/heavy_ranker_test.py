@@ -602,7 +602,8 @@ def request_less_setup(monkeypatch):
             return_value=UserHistory(
                 [
                     UserHistoryItem("at://liked/a", _time(1), [1.0, 0.0], "did:plc:liked", 9),
-                ]
+                ],
+                raw_like_count=1,
             )
         ),
         candidates_fetch=AsyncMock(
