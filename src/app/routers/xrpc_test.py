@@ -7037,8 +7037,10 @@ def feed_session(monkeypatch):
     db = AsyncMock()
     cache = AsyncMock(spec=FeedCache)
     cache.retrieve_document.return_value = None
-    monkeypatch.setattr(app.state, "firestore", db, raising=False)
-    monkeypatch.setattr(app.state, "feed_cache", cache, raising=False)
+    # Patch State's backing dict: monkeypatch.setattr can't see State's attributes
+    # and deletes them on undo instead of restoring them (pytest >= 9.2).
+    monkeypatch.setitem(app.state._state, "firestore", db)
+    monkeypatch.setitem(app.state._state, "feed_cache", cache)
     request = Request({"type": "http", "app": app, "headers": []})
     now = datetime.now(UTC)
     snapshot = FeedSnapshotDocument(

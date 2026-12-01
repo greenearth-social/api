@@ -322,7 +322,7 @@ def test_fit_quota_failure_is_503(mock_fit, mock_add, client, quota, metrics, fa
 
 @patch("app.routers.llm_query_vectors.fit_query_vector", new_callable=AsyncMock)
 def test_fit_without_firestore_does_not_reserve(mock_fit, client, quota, metrics, monkeypatch):
-    monkeypatch.setattr(app.state, "firestore", None)
+    monkeypatch.setitem(app.state._state, "firestore", None)
 
     response = client.post(PATH, json={"prompt": "science"})
 
@@ -336,7 +336,7 @@ def test_fit_without_firestore_does_not_reserve(mock_fit, client, quota, metrics
 
 
 def test_fit_validates_prompt_before_firestore_availability(client, quota, metrics, monkeypatch):
-    monkeypatch.setattr(app.state, "firestore", None)
+    monkeypatch.setitem(app.state._state, "firestore", None)
 
     response = client.post(PATH, json={"prompt": "   "})
 
@@ -543,7 +543,7 @@ def test_remove_requires_feature_access(mock_remove, _flag, client):
 
 @patch("app.routers.llm_query_vectors.remove_llm_prompt", new_callable=AsyncMock)
 def test_remove_requires_firestore(mock_remove, client, monkeypatch):
-    monkeypatch.setattr(app.state, "firestore", None)
+    monkeypatch.setitem(app.state._state, "firestore", None)
     assert client.delete(CURRENT_PATH, params={"prompt_key": "v1"}).status_code == 503
     mock_remove.assert_not_awaited()
 

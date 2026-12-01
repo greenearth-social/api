@@ -36,7 +36,7 @@ def key_lookup(key_doc, monkeypatch):
 def client(key_lookup, monkeypatch):
     db = MagicMock()
     db.collection.return_value.document.return_value = AsyncMock()
-    monkeypatch.setattr(app.state, "firestore", db, raising=False)
+    monkeypatch.setitem(app.state._state, "firestore", db)
     # Exercise the registered service routes and real scope/authentication checks.
     # Removing the global Firebase override proves an API key alone is sufficient.
     previous_auth = app.dependency_overrides.pop(verify_firebase_auth, None)
