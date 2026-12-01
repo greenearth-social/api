@@ -1,14 +1,26 @@
 """Service preference endpoints use explicit user selection and scoped API keys."""
 
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
 
-from ..documents import ApiKeyDocument, FeedPreferencesDocument, UserDocument
+from ..documents import (
+    ApiKeyDocument,
+    FeedCacheDocument,
+    FeedPreferencesDocument,
+    UserDocument,
+)
 from ..lib.api_keys import generate_key
 from ..lib.firebase_auth import verify_firebase_auth
 from ..main import app
+from ..models_feed_transparency import (
+    AcceptedFeedPreviewResponse,
+    FeedDetailResponse,
+    FeedListResponse,
+    FeedPreviewResponse,
+)
 
 USER_DID = "did:plc:target-user"
 PREFERENCES_URL = f"/users/{USER_DID}/feeds/preferences"
@@ -47,6 +59,10 @@ def client(key_lookup, monkeypatch):
         app.dependency_overrides.pop(verify_firebase_auth, None)
 
 
+NOW = datetime(2026, 12, 1, tzinfo=UTC)
+DETAIL = FeedDetailResponse(request_id="req-1", generated_at=NOW, items=[])
+
+
 @pytest.fixture
 def preferences_io(monkeypatch):
     io = MagicMock()
@@ -56,6 +72,30 @@ def preferences_io(monkeypatch):
     monkeypatch.setattr("app.lib.user_preferences.get_user", io.read)
     monkeypatch.setattr("app.lib.user_preferences.patch_user_feed_preferences", io.save)
     monkeypatch.setattr("app.lib.user_preferences.delete_most_recent_seen_bucket", io.clear_seen)
+    # The preview and history routes share their implementation with the
+    # Firebase routes; here only that they're reached, and for whom, matters.
+    io.list_feeds = AsyncMock(return_value=FeedListResponse(feeds=[]))
+    io.feed_detail = AsyncMock(return_value=DETAIL)
+    io.create_preview = AsyncMock(
+        return_value=FeedPreviewResponse(
+            request_id="preview-1",
+            feed_name="your-feed",
+            generated_at=NOW,
+            expires_at=NOW + timedelta(minutes=10),
+        )
+    )
+    io.get_preview = AsyncMock(return_value=DETAIL)
+    io.accept_preview = AsyncMock(
+        return_value=AcceptedFeedPreviewResponse(
+            request_id="preview-1", preferences={"freshness": 4}
+        )
+    )
+    routes = "app.routers.user_preferences"
+    monkeypatch.setattr(f"{routes}.list_feeds_for_user", io.list_feeds)
+    monkeypatch.setattr(f"{routes}.get_feed_detail_for_user", io.feed_detail)
+    monkeypatch.setattr(f"{routes}.create_preview_for_user", io.create_preview)
+    monkeypatch.setattr(f"{routes}.get_preview_for_user", io.get_preview)
+    monkeypatch.setattr(f"{routes}.accept_preview_for_user", io.accept_preview)
     return io
 
 
@@ -73,8 +113,21 @@ def scoped_headers(key_doc, key_credentials):
             "url": f"{PREFERENCES_URL}/your-feed",
             "json": {"freshness": 4},
         },
+        {"method": "GET", "url": f"/users/{USER_DID}/feeds"},
+        {"method": "GET", "url": f"/users/{USER_DID}/feeds/loads/req-1"},
+        {
+            "method": "POST",
+            "url": f"/users/{USER_DID}/feeds/your-feed/preview",
+            "json": {"freshness": 4},
+        },
+        {"method": "GET", "url": f"/users/{USER_DID}/feeds/previews/preview-1"},
+        {
+            "method": "POST",
+            "url": f"/users/{USER_DID}/feeds/your-feed/previews/preview-1/accept",
+            "json": {"preferences": {"freshness": 4}, "displayed_item_uris": []},
+        },
     ],
-    ids=["read", "write"],
+    ids=["read", "write", "list-loads", "load", "preview", "get-preview", "accept-preview"],
 )
 def preference_request(request):
     return request.param
@@ -106,15 +159,18 @@ def test_rejects_missing_or_invalid_key(
 @pytest.mark.parametrize("is_admin", [False, True])
 @pytest.mark.parametrize("additional_scopes", [[], ["other-scope"]])
 def test_requires_explicit_user_config_scope(
-    client, key_credentials, key_doc, preferences_io, preference_request, is_admin,
+    client,
+    key_credentials,
+    key_doc,
+    preferences_io,
+    preference_request,
+    is_admin,
     additional_scopes,
 ):
     key_doc.is_admin = is_admin
     key_doc.scopes.extend(additional_scopes)
 
-    response = client.request(
-        **preference_request, headers={"X-API-Key": key_credentials[1]}
-    )
+    response = client.request(**preference_request, headers={"X-API-Key": key_credentials[1]})
 
     assert response.status_code == 403
     assert response.json() == {"detail": "API key missing required scope: user-config"}
@@ -200,9 +256,7 @@ def test_failed_save_does_not_clear_seen_history(client, scoped_headers, prefere
     preferences_io.save.side_effect = RuntimeError("save unavailable")
 
     with pytest.raises(RuntimeError, match="save unavailable"):
-        client.patch(
-            f"{PREFERENCES_URL}/your-feed", headers=scoped_headers, json={"freshness": 4}
-        )
+        client.patch(f"{PREFERENCES_URL}/your-feed", headers=scoped_headers, json={"freshness": 4})
 
     preferences_io.clear_seen.assert_not_awaited()
 
@@ -227,9 +281,7 @@ def test_failed_save_does_not_clear_seen_history(client, scoped_headers, prefere
 def test_patch_validation_matches_firebase_endpoint(
     client, scoped_headers, preferences_io, feed_name, body, status_code
 ):
-    response = client.patch(
-        f"{PREFERENCES_URL}/{feed_name}", headers=scoped_headers, json=body
-    )
+    response = client.patch(f"{PREFERENCES_URL}/{feed_name}", headers=scoped_headers, json=body)
     app.dependency_overrides[verify_firebase_auth] = lambda: "target-user"
     firebase_response = client.patch(f"/api/feeds/preferences/{feed_name}", json=body)
 
@@ -252,3 +304,113 @@ def test_rejects_invalid_target_did(
 
     assert response.status_code == 422
     assert preferences_io.mock_calls == []
+
+
+def test_list_and_load_detail_are_for_the_target_user(client, scoped_headers, preferences_io):
+    listed = client.get(f"/users/{USER_DID}/feeds", headers=scoped_headers)
+    detail = client.get(f"/users/{USER_DID}/feeds/loads/req-1", headers=scoped_headers)
+
+    assert listed.status_code == 200
+    assert listed.json() == {"feeds": []}
+    preferences_io.list_feeds.assert_awaited_once_with(app.state.firestore, USER_DID)
+    assert detail.status_code == 200
+    assert detail.json()["request_id"] == "req-1"
+    assert detail.headers["Cache-Control"] == "private, no-store"
+    preferences_io.feed_detail.assert_awaited_once_with(app.state.firestore, USER_DID, "req-1")
+
+
+def test_preview_routes_are_for_the_target_user(client, scoped_headers, preferences_io):
+    created = client.post(
+        f"/users/{USER_DID}/feeds/your-feed/preview",
+        headers=scoped_headers,
+        json={"freshness": 4},
+    )
+    fetched = client.get(f"/users/{USER_DID}/feeds/previews/preview-1", headers=scoped_headers)
+    accepted = client.post(
+        f"/users/{USER_DID}/feeds/your-feed/previews/preview-1/accept",
+        headers=scoped_headers,
+        json={"preferences": {"freshness": 4}, "displayed_item_uris": ["at://a/b/c"]},
+    )
+
+    assert created.status_code == 200
+    assert created.json()["request_id"] == "preview-1"
+    assert preferences_io.create_preview.await_args.args[1:3] == (USER_DID, "your-feed")
+    assert fetched.status_code == 200
+    assert fetched.headers["Cache-Control"] == "private, no-store"
+    assert preferences_io.get_preview.await_args.args[1:] == (USER_DID, "preview-1")
+    assert accepted.status_code == 200
+    assert accepted.json()["preferences"] == {"freshness": 4}
+    args = preferences_io.accept_preview.await_args.args
+    assert args[1:4] == (USER_DID, "your-feed", "preview-1")
+    assert args[4].displayed_item_uris == ["at://a/b/c"]
+
+
+def _preview_cache(user_did: str, *, api_key_id: str | None = None) -> MagicMock:
+    cache = MagicMock()
+    cache.retrieve_document = AsyncMock(
+        return_value=FeedCacheDocument(
+            items=["at://did:plc:author/app.bsky.feed.post/1"],
+            expires_at=NOW + timedelta(minutes=10),
+            mode="preview",
+            user_did=user_did,
+            feed_name="your-feed",
+            generated_at=NOW,
+            api_key_id=api_key_id,
+        )
+    )
+    return cache
+
+
+@pytest.mark.parametrize(
+    ("owner", "api_key_id"),
+    [("did:plc:someone-else", None), (USER_DID, "slate-partner-key")],
+    ids=["another-user", "slate-api-preview"],
+)
+def test_service_cannot_read_previews_it_does_not_own(
+    client, scoped_headers, monkeypatch, owner, api_key_id
+):
+    monkeypatch.setitem(
+        app.state._state, "feed_cache", _preview_cache(owner, api_key_id=api_key_id)
+    )
+
+    response = client.get(f"/users/{USER_DID}/feeds/previews/preview-1", headers=scoped_headers)
+
+    assert response.status_code == 404
+
+
+def test_service_reads_the_target_users_preview(client, scoped_headers, monkeypatch):
+    monkeypatch.setitem(app.state._state, "feed_cache", _preview_cache(USER_DID))
+    hydrate = AsyncMock(return_value=DETAIL)
+    monkeypatch.setattr("app.routers.feed_transparency._hydrate_snapshot", hydrate)
+
+    response = client.get(f"/users/{USER_DID}/feeds/previews/preview-1", headers=scoped_headers)
+
+    assert response.status_code == 200
+    assert hydrate.await_args.args[2] == USER_DID
+
+
+@pytest.mark.parametrize(
+    ("feed_name", "body", "status_code"),
+    [
+        ("nope", {"freshness": 2}, 404),
+        ("cold-start", {"freshness": 2}, 404),
+        ("your-feed", {"freshness": None}, 422),
+        ("random", {"purpose": 0.8}, 422),
+    ],
+)
+def test_preview_validation_matches_firebase_endpoint(
+    client, scoped_headers, monkeypatch, feed_name, body, status_code
+):
+    generate = AsyncMock()
+    monkeypatch.setattr("app.routers.feed_transparency.generate_feed_preview", generate)
+
+    response = client.post(
+        f"/users/{USER_DID}/feeds/{feed_name}/preview", headers=scoped_headers, json=body
+    )
+    app.dependency_overrides[verify_firebase_auth] = lambda: "target-user"
+    firebase_response = client.post(f"/api/feeds/{feed_name}/preview", json=body)
+
+    assert response.status_code == status_code
+    assert firebase_response.status_code == status_code
+    assert response.json() == firebase_response.json()
+    generate.assert_not_awaited()
