@@ -486,7 +486,9 @@ def test_request_less_heavy_ranker_requires_boolean_true(value):
     assert request_less_heavy_ranker_enabled(client, USER_DID) is (value is True)
 
     client.evaluate_flags.assert_called_once_with(
-        USER_DID, flag_keys=[REQUEST_LESS_HEAVY_RANKER_FLAG]
+        USER_DID,
+        flag_keys=[REQUEST_LESS_HEAVY_RANKER_FLAG],
+        person_properties={"is_internal": False},
     )
     flags.get_flag.assert_called_once_with("request-less-heavy-ranker")
 
