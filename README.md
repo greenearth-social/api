@@ -1761,6 +1761,24 @@ already has. `feedLoaded` takes the handle from the live PLC resolution;
 interaction events read it from the Firestore user doc that the same request
 already wrote, avoiding an extra directory round-trip on a background path.
 
+## Querying Production Metrics
+
+`scripts/query_metrics.py` summarizes one api metric from Cloud Monitoring over a window. It prints n, mean and
+bucket-bound percentiles (or a counter's sum) per label group. It's handy after a deploy and for sizing
+performance work.
+
+```bash
+pipenv run python scripts/query_metrics.py feed.request.duration_ms \
+    --by surface page --where 'metric.labels.traffic="real"'
+pipenv run python scripts/query_metrics.py firestore.op.duration_ms --env stage --hours 2 --by op
+```
+
+`scripts/repeat_loads.py` compares each user's back-to-back feed sessions in Firestore (read-only): the gap
+between them, and how many top-30 posts they share. It scans every `feed_activity` document to find active
+users (~1.4M in prod, about $0.80 of reads), so don't run it routinely.
+
+Both need `gcloud` credentials with read access to the project.
+
 ## Elasticsearch Query Profiling
 
 The API logs any ES query that exceeds `GE_SLOW_ES_THRESHOLD_MS` (default 500 ms) to Cloud Run as a
