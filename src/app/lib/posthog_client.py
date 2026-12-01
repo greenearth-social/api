@@ -14,6 +14,8 @@ PostHog events emitted:
                      the Bluesky app asks for a different number of posts.
   <interaction>    — behavioural events forwarded from sendInteractions
                      e.g. interactionLike, clickthroughItem, requestMore
+  feedSettingsState — observed Settings state for a presumed-pinned user,
+                      captured on classification, Settings visits, and saves.
   redirectClicked  — UTM click counting. Keyed on the ``redirect_service``
                      pseudo-user rather than a real DID: the click happens
                      before we know who it was.
@@ -51,6 +53,7 @@ from datetime import datetime
 from posthog import Posthog
 from posthog.feature_flag_evaluations import FeatureFlagEvaluations
 
+from .internal_users import is_internal
 from .request_context import get_endpoint
 
 logger = logging.getLogger(__name__)
@@ -85,8 +88,8 @@ def annotate_event_properties(properties: dict) -> dict:
     return annotated
 
 
-def user_identity_properties(username: str | None) -> dict:
-    """Return the properties that carry the user's handle on an event.
+def user_identity_properties(user_did: str, username: str | None) -> dict:
+    """Return the properties that identify the user on an event.
 
     ``distinct_id`` stays the DID — it is Bluesky's stable identifier and
     survives a rename, so keying on the handle would fork a person every time
@@ -96,12 +99,19 @@ def user_identity_properties(username: str | None) -> dict:
     break down by handle without joining to the person.
 
     ``username`` may be ``None`` when the handle couldn't be resolved, in which
-    case nothing is returned — writing a null would erase a handle PostHog
+    case the handle is left out — writing a null would erase a handle PostHog
     already has over what is usually a transient directory failure.
+
+    ``is_internal`` is always set on the person, from ``internal_users.json``.
+    Flag evaluation sends it too, but only as an input, which PostHog does not
+    store; setting it here is what makes it a person property that flag
+    conditions and insights can select.
     """
+    person: dict[str, object] = {"is_internal": is_internal(user_did)}
     if username is None:
-        return {}
-    return {"$set": {"username": username}, "user_handle": username}
+        return {"$set": person}
+    person["username"] = username
+    return {"$set": person, "user_handle": username}
 
 
 def set_posthog_client(client: Posthog | None) -> None:
@@ -113,7 +123,18 @@ def get_posthog_client() -> Posthog | None:
     return _posthog_client
 
 
-def init_posthog_client(api_key: str, host: str) -> Posthog:
+def init_posthog_client(api_key: str, host: str, *, secret_key: str | None = None) -> Posthog:
+    """Build the PostHog client.
+
+    With *secret_key* (the project's secret API key, read access to feature
+    flags), the SDK polls flag definitions every 30 s and evaluates flags in
+    process. Without it, every ``evaluate_flags`` call is a ``/flags`` request,
+    which sits on the feed request path. Flags that cannot be evaluated
+    locally (for example, ones that need person properties we do not send) still
+    fall back to a remote call, so local evaluation never changes a result.
+    """
+    if secret_key:
+        return Posthog(project_api_key=api_key, host=host, secret_key=secret_key)
     return Posthog(project_api_key=api_key, host=host)
 
 
@@ -147,7 +168,7 @@ def track_session(
         "feed_name": feed_name,
         "requested_limit": requested_limit,
         "has_cursor": has_cursor,
-        **user_identity_properties(username),
+        **user_identity_properties(user_did, username),
     }
     client.capture(
         distinct_id=user_did,
@@ -235,7 +256,7 @@ def track_interaction(
     }
     if item_uri:
         properties["item_uri"] = item_uri
-    properties.update(user_identity_properties(username))
+    properties.update(user_identity_properties(user_did, username))
     client.capture(
         distinct_id=user_did,
         event=event,
@@ -265,7 +286,13 @@ def evaluate_feature_flags(
     user_did: str,
     flag_keys: list[str],
 ) -> FeatureFlagEvaluations | None:
-    """Evaluate flags once; callers default to False when no snapshot is available."""
+    """Evaluate flags once; callers default to False when no snapshot is available.
+
+    ``is_internal`` (from ``app/internal_users.json``) is sent as a person
+    property, so flags can target the team with a condition the SDK evaluates
+    locally. A flag the SDK cannot evaluate locally falls back to PostHog, which
+    sees the same property.
+    """
     if client is None:
         return None
     try:
@@ -273,6 +300,7 @@ def evaluate_feature_flags(
         return client.evaluate_flags(
             user_did,
             flag_keys=flag_keys,
+            person_properties={"is_internal": is_internal(user_did)},
         )
     except Exception:
         logger.warning("PostHog feature flag evaluation failed for %s", user_did)

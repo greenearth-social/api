@@ -149,7 +149,7 @@ async def backfill_users(
                 # `or None` so a stored user with no handle omits the identity
                 # properties entirely rather than backfilling an empty string
                 # over a handle PostHog may already have.
-                identity = user_identity_properties(username or None)
+                identity = user_identity_properties(user_did, username or None)
                 set_props: dict = dict(identity.pop("$set", {}))
                 if created_at:
                     set_props["posthog_created_at"] = created_at.isoformat()
