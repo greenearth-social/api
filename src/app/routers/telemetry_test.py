@@ -148,6 +148,8 @@ def test_ingest_telemetry_referer_fallback(client):
 
 
 def test_ingest_telemetry_missing_origin_in_deployed_env(client, monkeypatch):
+    # ENVIRONMENT takes precedence over GE_ENVIRONMENT, and devenv sets it to "local".
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
     monkeypatch.setenv("GE_ENVIRONMENT", "production")
     response = client.post(
         "/api/telemetry",
