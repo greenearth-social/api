@@ -9,6 +9,7 @@ from ..documents import FeedPreferencesDocument
 from ..feeds import FEEDS
 from ..models_feed_transparency import FeedPreferences, PreferencesResponse
 from .feed_preferences import resolve_feed_preferences
+from .feed_settings_analytics import record_feed_settings_state
 from .firestore import delete_most_recent_seen_bucket, get_user, patch_user_feed_preferences
 
 logger = logging.getLogger(__name__)
@@ -71,6 +72,7 @@ async def patch_preferences_for_user(
         feed_name,
         patch,
     )
+    await record_feed_settings_state(db, user_did)
     try:
         # Seen buckets are account-wide: today's posts can become eligible again
         # across feeds. Older buckets and the raw interaction history are retained.
