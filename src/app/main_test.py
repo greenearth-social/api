@@ -202,6 +202,33 @@ def test_feed_request_duration_recorded_from_handler_marks(marks_start, fails, e
     assert [attrs for _, _, attrs in calls] == expected
 
 
+def _stub_startup_services(monkeypatch) -> None:
+    """Stub every lifespan dependency that would need cloud access."""
+    monkeypatch.setattr(main, "AsyncElasticsearch", MagicMock(return_value=AsyncMock()))
+    monkeypatch.setattr(main, "SlowQueryLoggingES", lambda es: es)
+    metrics = MagicMock(shutdown=AsyncMock())
+    monkeypatch.setattr(main, "MetricCollector", MagicMock(return_value=metrics))
+    for name in (
+        "init_id_resolver",
+        "init_firestore_client",
+        "init_firebase_auth",
+        "init_http_client",
+        "start_eventloop_monitor",
+        "set_metric_collector",
+        "set_popularity_cache",
+        "set_followed_users_cache",
+        "set_user_history_cache",
+        "set_posthog_client",
+        "FirestoreFeedCache",
+    ):
+        monkeypatch.setattr(main, name, MagicMock())
+    for name in ("PopularityCache", "FollowedUsersCache", "FirestoreUserHistoryCache"):
+        monkeypatch.setattr(main, name, MagicMock(return_value=MagicMock(drain=AsyncMock())))
+    for name in ("close_http_client", "close_perspective_client", "stop_eventloop_monitor"):
+        monkeypatch.setattr(main, name, AsyncMock())
+    monkeypatch.setattr(main, "get_posthog_client", lambda: None)
+
+
 @pytest.mark.parametrize("configured", [False, True])
 def test_lifespan_loads_prior_once_and_keeps_api_available_on_failure(
     monkeypatch, tmp_path, configured
@@ -226,29 +253,7 @@ def test_lifespan_loads_prior_once_and_keeps_api_available_on_failure(
     # Stub unrelated startup services so API availability needs no cloud access.
     load = MagicMock(wraps=prior_module._load_average_user_embedding)
     monkeypatch.setattr(prior_module, "_load_average_user_embedding", load)
-    monkeypatch.setattr(main, "AsyncElasticsearch", MagicMock(return_value=AsyncMock()))
-    monkeypatch.setattr(main, "SlowQueryLoggingES", lambda es: es)
-    metrics = MagicMock(shutdown=AsyncMock())
-    monkeypatch.setattr(main, "MetricCollector", MagicMock(return_value=metrics))
-    for name in (
-        "init_id_resolver",
-        "init_firestore_client",
-        "init_firebase_auth",
-        "init_http_client",
-        "start_eventloop_monitor",
-        "set_metric_collector",
-        "set_popularity_cache",
-        "set_followed_users_cache",
-        "set_user_history_cache",
-        "set_posthog_client",
-        "FirestoreFeedCache",
-    ):
-        monkeypatch.setattr(main, name, MagicMock())
-    for name in ("PopularityCache", "FollowedUsersCache", "FirestoreUserHistoryCache"):
-        monkeypatch.setattr(main, name, MagicMock(return_value=MagicMock(drain=AsyncMock())))
-    for name in ("close_http_client", "close_perspective_client", "stop_eventloop_monitor"):
-        monkeypatch.setattr(main, name, AsyncMock())
-    monkeypatch.setattr(main, "get_posthog_client", lambda: None)
+    _stub_startup_services(monkeypatch)
 
     local_app = FastAPI(lifespan=main.lifespan)
     local_app.include_router(main.health.router)
@@ -311,3 +316,33 @@ def test_scoped_endpoints_document_their_scope():
     assert "POST /slate/interactions" in scoped
     assert "GET /users/{user_did}/feeds/preferences" in scoped
     assert "PATCH /users/{user_did}/feeds/preferences/{feed_name}" in scoped
+
+
+@pytest.mark.parametrize("secret_key", [None, "phs_test"])
+def test_deployed_api_requires_the_posthog_secret_key(monkeypatch, secret_key):
+    """Without it every feed request would evaluate flags with a PostHog call."""
+    monkeypatch.setenv("GE_ELASTICSEARCH_API_KEY", "test-key")
+    monkeypatch.setenv("GE_FEED_CONTEXT_SECRET", "test-secret")
+    monkeypatch.setenv("ENVIRONMENT", "stage")
+    monkeypatch.setenv("GE_POSTHOG_API_KEY", "phc_test")
+    monkeypatch.delenv("GE_AVERAGE_USER_EMBEDDING_URI", raising=False)
+    if secret_key is None:
+        monkeypatch.delenv("GE_POSTHOG_SECRET_KEY", raising=False)
+    else:
+        monkeypatch.setenv("GE_POSTHOG_SECRET_KEY", secret_key)
+    _stub_startup_services(monkeypatch)
+    init_posthog = MagicMock()
+    monkeypatch.setattr(main, "init_posthog_client", init_posthog)
+
+    local_app = FastAPI(lifespan=main.lifespan)
+    if secret_key is None:
+        with pytest.raises(RuntimeError, match="GE_POSTHOG_SECRET_KEY"):
+            with TestClient(local_app):
+                pass
+        init_posthog.assert_not_called()
+    else:
+        with TestClient(local_app):
+            pass
+        init_posthog.assert_called_once_with(
+            "phc_test", "https://us.i.posthog.com", secret_key="phs_test"
+        )
