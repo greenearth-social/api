@@ -86,8 +86,8 @@ def annotate_event_properties(properties: dict) -> dict:
     return annotated
 
 
-def user_identity_properties(username: str | None) -> dict:
-    """Return the properties that carry the user's handle on an event.
+def user_identity_properties(user_did: str, username: str | None) -> dict:
+    """Return the properties that identify the user on an event.
 
     ``distinct_id`` stays the DID — it is Bluesky's stable identifier and
     survives a rename, so keying on the handle would fork a person every time
@@ -97,12 +97,19 @@ def user_identity_properties(username: str | None) -> dict:
     break down by handle without joining to the person.
 
     ``username`` may be ``None`` when the handle couldn't be resolved, in which
-    case nothing is returned — writing a null would erase a handle PostHog
+    case the handle is left out — writing a null would erase a handle PostHog
     already has over what is usually a transient directory failure.
+
+    ``is_internal`` is always set on the person, from ``internal_users.json``.
+    Flag evaluation sends it too, but only as an input, which PostHog does not
+    store; setting it here is what makes it a person property that flag
+    conditions and insights can select.
     """
+    person: dict[str, object] = {"is_internal": is_internal(user_did)}
     if username is None:
-        return {}
-    return {"$set": {"username": username}, "user_handle": username}
+        return {"$set": person}
+    person["username"] = username
+    return {"$set": person, "user_handle": username}
 
 
 def set_posthog_client(client: Posthog | None) -> None:
@@ -159,7 +166,7 @@ def track_session(
         "feed_name": feed_name,
         "requested_limit": requested_limit,
         "has_cursor": has_cursor,
-        **user_identity_properties(username),
+        **user_identity_properties(user_did, username),
     }
     client.capture(
         distinct_id=user_did,
@@ -247,7 +254,7 @@ def track_interaction(
     }
     if item_uri:
         properties["item_uri"] = item_uri
-    properties.update(user_identity_properties(username))
+    properties.update(user_identity_properties(user_did, username))
     client.capture(
         distinct_id=user_did,
         event=event,
