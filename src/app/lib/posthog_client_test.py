@@ -60,6 +60,16 @@ def test_init_posthog_client_creates_posthog():
         assert client is MockPosthog.return_value
 
 
+def test_init_posthog_client_enables_local_flag_evaluation_with_a_secret_key():
+    with patch("app.lib.posthog_client.Posthog") as MockPosthog:
+        init_posthog_client("phc_key", "https://us.i.posthog.com", secret_key="phs_key")
+        MockPosthog.assert_called_once_with(
+            project_api_key="phc_key",
+            host="https://us.i.posthog.com",
+            secret_key="phs_key",
+        )
+
+
 def test_track_session_none_client_is_noop():
     track_session(
         None, USER_DID, "alice.bsky.app", "your-feed", NOW, requested_limit=30, has_cursor=False
@@ -254,6 +264,7 @@ def test_feature_flags_are_still_evaluated_on_the_did():
     mock.evaluate_flags.assert_called_once_with(
         USER_DID,
         flag_keys=[FAIL_FAST_FLAG, SECONDARY_TEST_FLAG],
+        person_properties={"is_internal": False},
     )
 
 
@@ -377,6 +388,7 @@ def test_evaluate_feature_flags_uses_one_sdk_request_without_accessing_flags():
     mock.evaluate_flags.assert_called_once_with(
         "did:plc:abc123",
         flag_keys=[FAIL_FAST_FLAG, SECONDARY_TEST_FLAG],
+        person_properties={"is_internal": False},
     )
 
 
@@ -438,7 +450,9 @@ def test_llm_cg_enabled_follows_the_flag(monkeypatch, value):
     flags.get_flag.return_value = value
     mock.evaluate_flags.return_value = flags
     assert llm_cg_enabled(mock, USER_DID) is bool(value)
-    mock.evaluate_flags.assert_called_once_with(USER_DID, flag_keys=["llm-cg"])
+    mock.evaluate_flags.assert_called_once_with(
+        USER_DID, flag_keys=["llm-cg"], person_properties={"is_internal": False}
+    )
     flags.get_flag.assert_called_once_with("llm-cg")
 
 
@@ -517,3 +531,50 @@ def test_track_slate_generated_is_a_noop_without_a_client():
         preview=True,
         timestamp=NOW,
     )
+
+
+TEAM_DID = "did:plc:s4tl2ajfsnstzuxtegl7r33g"  # caterpie-internal, in internal_users.json
+
+
+def test_team_accounts_are_sent_as_internal():
+    mock = MagicMock()
+    evaluate_feature_flags(mock, TEAM_DID, [FAIL_FAST_FLAG])
+    assert mock.evaluate_flags.call_args.kwargs["person_properties"] == {"is_internal": True}
+
+
+def test_a_flag_targeting_is_internal_evaluates_locally():
+    # The targeting this change expects in PostHog: a release condition on the
+    # is_internal person property. With the definitions loaded, the SDK must
+    # decide it without a /flags request (only_evaluate_locally would omit it).
+    client = Posthog("phc_test", host="https://posthog.invalid", secret_key="phs_test", send=False)
+    # conftest disables every client; this one is offline (no host, no sending).
+    client.disabled = False
+    client.feature_flags = [
+        {
+            "id": 1,
+            "key": FAIL_FAST_FLAG,
+            "active": True,
+            "filters": {
+                "groups": [
+                    {
+                        "properties": [
+                            {"key": "is_internal", "operator": "exact", "value": ["true"],
+                             "type": "person"}
+                        ],
+                        "rollout_percentage": 100,
+                    }
+                ]
+            },
+        }
+    ]
+    with patch.object(client, "_get_flags_decision", side_effect=AssertionError("remote call")):
+        for did, expected in ((TEAM_DID, True), (USER_DID, False)):
+            snapshot = client.evaluate_flags(
+                did,
+                flag_keys=[FAIL_FAST_FLAG],
+                person_properties={"is_internal": did == TEAM_DID},
+                only_evaluate_locally=True,
+            )
+            assert FAIL_FAST_FLAG in snapshot.keys
+            assert snapshot.get_flag(FAIL_FAST_FLAG) is expected
+    client.shutdown()
