@@ -67,8 +67,8 @@ def client(monkeypatch):
     # Repository conftest.py bypasses API-key auth for ordinary tests. Replace the
     # external clients/history here, but exercise real routing and inference parsing.
     es = Mock(spec=["search"])
-    monkeypatch.setattr(app.state, "es", es, raising=False)
-    monkeypatch.setattr(app.state, "firestore", object(), raising=False)
+    monkeypatch.setitem(app.state._state, "es", es)
+    monkeypatch.setitem(app.state._state, "firestore", object())
     monkeypatch.setattr(
         embeddings, "get_inference_settings", lambda: ("https://inference", "secret")
     )
