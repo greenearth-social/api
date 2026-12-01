@@ -19,6 +19,7 @@ from ..models_feed_transparency import (
     AcceptedFeedPreviewResponse,
     FeedDetailResponse,
     FeedListResponse,
+    FeedPreferences,
     FeedPreviewResponse,
 )
 
@@ -87,7 +88,7 @@ def preferences_io(monkeypatch):
     io.get_preview = AsyncMock(return_value=DETAIL)
     io.accept_preview = AsyncMock(
         return_value=AcceptedFeedPreviewResponse(
-            request_id="preview-1", preferences={"freshness": 4}
+            request_id="preview-1", preferences=FeedPreferences(freshness=4)
         )
     )
     routes = "app.routers.user_preferences"
@@ -386,6 +387,7 @@ def test_service_reads_the_target_users_preview(client, scoped_headers, monkeypa
     response = client.get(f"/users/{USER_DID}/feeds/previews/preview-1", headers=scoped_headers)
 
     assert response.status_code == 200
+    assert hydrate.await_args is not None
     assert hydrate.await_args.args[2] == USER_DID
 
 
