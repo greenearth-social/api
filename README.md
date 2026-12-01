@@ -380,6 +380,54 @@ curl --fail-with-body http://localhost:8000/slate/generate \
   interactions were `accepted` and how many were `dropped` for a missing or
   invalid `feed_context`.
 
+### Retrieving slate exclusions
+
+`POST /slate/exclusions` lets a partner retrieve exclusions before selecting
+external candidates. It requires the same `user-config` API-key scope as
+`/slate/generate`.
+
+```bash
+curl --fail-with-body http://localhost:8000/slate/exclusions \
+  -H "X-API-Key: $GE_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"user_did": "did:plc:YOUR_DID", "feed_name": "partner-test"}'
+```
+
+```json
+{
+  "exclude_uris": ["at://did:plc:example/app.bsky.feed.post/example"],
+  "session_status": "not_requested"
+}
+```
+
+- The list combines the same recent seen and low-score-discarded history used
+  by feed generation: up to 1,000 URIs from each source, with the existing
+  14-day seen and 3-day discarded bucket retention. Overlapping URIs appear once.
+- On a batch boundary, optionally supply `request_id` from the previous
+  `/slate/generate` response. A live session contributes **all cached posts**,
+  including pages the client may not have requested. This is a candidate
+  exclusion list, not proof that the user viewed every post.
+- `session_status` is `not_requested` when `request_id` is omitted, `included`
+  when its cached posts were included, or `unavailable` when it is missing or
+  expired. An unavailable session still returns the user's persistent history.
+  Cached slates must belong to the same API key, user and feed and have been
+  served as an API feed load; other live sessions return HTTP 400. Preview-only
+  sessions cannot supply served-post exclusions.
+- History or cache lookup failures return HTTP 503 rather than silently
+  returning partial history. Normal feed generation retains its existing
+  fail-soft behavior.
+- The endpoint does not generate posts, record seen/discarded events, advance
+  pagination, or extend cache expiry. Normal API-key authentication still
+  records key usage. `/slate/generate` continues reading exclusions independently;
+  there is no snapshot reuse or change to its pagination contract.
+
+Server timing is recorded as `slate.exclusions.duration_ms` with `feed_name`
+and `outcome` labels, alongside the existing `firestore.op.duration_ms` timings
+for history and optional cache reads. This handler timing excludes API-key
+authentication, response serialization, and network transit. The
+[exclusions benchmark](scripts/benchmark_exclusions.md) measures the full HTTP
+call from the caller's environment and reports errors separately. It does not
+run as part of deployment or the test suite.
+
 ## Deployment
 
 The API is deployed to Google Cloud Run using buildpacks.
@@ -1878,7 +1926,7 @@ greenearth/api/
 │           ├── embeddings.py       # POST /embeddings/user
 │           ├── rank.py             # POST /rank/predict
 │           ├── diversify.py        # POST /diversify
-│           ├── slate.py            # POST /slate/generate, /slate/interactions
+│           ├── slate.py            # POST /slate/generate, /slate/interactions, /slate/exclusions
 │           ├── user_preferences.py # /users/{did}/feeds/preferences (service keys)
 │           ├── skylight.py         # GET /skylight/search
 │           ├── xrpc.py             # AT Protocol feed generator XRPC

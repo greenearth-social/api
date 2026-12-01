@@ -948,12 +948,15 @@ async def user_exclusions(
     *,
     include_seen: bool,
     include_discarded: bool,
+    strict: bool = False,
 ) -> list[str]:
     """The user's recently-seen posts and posts discarded for low rank score.
 
     Fail-soft on each source: a Firestore hiccup should degrade the feature
     (possible repeats) rather than break feed serving, so errors are logged and
     yield an empty list. Shared with the slate API, which applies both.
+    Callers exposing the list directly can use ``strict`` to distinguish a
+    failed lookup from a genuinely empty history.
     """
 
     async def _seen() -> list[str]:
@@ -964,6 +967,8 @@ async def user_exclusions(
                 return await get_recent_seen_uris(db, user_did)
         except Exception:
             logger.exception("Failed to fetch seen posts for user '%s'", user_did)
+            if strict:
+                raise
             return []
 
     async def _discarded() -> list[str]:
@@ -974,6 +979,8 @@ async def user_exclusions(
                 return await get_recent_discarded_uris(db, user_did)
         except Exception:
             logger.exception("Failed to fetch discarded posts for user '%s'", user_did)
+            if strict:
+                raise
             return []
 
     seen_uris, discarded_uris = await asyncio.gather(_seen(), _discarded())

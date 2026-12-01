@@ -12,6 +12,10 @@ POST /slate/interactions
     Record interactions with served slate items, keyed by their feed_context
     tokens (issue #544).
 
+POST /slate/exclusions
+    Read recent seen/discarded history and optionally a previous session's
+    cached posts before retrieving external candidates.
+
 Partners who host part of the pipeline themselves (typically candidate
 generation) previously chained ``/candidates/generate`` → ``/rank/predict`` →
 ``/diversify``, paying a network round-trip per stage. This endpoint is the
@@ -27,7 +31,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..documents import (
     FeedCacheDocument,
@@ -51,11 +55,12 @@ from ..lib.posthog_client import get_posthog_client, track_slate_generated
 from ..lib.rankers import get_ranker
 from ..lib.request_context import set_request_shape, set_traffic, start_feed_timing
 from ..lib.slate_pipeline import record_render_metrics, run_pipeline_capturing_with_timeout
-from ..lib.telemetry import timed
+from ..lib.telemetry import firestore_op, timed
 from ..models import (
     EXTERNAL_GENERATOR_NAME,
     CandidateGenerateRequest,
     FeedCursor,
+    FeedName,
     RankPredictRequest,
     SlateConfig,
     SlateGenerateRequest,
@@ -91,7 +96,7 @@ ServedFrom = Literal["generated", "last_load", "preview"]
 
 
 # ---------------------------------------------------------------------------
-# Response models
+# Request and response models
 # ---------------------------------------------------------------------------
 
 
@@ -153,6 +158,38 @@ class SlateInteractionsResponse(BaseModel):
     accepted: int = Field(..., description="Interactions with a valid feed_context")
     dropped: int = Field(
         ..., description="Interactions dropped for a missing, malformed or forged feed_context"
+    )
+
+
+class SlateExclusionsRequest(BaseModel):
+    """Exclusions for a user, optionally including one previous API slate."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    user_did: str = Field(..., min_length=1, description="User whose history to retrieve")
+    feed_name: FeedName
+    request_id: str | None = Field(
+        None,
+        min_length=1,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9_-]+$",
+        description="Optional request_id from /slate/generate. The session must belong "
+        "to this API key, user and feed. Omit on an initial feed load.",
+    )
+
+
+class SlateExclusionsResponse(BaseModel):
+    """A current exclusion list, without creating or advancing a feed session."""
+
+    exclude_uris: list[str] = Field(
+        ...,
+        description="Deduplicated recent seen/discarded URIs plus all cached posts from "
+        "the requested session, including posts on pages not yet requested.",
+    )
+    session_status: Literal["not_requested", "included", "unavailable"] = Field(
+        ...,
+        description="Whether a previous session was requested and included. Unavailable "
+        "means missing or expired; the response still includes persistent history.",
     )
 
 
@@ -277,6 +314,85 @@ def _session_page(
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
+
+
+@router.post(
+    "/slate/exclusions",
+    response_model=SlateExclusionsResponse,
+    responses={
+        400: {"description": "Session was not a feed load for this API key, user and feed"},
+        503: {"description": "Exclusions could not be read; retry instead of using partial history"},
+        **scope_responses("user-config"),
+    },
+)
+async def slate_exclusions(
+    request: Request,
+    body: SlateExclusionsRequest,
+    key_id: UserConfigApiKey,
+) -> SlateExclusionsResponse:
+    """Read exclusions before selecting external candidates for a new slate.
+
+    Requires an API key granted the `user-config` scope, because the response
+    exposes the named user's history.
+
+    Returns the same bounded recent seen/discarded history used by a normal
+    `/slate/generate` call. If `request_id` names a live API feed session, also
+    includes its entire cached slate, not just posts the user actually viewed.
+    Preview-only sessions cannot supply served-post exclusions.
+
+    Missing or expired sessions return persistent history with
+    `session_status: "unavailable"`. A live session owned by another key, user
+    or feed is rejected. History or cache read failures return 503 rather than
+    a partial exclusion list. This endpoint does not modify history, refresh a
+    session's expiry, or generate posts; normal API-key usage accounting applies.
+
+    Generation still reads history independently. This is not a snapshot token
+    and does not change `/slate/generate` or its pagination behavior.
+    """
+    async with timed(
+        logger,
+        "slate.exclusions.duration_ms",
+        record_metric=True,
+        record_outcome=True,
+        metric_attrs={"feed_name": body.feed_name},
+    ):
+        db = getattr(request.app.state, "firestore", None)
+        if db is None:
+            raise HTTPException(status_code=503, detail="Exclusions unavailable")
+
+        session_status: Literal["not_requested", "included", "unavailable"] = "not_requested"
+        session_uris: list[str] = []
+        try:
+            if body.request_id is not None:
+                feed_cache = getattr(request.app.state, "feed_cache", None)
+                if feed_cache is None:
+                    raise HTTPException(status_code=503, detail="Exclusions unavailable")
+                async with firestore_op(logger, "feed_cache_get", cache_id=body.request_id):
+                    cached = await feed_cache.retrieve_document(body.request_id)
+                if cached is None:
+                    session_status = "unavailable"
+                elif (
+                    not _owned_session(cached, key_id, body.user_did, body.feed_name)
+                    or cached.mode != "api"
+                ):
+                    raise HTTPException(status_code=400, detail="Invalid session")
+                else:
+                    session_status = "included"
+                    session_uris = cached.items
+
+            excluded = await user_exclusions(
+                db, body.user_did, include_seen=True, include_discarded=True, strict=True
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("Failed to read slate exclusions")
+            raise HTTPException(status_code=503, detail="Exclusions unavailable") from exc
+
+        return SlateExclusionsResponse(
+            exclude_uris=list(dict.fromkeys([*excluded, *session_uris])),
+            session_status=session_status,
+        )
 
 
 @router.post(
