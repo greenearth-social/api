@@ -88,7 +88,7 @@ def test_track_session_captures_feed_loaded():
             "feed_name": "your-feed",
             "requested_limit": 30,
             "has_cursor": False,
-            "$set": {"username": "alice.bsky.app"},
+            "$set": {"is_internal": False, "username": "alice.bsky.app"},
             "user_handle": "alice.bsky.app",
             **ANNOTATIONS,
         },
@@ -121,6 +121,7 @@ def test_track_session_without_a_handle_still_captures_the_event():
             "feed_name": "your-feed",
             "requested_limit": 30,
             "has_cursor": False,
+            "$set": {"is_internal": False},
             **ANNOTATIONS,
         },
         timestamp=NOW,
@@ -132,7 +133,8 @@ def test_track_session_without_a_handle_leaves_the_person_property_alone():
     mock = MagicMock()
     track_session(mock, USER_DID, None, "your-feed", NOW, requested_limit=30, has_cursor=False)
     properties = mock.capture.call_args.kwargs["properties"]
-    assert "$set" not in properties
+    # The handle is left out; is_internal is always set.
+    assert properties["$set"] == {"is_internal": False}
 
 
 def test_track_interaction_none_client_is_noop():
@@ -150,6 +152,7 @@ def test_track_interaction_captures_event_with_uri():
             "item_uri": "at://did/post/1",
             "heavy_ranker_score": None,
             "author_did": None,
+            "$set": {"is_internal": False},
             **ANNOTATIONS,
         },
         timestamp=NOW,
@@ -177,7 +180,7 @@ def test_track_interaction_carries_nullable_post_metadata(score, author_did):
         properties={
             "feed_name": "your-feed",
             "item_uri": "at://did/post/1",
-            "$set": {"username": "alice.bsky.app"},
+            "$set": {"is_internal": False, "username": "alice.bsky.app"},
             "user_handle": "alice.bsky.app",
             "heavy_ranker_score": score,
             "author_did": author_did,
@@ -195,15 +198,21 @@ def test_track_interaction_carries_nullable_post_metadata(score, author_did):
 def test_identity_properties_set_the_handle_for_display_and_breakdown():
     # $set drives the PostHog person display name; user_handle lets an insight
     # break down by handle without joining to the person.
-    assert user_identity_properties("alice.bsky.app") == {
-        "$set": {"username": "alice.bsky.app"},
+    assert user_identity_properties(USER_DID, "alice.bsky.app") == {
+        "$set": {"is_internal": False, "username": "alice.bsky.app"},
         "user_handle": "alice.bsky.app",
     }
 
 
-def test_identity_properties_are_empty_without_a_handle():
+def test_identity_properties_leave_out_an_unknown_handle():
     # Never write a null over a handle PostHog already knows.
-    assert user_identity_properties(None) == {}
+    assert user_identity_properties(USER_DID, None) == {"$set": {"is_internal": False}}
+
+
+def test_identity_properties_mark_team_accounts_internal():
+    # Persons carry is_internal so flag conditions and insights can select it.
+    team_did = "did:plc:s4tl2ajfsnstzuxtegl7r33g"  # caterpie-internal
+    assert user_identity_properties(team_did, None)["$set"] == {"is_internal": True}
 
 
 def test_track_interaction_carries_the_handle():
@@ -223,7 +232,7 @@ def test_track_interaction_carries_the_handle():
         properties={
             "feed_name": "your-feed",
             "item_uri": "at://did/post/1",
-            "$set": {"username": "alice.bsky.app"},
+            "$set": {"is_internal": False, "username": "alice.bsky.app"},
             "user_handle": "alice.bsky.app",
             "heavy_ranker_score": None,
             "author_did": None,
@@ -237,7 +246,8 @@ def test_track_interaction_without_a_handle_still_captures_the_event():
     mock = MagicMock()
     track_interaction(mock, USER_DID, "interactionLike", "your-feed", None, NOW, username=None)
     properties = mock.capture.call_args.kwargs["properties"]
-    assert "$set" not in properties
+    # The handle is left out; is_internal is always set.
+    assert properties["$set"] == {"is_internal": False}
     assert "user_handle" not in properties
     assert properties["feed_name"] == "your-feed"
 
@@ -278,6 +288,7 @@ def test_track_interaction_captures_event_without_uri():
             "feed_name": "your-feed",
             "heavy_ranker_score": None,
             "author_did": None,
+            "$set": {"is_internal": False},
             **ANNOTATIONS,
         },
         timestamp=NOW,
