@@ -318,8 +318,8 @@ async def record_user_post_seen(
     user_did: str,
     *,
     seen_at: datetime | None = None,
-) -> None:
-    """Classify one real user's PostSeen activity, writing at most once per UTC day."""
+) -> bool:
+    """Record daily PostSeen activity and return whether the user just qualified as pinned."""
     observed_at = seen_at or datetime.now(UTC)
     if observed_at.tzinfo is None:
         observed_at = observed_at.replace(tzinfo=UTC)
@@ -329,7 +329,7 @@ async def record_user_post_seen(
     transaction = db.transaction()
 
     @async_transactional
-    async def _record(transaction) -> None:
+    async def _record(transaction) -> bool:
         snapshot = await ref.get(transaction=transaction)
         data = snapshot.to_dict() if snapshot.exists else None
         existing = data or {}
@@ -337,7 +337,7 @@ async def record_user_post_seen(
             today in _parse_post_seen_days(existing.get("post_seen_days_utc"))
             and bool(existing.get("precompute_artifacts"))
         ):
-            return
+            return False
         update = _post_seen_classification_update(existing, {today}, last_seen_at=observed_at)
         transaction.set(
             ref,
@@ -348,8 +348,9 @@ async def record_user_post_seen(
             },
             merge=True,
         )
+        return not existing.get("presumed_pinned") and update["presumed_pinned"] is True
 
-    await _record(transaction)
+    return await _record(transaction)
 
 
 async def backfill_user_post_seen(
@@ -415,8 +416,8 @@ async def mark_settings_visited(
     user_did: str,
     *,
     visited_at: datetime | None = None,
-) -> None:
-    """Record the user's first authenticated Settings visit idempotently."""
+) -> bool:
+    """Record the first authenticated Settings visit and return whether it was new."""
     now = visited_at or datetime.now(UTC)
     if now.tzinfo is None:
         now = now.replace(tzinfo=UTC)
@@ -425,11 +426,11 @@ async def mark_settings_visited(
     transaction = db.transaction()
 
     @async_transactional
-    async def _mark(transaction) -> None:
+    async def _mark(transaction) -> bool:
         snapshot = await ref.get(transaction=transaction)
         data = snapshot.to_dict() if snapshot.exists else None
         if data and data.get("settings_visited_at") is not None:
-            return
+            return False
         values: dict[str, object] = {
             "user_did": user_did,
             "settings_visited_at": now,
@@ -439,8 +440,9 @@ async def mark_settings_visited(
         if not snapshot.exists:
             values.update({"created_at": now, "last_seen_at": now})
         transaction.set(ref, values, merge=True)
+        return True
 
-    await _mark(transaction)
+    return await _mark(transaction)
 
 
 async def set_user_social_radius(db: AsyncClient, user_did: str, social_radius: int) -> None:

@@ -14,6 +14,8 @@ PostHog events emitted:
                      the Bluesky app asks for a different number of posts.
   <interaction>    — behavioural events forwarded from sendInteractions
                      e.g. interactionLike, clickthroughItem, requestMore
+  feedSettingsState — observed Settings state for a presumed-pinned user,
+                      captured on classification, Settings visits, and saves.
   redirectClicked  — UTM click counting. Keyed on the ``redirect_service``
                      pseudo-user rather than a real DID: the click happens
                      before we know who it was.
