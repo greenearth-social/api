@@ -1,0 +1,127 @@
+{
+  "note": [
+    "Bluesky accounts belonging to the Green Earth team: staff, contributors and",
+    "their dev and test accounts. The single list for everything that treats team",
+    "accounts differently:",
+    "",
+    "- api: sent to PostHog as the person property is_internal with every feature",
+    "  flag evaluation, so flags can target the team (app.lib.internal_users).",
+    "- internal-tools devenv: these accounts' like history is mixed into every",
+    "  generated fixture, so a dev signing in locally gets a personalized feed.",
+    "",
+    "DIDs are what matter; handles change and are documentation only. To add an",
+    "account, resolve its DID (https://public.api.bsky.app/xrpc/com.atproto.identity.resolveHandle?handle=HANDLE)",
+    "and append an entry. owner is the GitHub login of the person it belongs to,",
+    "or null for a shared or external account.",
+    "",
+    "Merged from internal-tools' devenv/fixtures/dev_users.json (originally",
+    "greenearth-social/api#251) and the PostHog internal-users cohort (api#602)."
+  ],
+  "users": [
+    {
+      "handle": "gauth23278.bsky.social",
+      "did": "did:plc:rpxkei7kngbbjjmyrssarres",
+      "owner": "Gautham-Raju"
+    },
+    {
+      "handle": "gr-dev.bsky.social",
+      "did": "did:plc:ipzirzo72baqc352vkixv6zx",
+      "owner": "Gautham-Raju"
+    },
+    {
+      "handle": "bluethunderroad.bsky.social",
+      "did": "did:plc:dwlo6lvdf2mqxxz3zh6uzxp5",
+      "owner": "davidfreifeld"
+    },
+    {
+      "handle": "greenearth-djf-dev.bsky.social",
+      "did": "did:plc:ikp6daxqote6rxnsv6vrocaj",
+      "owner": "davidfreifeld"
+    },
+    {
+      "handle": "jonathanstray.com",
+      "did": "did:plc:qvvxd4csdhymtkfx2o5aagvf",
+      "owner": "jstray"
+    },
+    {
+      "handle": "ibakecookies.bsky.social",
+      "did": "did:plc:zdpqlnyg3meypguxklekat2j",
+      "owner": "juan-lievano"
+    },
+    {
+      "handle": "max.pds.techforwhat.xyz",
+      "did": "did:plc:tznvy2um264es2v3273ugxfm",
+      "owner": "mjmor"
+    },
+    {
+      "handle": "max-dev-acct.bsky.social",
+      "did": "did:plc:tyakvaf2f2x5hp3til5xqnoz",
+      "owner": "mjmor"
+    },
+    {
+      "handle": "raindrift.bsky.social",
+      "did": "did:plc:6bvotymhgydqxubcbw4u5che",
+      "owner": "raindrift"
+    },
+    {
+      "handle": "greenearth-rd-dev.bsky.social",
+      "did": "did:plc:xp63bewrrbwzz4xthtlznhow",
+      "owner": "raindrift"
+    },
+    {
+      "handle": "greenearth-social.bsky.social",
+      "did": "did:plc:wrmpulygwvuhjn2c3jbalgqj",
+      "owner": "raindrift"
+    },
+    {
+      "handle": "ge-stage.bsky.social",
+      "did": "did:plc:n5joql37jrpxsahnbdpg4z7z",
+      "owner": "raindrift"
+    },
+    {
+      "handle": "raindrift.eurosky.social",
+      "did": "did:plc:w4ng3limigm7emvq77wahnuj",
+      "owner": "raindrift"
+    },
+    {
+      "handle": "rd-beu-dev.eurosky.social",
+      "did": "did:plc:gp2rb7avwrmxx2r4sg3slg7i",
+      "owner": "raindrift"
+    },
+    {
+      "handle": "spotchi.eurosky.social",
+      "did": "did:plc:ygxc7x6f7u3smp3j4m67duvy",
+      "owner": "spotchi"
+    },
+    {
+      "handle": "sebastian.eurosky.social",
+      "did": "did:plc:ituoear7k6qx3smjfoxhufm4",
+      "owner": "sebastian"
+    },
+    {
+      "handle": "caterpie-internal.bsky.social",
+      "did": "did:plc:s4tl2ajfsnstzuxtegl7r33g",
+      "owner": null
+    },
+    {
+      "handle": "inseon-hwang.bsky.social",
+      "did": "did:plc:xznjzvqyjg5u4qhdcivigxx7",
+      "owner": null
+    },
+    {
+      "handle": "noupside.bsky.social",
+      "did": "did:plc:5bnbgj7gwebt6hhub4pa5c7n",
+      "owner": null
+    },
+    {
+      "handle": "pierreconti.bsky.social",
+      "did": "did:plc:x2rs3er3id7ydpw37gm3qkxu",
+      "owner": null
+    },
+    {
+      "handle": "small-schulz.bsky.social",
+      "did": "did:plc:5hwbufrup2afjz2ocjgitlcx",
+      "owner": null
+    }
+  ]
+}

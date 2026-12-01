@@ -54,6 +54,7 @@ from ..lib.feed_cache import DEFAULT_TTL_SECONDS, FeedCache
 from ..lib.feed_context import FeedContextPayload, decode_feed_context, encode_feed_context
 from ..lib.feed_debug import FeedDebugRecorder
 from ..lib.feed_preferences import configured_controls, resolve_feed_preferences
+from ..lib.feed_settings_analytics import record_feed_settings_state
 from ..lib.firestore import (
     FEED_DEBUG_RETENTION_DAYS,
     claim_accepted_feed_slate,
@@ -75,6 +76,10 @@ from ..lib.firestore import (
 )
 from ..lib.followed_users_cache import set_precompute_user
 from ..lib.freshness import DEFAULT_FRESHNESS_INDEX, max_age_hours_for_freshness
+from ..lib.megastream_freshness import (
+    record_megastream_freshness,
+    should_sample_freshness,
+)
 from ..lib.metrics import get_metric_collector
 from ..lib.posthog_client import (
     FAIL_FAST_FLAG,
@@ -1553,7 +1558,8 @@ async def _record_interactions(db, interactions: list[Interaction]) -> None:
 
     for did in post_seen_users:
         try:
-            await record_user_post_seen(db, did)
+            if await record_user_post_seen(db, did):
+                await record_feed_settings_state(db, did)
         except Exception:
             logger.exception("Failed to classify PostSeen activity for user '%s'", did)
 
@@ -1692,6 +1698,14 @@ async def get_feed_skeleton(
     is_load_test = _lt_did is not None
     if is_load_test:
         is_probe = False
+
+    if (
+        hasattr(request.app.state, "es")
+        and request.app.state.es is not None
+        and not is_load_test
+        and should_sample_freshness(is_probe)
+    ):
+        _spawn_background(record_megastream_freshness(request.app.state.es))
 
     # A logged-out caller has no identity, so nothing that is keyed on a user
     # (Firestore reads and writes, preferences, feature flags, analytics) runs

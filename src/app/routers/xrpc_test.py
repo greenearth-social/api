@@ -3843,7 +3843,8 @@ class TestSendInteractions:
         assert rec.call_count == 2
 
     @pytest.mark.asyncio
-    async def test_seen_event_records_seen_posts(self):
+    @pytest.mark.parametrize("newly_pinned", [False, True])
+    async def test_seen_event_records_seen_posts(self, newly_pinned):
         from app.routers.xrpc import Interaction, _record_interactions
 
         seen = "app.bsky.feed.defs#interactionSeen"
@@ -3855,7 +3856,8 @@ class TestSendInteractions:
         with (
             patch("app.routers.xrpc.record_interaction", new_callable=AsyncMock),
             patch("app.routers.xrpc.record_seen_posts", new_callable=AsyncMock) as seen_rec,
-            patch("app.routers.xrpc.record_user_post_seen", new_callable=AsyncMock) as classify,
+            patch("app.routers.xrpc.record_user_post_seen", return_value=newly_pinned) as classify,
+            patch("app.routers.xrpc.record_feed_settings_state") as track,
         ):
             await _record_interactions(db, interactions)
 
@@ -3863,6 +3865,10 @@ class TestSendInteractions:
             db, "did:plc:u", ["at://post/1", "at://post/2"], load_test=False
         )
         classify.assert_awaited_once_with(db, "did:plc:u")
+        if newly_pinned:
+            track.assert_awaited_once_with(db, "did:plc:u")
+        else:
+            track.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_non_seen_events_do_not_record_seen_posts(self):
@@ -7080,8 +7086,10 @@ def feed_session(monkeypatch):
     db = AsyncMock()
     cache = AsyncMock(spec=FeedCache)
     cache.retrieve_document.return_value = None
-    monkeypatch.setattr(app.state, "firestore", db, raising=False)
-    monkeypatch.setattr(app.state, "feed_cache", cache, raising=False)
+    # Patch State's backing dict: monkeypatch.setattr can't see State's attributes
+    # and deletes them on undo instead of restoring them (pytest >= 9.2).
+    monkeypatch.setitem(app.state._state, "firestore", db)
+    monkeypatch.setitem(app.state._state, "feed_cache", cache)
     request = Request({"type": "http", "app": app, "headers": []})
     now = datetime.now(UTC)
     snapshot = FeedSnapshotDocument(
@@ -7601,3 +7609,30 @@ class TestDrainBackgroundTasks:
         assert "Abandoning 1 background tasks" in caplog.text
         blocker.set()
         await task
+
+
+def test_get_feed_skeleton_triggers_freshness_recording_for_probes(monkeypatch):
+    record_mock = AsyncMock()
+    monkeypatch.setattr("app.routers.xrpc.record_megastream_freshness", record_mock)
+    monkeypatch.setenv("GE_PROBE_SECRET", "test-secret")
+
+    app.state.es = AsyncMock()
+
+    with patch("app.routers.xrpc._run_pipeline_capturing_with_timeout") as mock_pipeline:
+        mock_pipeline.return_value = (
+            FeedSnapshotDocument(
+                request_id="test",
+                items=["at://post/1"],
+                feed_name="your-feed",
+                generated_at=datetime.now(UTC),
+                expires_at=datetime.now(UTC),
+            ),
+            [],
+        )
+        response = client.get(
+            "/xrpc/app.bsky.feed.getFeedSkeleton",
+            params={"feed": f"at://{SERVICE_DID}/app.bsky.feed.generator/your-feed"},
+            headers={"X-Probe-Secret": "test-secret"},
+        )
+        assert response.status_code == 200
+        record_mock.assert_awaited_once_with(app.state.es)

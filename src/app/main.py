@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 
 from .routers import (
     candidates, diversify, embeddings, feed_transparency, health, llm_query_vectors, rank,
-    redirect, skylight, slate, user_preferences, xrpc,
+    redirect, skylight, slate, telemetry, user_preferences, xrpc,
 )
 from .security import RequireApiKey
 from .lib.atproto_auth import init_id_resolver
@@ -168,8 +168,14 @@ async def lifespan(app: FastAPI):
 
     posthog_api_key = os.environ.get("GE_POSTHOG_API_KEY")
     posthog_host = os.environ.get("GE_POSTHOG_HOST", "https://us.i.posthog.com")
+    posthog_secret_key = os.environ.get("GE_POSTHOG_SECRET_KEY") or None
+    if posthog_api_key and posthog_secret_key is None and _is_deployed_environment():
+        # Without it every feed request evaluates flags with a PostHog call.
+        raise RuntimeError("GE_POSTHOG_SECRET_KEY environment variable is required in stage/prod")
     if posthog_api_key:
-        set_posthog_client(init_posthog_client(posthog_api_key, posthog_host))
+        set_posthog_client(
+            init_posthog_client(posthog_api_key, posthog_host, secret_key=posthog_secret_key)
+        )
     elif _is_deployed_environment():
         # Local dev intentionally runs without PostHog (no key = silent no-op), but a
         # deployed environment missing the key means the analytics secret didn't wire
@@ -558,6 +564,7 @@ app.include_router(llm_query_vectors.router)
 app.include_router(rank.router)
 app.include_router(skylight.router)
 app.include_router(slate.router)
+app.include_router(telemetry.router)
 app.include_router(redirect.router)
 app.include_router(user_preferences.router)
 app.include_router(xrpc.router)

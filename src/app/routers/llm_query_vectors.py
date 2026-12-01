@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 
 from ..lib.firebase_auth import FirebaseUser
 from ..lib.firestore_rate_limiter import FirestoreRateLimiter, QuotaScope
+from ..lib.feed_settings_analytics import record_feed_settings_state
 from ..lib.llm_prompt_state import (
     PromptChangedError,
     get_current_llm_query_vector,
@@ -423,4 +424,5 @@ async def remove_current_llm_prompt(
         )
         raise HTTPException(status_code=503, detail="Unable to remove prompt") from exc
     logger.info("llm_qv_remove completed request_id=%s user_did=%s", get_request_id(), user_did)
+    await record_feed_settings_state(db, user_did)
     return FeedPreferences.model_validate(preferences.model_dump(exclude_none=True))
