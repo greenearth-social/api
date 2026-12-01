@@ -60,13 +60,13 @@ def test_init_posthog_client_creates_posthog():
         assert client is MockPosthog.return_value
 
 
-def test_init_posthog_client_enables_local_flag_evaluation_with_a_flags_key():
+def test_init_posthog_client_enables_local_flag_evaluation_with_a_secret_key():
     with patch("app.lib.posthog_client.Posthog") as MockPosthog:
-        init_posthog_client("phc_key", "https://us.i.posthog.com", feature_flags_key="phs_key")
+        init_posthog_client("phc_key", "https://us.i.posthog.com", secret_key="phs_key")
         MockPosthog.assert_called_once_with(
             project_api_key="phc_key",
             host="https://us.i.posthog.com",
-            personal_api_key="phs_key",
+            secret_key="phs_key",
         )
 
 
