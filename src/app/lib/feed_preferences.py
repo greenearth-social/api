@@ -91,6 +91,25 @@ def resolve_feed_preferences(
     return FeedPreferencesDocument.model_validate(values)
 
 
+def has_saved_feed_preferences(user: UserDocument) -> bool:
+    """Recognize public-feed entries and legacy values that indicate a save."""
+    if any(
+        preference_source(feed_name) in user.feed_preferences
+        for feed_name, feed in FEEDS.items()
+        if feed.public and feed.controls
+    ):
+        return True
+
+    # Older user creation wrote flat defaults to Firestore. A value that
+    # matches any shipped default is ambiguous without a saved feed entry.
+    return (
+        user.social_radius not in (2, CONTROL_DEFAULTS["social_radius"])
+        or user.freshness not in (2, CONTROL_DEFAULTS["freshness"])
+        or user.politics not in (1.0, CONTROL_DEFAULTS["politics"])
+        or user.purpose != CONTROL_DEFAULTS["purpose"]
+    )
+
+
 @overload
 def control_value(
     user: UserDocument | None,

@@ -324,3 +324,13 @@ def test_cpu_stays_allocated_between_requests(tmp_path: Path) -> None:
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "--no-cpu-throttling" in recorded_args(tmp_path, "deploy_args")
+
+
+def test_posthog_secret_key_is_mounted(tmp_path: Path) -> None:
+    result = run_deploy(tmp_path)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (
+        "--set-secrets=GE_POSTHOG_SECRET_KEY=posthog-secret-key-stage:latest"
+        in recorded_args(tmp_path, "deploy_args")
+    )
