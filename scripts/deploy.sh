@@ -457,6 +457,9 @@ deploy_api_service() {
     deploy_cmd="$deploy_cmd --set-secrets=GE_PERSPECTIVE_API_KEY=$perspective_api_key_secret:latest"
     deploy_cmd="$deploy_cmd --set-secrets=GE_ANTHROPIC_API_KEY=$anthropic_api_key_secret:latest"
     deploy_cmd="$deploy_cmd --set-secrets=GE_POSTHOG_API_KEY=$posthog_api_key_secret:latest"
+    # Project secret API key: lets the api evaluate feature flags in process
+    # instead of calling PostHog on every feed request (issue #602).
+    deploy_cmd="$deploy_cmd --set-secrets=GE_POSTHOG_SECRET_KEY=posthog-secret-key-$ENVIRONMENT:latest"
 
     # Resource and scaling configuration
     deploy_cmd="$deploy_cmd --min-instances=$API_INSTANCES_MIN"

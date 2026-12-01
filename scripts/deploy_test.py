@@ -316,3 +316,13 @@ def test_deploy_proceeds_without_announcing(tmp_path: Path, environment: dict[st
     assert result.returncode == 0, result.stdout + result.stderr
     assert "deploy" in (tmp_path / "events").read_text().splitlines()
     assert not (tmp_path / "discord").exists()
+
+
+def test_posthog_secret_key_is_mounted(tmp_path: Path) -> None:
+    result = run_deploy(tmp_path)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (
+        "--set-secrets=GE_POSTHOG_SECRET_KEY=posthog-secret-key-stage:latest"
+        in recorded_args(tmp_path, "deploy_args")
+    )
