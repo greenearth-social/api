@@ -121,7 +121,7 @@ def _service(store, monkeypatch, *, background=False):
     service = history_module.RequestLessHistoryService(store.db, object())
     monkeypatch.setattr(service, "_run_transaction", store.run_transaction)
     if not background:
-        monkeypatch.setattr(service, "schedule_hydration", MagicMock())
+        monkeypatch.setattr(service, "_start_hydration", MagicMock())
     return service
 
 
@@ -187,7 +187,7 @@ async def test_record_empty_batch_does_not_create_history(store, monkeypatch, cl
     await _record(service, USER, {})
 
     assert store.documents == {}
-    cast(MagicMock, service.schedule_hydration).assert_not_called()
+    cast(MagicMock, service._start_hydration).assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -463,6 +463,134 @@ async def test_drain_waits_for_owned_work_and_prevents_new_hydration(store, monk
 
 
 @pytest.mark.asyncio
+async def test_drain_finishes_accepted_record_and_hydration_without_waiting_for_caller(
+    store, monkeypatch, clock
+):
+    service = _service(store, monkeypatch, background=True)
+    record_started = asyncio.Event()
+    release_record = asyncio.Event()
+    hydration_started = asyncio.Event()
+    release_hydration = asyncio.Event()
+    caller_continued = asyncio.Event()
+    release_caller = asyncio.Event()
+
+    async def run_transaction(body):
+        record_started.set()
+        await release_record.wait()
+        return await store.run_transaction(body)
+
+    async def hydrate(*args, **kwargs):
+        hydration_started.set()
+        await release_hydration.wait()
+        return [(URI, *FEATURES)]
+
+    async def caller():
+        await service.record(USER, {URI: NOW})
+        # An interaction batch can continue unrelated work after saving feedback.
+        caller_continued.set()
+        await release_caller.wait()
+
+    monkeypatch.setattr(service, "_run_transaction", run_transaction)
+    monkeypatch.setattr(history_module, "fetch_post_embeddings_and_metadata", hydrate)
+    caller_task = asyncio.create_task(caller())
+    drain = None
+    try:
+        await asyncio.wait_for(record_started.wait(), timeout=0.2)
+        drain = asyncio.create_task(service.drain())
+        await asyncio.sleep(0)
+        assert not drain.done()
+
+        release_record.set()
+        await asyncio.wait_for(hydration_started.wait(), timeout=0.2)
+        await asyncio.wait_for(caller_continued.wait(), timeout=0.2)
+        assert not drain.done()
+
+        release_hydration.set()
+        await asyncio.wait_for(drain, timeout=0.2)
+        assert not caller_task.done()
+        assert not service._tasks
+        history = await service.retrieve(USER)
+        assert [item.at_uri for item in history.items_with_embeddings] == [URI]
+    finally:
+        release_record.set()
+        release_hydration.set()
+        release_caller.set()
+        await caller_task
+        if drain is not None:
+            await drain
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hydration_pending", [False, True])
+async def test_closing_service_ignores_late_records_without_touching_firestore(
+    store, monkeypatch, clock, hydration_pending
+):
+    service = _service(store, monkeypatch, background=True)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hydrate(user_did):
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(service, "_hydrate", hydrate)
+    if hydration_pending:
+        service.schedule_hydration(USER)
+        await asyncio.wait_for(started.wait(), timeout=0.2)
+    drain = asyncio.create_task(service.drain())
+    try:
+        await asyncio.sleep(0)
+        assert drain.done() == (not hydration_pending)
+        # Call through a retained service reference after shutdown has begun.
+        await asyncio.wait_for(service.record(USER, {URI: NOW}), timeout=0.2)
+        store.db.collection.assert_not_called()
+        assert store.reads == []
+        assert store.documents == {}
+    finally:
+        release.set()
+        await asyncio.wait_for(drain, timeout=0.2)
+
+
+@pytest.mark.asyncio
+async def test_cancelling_drain_does_not_cancel_record_or_its_caller(store, monkeypatch, clock):
+    service = _service(store, monkeypatch)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    caller_continued = asyncio.Event()
+
+    async def run_transaction(body):
+        started.set()
+        await release.wait()
+        return await store.run_transaction(body)
+
+    async def caller():
+        await service.record(USER, {URI: NOW})
+        caller_continued.set()
+
+    monkeypatch.setattr(service, "_run_transaction", run_transaction)
+    caller_task = asyncio.create_task(caller())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=0.2)
+        drain = asyncio.create_task(service.drain())
+        await asyncio.sleep(0)
+        drain.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await drain
+
+        assert not caller_task.done()
+        assert store.documents == {}
+        release.set()
+        await asyncio.wait_for(caller_task, timeout=0.2)
+        await asyncio.wait_for(service.drain(), timeout=0.2)
+        assert caller_continued.is_set()
+        assert [item["at_uri"] for item in store.data()["items"]] == [URI]
+        assert not service._tasks
+    finally:
+        release.set()
+        await asyncio.gather(caller_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_transactional_claims_prevent_duplicate_es_from_same_user_tasks(
     store, monkeypatch, clock
 ):
@@ -532,10 +660,10 @@ async def test_incompatible_documents_are_not_served_rehydrated_or_overwritten(
     await _record(service, USER, {URI: NOW})
     store.data()[field] = value
     previous = deepcopy(store.data())
-    cast(MagicMock, service.schedule_hydration).reset_mock()
+    cast(MagicMock, service._start_hydration).reset_mock()
 
     assert (await service.retrieve(USER)).items == []
-    cast(MagicMock, service.schedule_hydration).assert_not_called()
+    cast(MagicMock, service._start_hydration).assert_not_called()
     with pytest.raises(ValueError):
         await _record(service, USER, {OTHER_URI: NOW})
     with pytest.raises(ValueError):
@@ -574,7 +702,7 @@ async def test_corrupt_saved_embedding_preserves_other_features_and_stored_histo
     stored_bad = next(item for item in store.data()["items"] if item["at_uri"] == OTHER_URI)
     stored_bad["embedding_b64"] = corrupt_blob
     before = deepcopy(store.data())
-    cast(MagicMock, service.schedule_hydration).reset_mock()
+    cast(MagicMock, service._start_hydration).reset_mock()
 
     with caplog.at_level("WARNING", logger=history_module.__name__):
         history = await service.retrieve(USER)
@@ -588,7 +716,7 @@ async def test_corrupt_saved_embedding_preserves_other_features_and_stored_histo
     assert bad.author_did == "did:plc:author"
     assert bad.like_count == 7
     assert store.data() == before
-    cast(MagicMock, service.schedule_hydration).assert_not_called()
+    cast(MagicMock, service._start_hydration).assert_not_called()
     warnings = [record for record in caplog.records if record.name == history_module.__name__]
     assert len(warnings) == 1
     assert warnings[0].levelname == "WARNING"

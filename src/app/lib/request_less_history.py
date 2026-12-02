@@ -226,8 +226,18 @@ class RequestLessHistoryService:
         self, user_did: str, uri_times: Mapping[str, datetime]
     ) -> None:
         """Merge server receipt times without resetting retained retry budgets."""
-        if not uri_times:
+        if self._closing or not uri_times:
             return
+        # Own only the history write, so shutdown can await it without waiting
+        # for unrelated work in the calling interaction task.
+        task = asyncio.create_task(self._record(user_did, uri_times))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        await task
+
+    async def _record(
+        self, user_did: str, uri_times: Mapping[str, datetime]
+    ) -> None:
         ref = self._document(user_did)
 
         async def merge(transaction):
@@ -254,7 +264,8 @@ class RequestLessHistoryService:
         await self._run_transaction(merge)
         # Only committed feedback is eligible for hydration. This also picks up
         # older entries for the same user whose retry cooldown has elapsed.
-        self.schedule_hydration(user_did)
+        # Accepted writes can finish hydrating even after drain closes admission.
+        self._start_hydration(user_did)
 
     async def retrieve(self, user_did: str) -> RequestLessHistory:
         """Return saved features and schedule eligible work without awaiting it.
@@ -461,6 +472,9 @@ class RequestLessHistoryService:
         """
         if self._closing:
             return
+        self._start_hydration(user_did)
+
+    def _start_hydration(self, user_did: str) -> None:
         task = asyncio.create_task(self._hydrate(user_did))
         self._tasks.add(task)
         task.add_done_callback(self._task_done)
@@ -471,10 +485,18 @@ class RequestLessHistoryService:
             logger.error("requestLess hydration task failed", exc_info=task.exception())
 
     async def drain(self) -> None:
-        """Stop accepting work and finish tasks before shared clients close."""
+        """Stop new work and finish accepted writes and their hydration."""
         self._closing = True
         while self._tasks:
-            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+            pending = list(self._tasks)
+            # Cancelling shutdown's wait must not cancel a write awaited by an
+            # interaction task that also handles unrelated events.
+            await asyncio.gather(
+                *(asyncio.shield(task) for task in pending),
+                return_exceptions=True,
+            )
+            # Already-finished tasks can be awaited before their callbacks run.
+            self._tasks.difference_update(pending)
 
 
 # Installed by the application lifespan so callers share clients and task ownership.

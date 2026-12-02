@@ -270,7 +270,8 @@ def test_lifespan_loads_prior_once_and_keeps_api_available_on_failure(
     history_constructor = MagicMock(return_value=history_service)
     monkeypatch.setattr(main, "RequestLessHistoryService", history_constructor)
 
-    async def drain_producers():
+    async def drain_producers(timeout):
+        assert timeout == 5.0
         assert get_request_less_history_service() is history_service
         shutdown_order.append("producers")
         if producer_timeout:
