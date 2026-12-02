@@ -326,7 +326,7 @@ button above to set your key.
 
 Some endpoints also require the key to be granted a named **scope**. The
 endpoints that act on behalf of a specific user, `/slate/generate`,
-`/slate/interactions` and the `/users/{user_did}/…` preference endpoints,
+`/slate/interactions` and the `/users/{user_did}/…` endpoints,
 require the `user-config` scope.
 Each endpoint's description says which scope it needs; a key without it gets
 HTTP 403.
@@ -375,9 +375,11 @@ _TAGS = [
     {
         "name": "user-preferences",
         "description": (
-            "Read and update a specific user's feed controls on their behalf, with "
-            "the same validation and side effects as the user saving them in "
-            "Settings. Requires an API key with the `user-config` scope."
+            "Act on a specific user's feed settings on their behalf: read and "
+            "update their feed controls, preview a feed with unsaved settings and "
+            "accept the preview, and list recent feed loads with the pipeline detail "
+            "behind each post. Same validation and side effects as the user doing "
+            "it in Settings. Requires an API key with the `user-config` scope."
         ),
     },
     {
