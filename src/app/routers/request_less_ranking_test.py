@@ -113,9 +113,6 @@ def ranking_surfaces(monkeypatch):
     generate = AsyncMock(return_value=CandidateGenerateResult(candidates=candidates))
     monkeypatch.setattr(slate_pipeline, "run_generate", generate)
     monkeypatch.setattr(
-        slate_pipeline, "hydrate_posts", AsyncMock(side_effect=lambda es, items: items)
-    )
-    monkeypatch.setattr(
         heavy_ranker, "get_inference_settings", lambda: ("https://inference", "secret")
     )
     monkeypatch.setattr(

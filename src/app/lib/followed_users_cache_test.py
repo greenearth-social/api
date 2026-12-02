@@ -855,6 +855,8 @@ class TestTelemetry:
 
         assert metrics.values("follows_cache.refresh_added") == [1]
         assert metrics.values("follows_cache.refresh_removed") == [1]
+        drift = [a for n, _, a in metrics.records if n == "follows_cache.refresh_added"]
+        assert drift == [{"age_band": "6h_24h"}]
 
     @pytest.mark.asyncio
     async def test_steady_state_refresh_reports_no_churn(self, origin, metrics):
@@ -936,3 +938,19 @@ class TestTelemetry:
 
         assert await cache.get_followed_dids(USER) == ["did:plc:a"]
         await cache.drain()
+
+
+@pytest.mark.parametrize(
+    ("age_seconds", "band"),
+    [
+        (None, "unknown"),
+        (0, "under_6h"),
+        (6 * 3600 - 1, "under_6h"),
+        (6 * 3600, "6h_24h"),
+        (86_400 - 1, "6h_24h"),
+        (86_400, "1d_7d"),
+        (7 * 86_400, "over_7d"),
+    ],
+)
+def test_drift_age_band_edges_are_the_ttls(age_seconds, band):
+    assert cache_module.drift_age_band(age_seconds) == band

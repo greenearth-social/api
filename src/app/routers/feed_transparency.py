@@ -272,17 +272,38 @@ async def _hydrate_snapshot(
 
 
 # ---------------------------------------------------------------------------
-# Endpoints
+# ---------------------------------------------------------------------------
+# Operations shared with the scoped service routes in ``user_preferences``
 # ---------------------------------------------------------------------------
 
 
-@router.get("", response_model=FeedListResponse)
-async def list_feeds(
-    request: Request,
-    user_doc_id: FirebaseUser,
-) -> FeedListResponse:
-    """Return recent feed snapshots within the cache window."""
-    db: AsyncClient = request.app.state.firestore
+def _validate_controls(feed_name: str, preferences: FeedPreferences, *, require_one: bool) -> None:
+    """Reject an unknown feed, null values, or controls the feed doesn't offer."""
+    feed = FEEDS.get(feed_name)
+    if feed is None or not feed.public or not feed.controls:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown feed")
+
+    supplied = preferences.model_fields_set
+    if require_one and not supplied:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="At least one control is required",
+        )
+    if any(getattr(preferences, control) is None for control in supplied):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Control values cannot be null",
+        )
+    unsupported = supplied.difference(feed.controls)
+    if unsupported:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Unsupported controls for {feed_name}: {', '.join(sorted(unsupported))}",
+        )
+
+
+async def list_feeds_for_user(db: AsyncClient, user_did: str) -> FeedListResponse:
+    """Recent feed snapshots within the cache window."""
     cutoff = datetime.now(UTC) - timedelta(hours=CACHE_WINDOW_HOURS)
 
     # Query all recent loads without a feed-name index, then expose only the
@@ -290,7 +311,7 @@ async def list_feeds(
     # legacy snapshots written with a stage/internal published rkey visible.
     docs = await get_recent_feed_snapshots(
         db,
-        user_doc_id,
+        user_did,
         cutoff=cutoff,
         limit=DEFAULT_LIST_LIMIT,
         raise_on_error=True,
@@ -331,6 +352,188 @@ async def list_feeds(
         )
 
     return FeedListResponse(feeds=summaries)
+
+
+async def create_preview_for_user(
+    request: Request, user_did: str, feed_name: str, body: FeedPreferences
+) -> FeedPreviewResponse:
+    """Generate a hypothetical feed from unsaved settings and cache it briefly."""
+    _validate_controls(feed_name, body, require_one=False)
+    set_traffic("preview")
+    patch = FeedPreferencesDocument.model_validate(body.model_dump(exclude_none=True))
+    snapshot = await generate_feed_preview(request, user_did, feed_name, patch)
+    return FeedPreviewResponse(
+        request_id=snapshot.request_id,
+        feed_name=feed_name,
+        generated_at=snapshot.generated_at,
+        expires_at=snapshot.expires_at,
+    )
+
+
+async def get_preview_for_user(
+    request: Request, user_did: str, request_id: str
+) -> FeedDetailResponse:
+    """Hydrate an owned, unexpired settings-preview cache entry."""
+    cache = getattr(request.app.state, "feed_cache", None)
+    if cache is None:
+        raise HTTPException(status_code=500, detail="Feed cache unavailable")
+    cache_doc = await cache.retrieve_document(request_id)
+    if (
+        cache_doc is None
+        or cache_doc.mode not in {"preview", "accepted"}
+        # Slate API previews belong to the partner that made them.
+        or cache_doc.api_key_id is not None
+        or cache_doc.user_did != user_did
+        or cache_doc.feed_name is None
+        or cache_doc.generated_at is None
+    ):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Feed preview not found")
+
+    snapshot = FeedSnapshotDocument(
+        request_id=request_id,
+        items=cache_doc.items,
+        feed_name=cache_doc.feed_name,
+        generated_at=cache_doc.generated_at,
+        api_release_sha=cache_doc.api_release_sha,
+        expires_at=cache_doc.expires_at,
+        generator_diagnostics=cache_doc.generator_diagnostics,
+        items_meta=cache_doc.items_meta,
+    )
+    db: AsyncClient = request.app.state.firestore
+    detail = await _hydrate_snapshot(db, snapshot, user_did, include_unavailable=True)
+    logger.info(
+        "Hydrated settings preview",
+        extra={
+            "request_id": request_id,
+            "feed_name": snapshot.feed_name,
+            "stored_item_count": len(snapshot.items),
+            "displayed_item_count": detail.displayed_item_count,
+            "partial_item_count": detail.partial_item_count,
+            "unavailable_count": detail.unavailable_count,
+            "blocked_item_count": detail.blocked_item_count,
+            "block_check_unavailable_count": detail.block_check_unavailable_count,
+            "generator_diagnostics": [d.model_dump() for d in detail.generator_diagnostics],
+        },
+    )
+    if collector := get_metric_collector():
+        collector.record(
+            "feed.preview.partial_hydration_count",
+            detail.partial_item_count,
+            feed_name=snapshot.feed_name,
+        )
+        failed_generator = any(
+            diagnostic.status in {"error", "timeout", "not_configured", "not_run"}
+            for diagnostic in snapshot.generator_diagnostics
+            if diagnostic.weight > 0
+        )
+        outcome = (
+            "partial_block_check"
+            if detail.block_check_unavailable_count
+            else "partial_hydration"
+            if detail.partial_item_count
+            else "generator_failure"
+            if not detail.stored_item_count and failed_generator
+            else "empty"
+            if not detail.items
+            else "success"
+        )
+        collector.record(
+            "feed.preview.outcome_count",
+            1,
+            feed_name=snapshot.feed_name,
+            outcome=outcome,
+        )
+    return detail
+
+
+async def accept_preview_for_user(
+    request: Request,
+    user_did: str,
+    feed_name: str,
+    request_id: str,
+    body: AcceptFeedPreviewRequest,
+) -> AcceptedFeedPreviewResponse:
+    """Persist a preview's settings and stage its visible slate for one feed session."""
+    _validate_controls(feed_name, body.preferences, require_one=True)
+
+    cache = getattr(request.app.state, "feed_cache", None)
+    if cache is None:
+        raise HTTPException(status_code=500, detail="Feed cache unavailable")
+
+    cache_doc = await cache.retrieve_document(request_id)
+    if (
+        cache_doc is None
+        or cache_doc.mode not in {"preview", "accepted"}
+        or cache_doc.api_key_id is not None
+        or cache_doc.user_did != user_did
+        or cache_doc.feed_name != feed_name
+        or cache_doc.generated_at is None
+    ):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Feed preview not found")
+
+    patch = FeedPreferencesDocument.model_validate(body.preferences.model_dump(exclude_none=True))
+    cached_patch = (
+        cache_doc.preference_patch.model_dump(exclude_none=True)
+        if cache_doc.preference_patch is not None
+        else None
+    )
+    if cached_patch != patch.model_dump(exclude_none=True):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Feed preview does not match these settings",
+        )
+
+    db: AsyncClient = request.app.state.firestore
+    try:
+        accepted = await accept_feed_preview(
+            db,
+            user_did,
+            feed_name,
+            request_id,
+            patch,
+            body.displayed_item_uris,
+            ttl_seconds=DEFAULT_TTL_SECONDS,
+        )
+    except StaleFeedPreviewError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Settings changed after this preview was generated",
+        ) from exc
+    if accepted is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Feed preview not found")
+    preferences, accepted_until = accepted
+    return AcceptedFeedPreviewResponse(
+        request_id=request_id,
+        preferences=FeedPreferences.model_validate(preferences.model_dump(exclude_none=True)),
+        accepted_until=accepted_until,
+    )
+
+
+async def get_feed_detail_for_user(
+    db: AsyncClient, user_did: str, request_id: str
+) -> FeedDetailResponse:
+    """Full feed-debug detail with hydrated post data for one feed load."""
+    snapshot = await get_feed_snapshot(db, user_did, request_id)
+    if snapshot is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Feed snapshot not found",
+        )
+    return await _hydrate_snapshot(db, snapshot, user_did)
+
+
+# ---------------------------------------------------------------------------
+# Endpoints
+# ---------------------------------------------------------------------------
+
+
+@router.get("", response_model=FeedListResponse)
+async def list_feeds(
+    request: Request,
+    user_doc_id: FirebaseUser,
+) -> FeedListResponse:
+    """Return recent feed snapshots within the cache window."""
+    return await list_feeds_for_user(request.app.state.firestore, f"did:plc:{user_doc_id}")
 
 
 # ---------------------------------------------------------------------------
@@ -388,37 +591,7 @@ async def create_feed_preview(
     user_doc_id: FirebaseUser,
 ) -> FeedPreviewResponse:
     """Generate a hypothetical feed from unsaved settings and cache it briefly."""
-    feed = FEEDS.get(feed_name)
-    if feed is None or not feed.public or not feed.controls:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown feed")
-
-    supplied = body.model_fields_set
-    if any(getattr(body, control) is None for control in supplied):
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Control values cannot be null",
-        )
-    unsupported = supplied.difference(feed.controls)
-    if unsupported:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Unsupported controls for {feed_name}: {', '.join(sorted(unsupported))}",
-        )
-
-    set_traffic("preview")
-    patch = FeedPreferencesDocument.model_validate(body.model_dump(exclude_none=True))
-    snapshot = await generate_feed_preview(
-        request,
-        f"did:plc:{user_doc_id}",
-        feed_name,
-        patch,
-    )
-    return FeedPreviewResponse(
-        request_id=snapshot.request_id,
-        feed_name=feed_name,
-        generated_at=snapshot.generated_at,
-        expires_at=snapshot.expires_at,
-    )
+    return await create_preview_for_user(request, f"did:plc:{user_doc_id}", feed_name, body)
 
 
 @router.get("/previews/{request_id}", response_model=FeedDetailResponse)
@@ -429,78 +602,8 @@ async def get_feed_preview(
     user_doc_id: FirebaseUser,
 ) -> FeedDetailResponse:
     """Hydrate an owned, unexpired settings-preview cache entry."""
-    cache = getattr(request.app.state, "feed_cache", None)
-    if cache is None:
-        raise HTTPException(status_code=500, detail="Feed cache unavailable")
-
-    cache_doc = await cache.retrieve_document(request_id)
-    user_did = f"did:plc:{user_doc_id}"
-    if (
-        cache_doc is None
-        or cache_doc.mode not in {"preview", "accepted"}
-        # Slate API previews belong to the partner that made them.
-        or cache_doc.api_key_id is not None
-        or cache_doc.user_did != user_did
-        or cache_doc.feed_name is None
-        or cache_doc.generated_at is None
-    ):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Feed preview not found")
-
-    snapshot = FeedSnapshotDocument(
-        request_id=request_id,
-        items=cache_doc.items,
-        feed_name=cache_doc.feed_name,
-        generated_at=cache_doc.generated_at,
-        api_release_sha=cache_doc.api_release_sha,
-        expires_at=cache_doc.expires_at,
-        generator_diagnostics=cache_doc.generator_diagnostics,
-        items_meta=cache_doc.items_meta,
-    )
-    db: AsyncClient = request.app.state.firestore
-    detail = await _hydrate_snapshot(db, snapshot, user_did, include_unavailable=True)
+    detail = await get_preview_for_user(request, f"did:plc:{user_doc_id}", request_id)
     response.headers["Cache-Control"] = "private, no-store"
-    logger.info(
-        "Hydrated settings preview",
-        extra={
-            "request_id": request_id,
-            "feed_name": snapshot.feed_name,
-            "stored_item_count": len(snapshot.items),
-            "displayed_item_count": detail.displayed_item_count,
-            "partial_item_count": detail.partial_item_count,
-            "unavailable_count": detail.unavailable_count,
-            "blocked_item_count": detail.blocked_item_count,
-            "block_check_unavailable_count": detail.block_check_unavailable_count,
-            "generator_diagnostics": [d.model_dump() for d in detail.generator_diagnostics],
-        },
-    )
-    if collector := get_metric_collector():
-        collector.record(
-            "feed.preview.partial_hydration_count",
-            detail.partial_item_count,
-            feed_name=snapshot.feed_name,
-        )
-        failed_generator = any(
-            diagnostic.status in {"error", "timeout", "not_configured", "not_run"}
-            for diagnostic in snapshot.generator_diagnostics
-            if diagnostic.weight > 0
-        )
-        outcome = (
-            "partial_block_check"
-            if detail.block_check_unavailable_count
-            else "partial_hydration"
-            if detail.partial_item_count
-            else "generator_failure"
-            if not detail.stored_item_count and failed_generator
-            else "empty"
-            if not detail.items
-            else "success"
-        )
-        collector.record(
-            "feed.preview.outcome_count",
-            1,
-            feed_name=snapshot.feed_name,
-            outcome=outcome,
-        )
     return detail
 
 
@@ -517,80 +620,8 @@ async def accept_preview(
     user_doc_id: FirebaseUser,
 ) -> AcceptedFeedPreviewResponse:
     """Persist a preview's settings and stage its visible slate for one feed session."""
-
-    feed = FEEDS.get(feed_name)
-    if feed is None or not feed.public or not feed.controls:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown feed")
-
-    supplied = body.preferences.model_fields_set
-    if not supplied:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="At least one control is required",
-        )
-    if any(getattr(body.preferences, control) is None for control in supplied):
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Control values cannot be null",
-        )
-    unsupported = supplied.difference(feed.controls)
-    if unsupported:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Unsupported controls for {feed_name}: {', '.join(sorted(unsupported))}",
-        )
-
-    cache = getattr(request.app.state, "feed_cache", None)
-    if cache is None:
-        raise HTTPException(status_code=500, detail="Feed cache unavailable")
-
-    user_did = f"did:plc:{user_doc_id}"
-    cache_doc = await cache.retrieve_document(request_id)
-    if (
-        cache_doc is None
-        or cache_doc.mode not in {"preview", "accepted"}
-        or cache_doc.api_key_id is not None
-        or cache_doc.user_did != user_did
-        or cache_doc.feed_name != feed_name
-        or cache_doc.generated_at is None
-    ):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Feed preview not found")
-
-    patch = FeedPreferencesDocument.model_validate(body.preferences.model_dump(exclude_none=True))
-    cached_patch = (
-        cache_doc.preference_patch.model_dump(exclude_none=True)
-        if cache_doc.preference_patch is not None
-        else None
-    )
-    if cached_patch != patch.model_dump(exclude_none=True):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Feed preview does not match these settings",
-        )
-
-    db: AsyncClient = request.app.state.firestore
-    try:
-        accepted = await accept_feed_preview(
-            db,
-            user_did,
-            feed_name,
-            request_id,
-            patch,
-            body.displayed_item_uris,
-            ttl_seconds=DEFAULT_TTL_SECONDS,
-        )
-    except StaleFeedPreviewError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Settings changed after this preview was generated",
-        ) from exc
-    if accepted is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Feed preview not found")
-    preferences, accepted_until = accepted
-    return AcceptedFeedPreviewResponse(
-        request_id=request_id,
-        preferences=FeedPreferences.model_validate(preferences.model_dump(exclude_none=True)),
-        accepted_until=accepted_until,
+    return await accept_preview_for_user(
+        request, f"did:plc:{user_doc_id}", feed_name, request_id, body
     )
 
 
@@ -602,14 +633,8 @@ async def get_feed_detail(
     user_doc_id: FirebaseUser,
 ) -> FeedDetailResponse:
     """Return full feed-debug detail with hydrated post data for one feed load."""
-    db: AsyncClient = request.app.state.firestore
-
-    snapshot = await get_feed_snapshot(db, user_doc_id, request_id)
-    if snapshot is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Feed snapshot not found",
-        )
-
+    detail = await get_feed_detail_for_user(
+        request.app.state.firestore, f"did:plc:{user_doc_id}", request_id
+    )
     response.headers["Cache-Control"] = "private, no-store"
-    return await _hydrate_snapshot(db, snapshot, f"did:plc:{user_doc_id}")
+    return detail

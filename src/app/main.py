@@ -1,4 +1,3 @@
-import asyncio
 import logging
 import os
 import uuid
@@ -225,13 +224,15 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        # Finish scheduled request less hydration tasks before
-        # stopping the history service. Bound unrelated background writes too.
+        # Feed snapshot, session and discard writes run after their responses are
+        # sent. Give them a bounded window inside Cloud Run's 10 s SIGTERM grace
+        # before the Firestore client below is closed.
         try:
-            async with asyncio.timeout(10.0):
-                await xrpc.drain_background_tasks()
-        except TimeoutError:
-            logger.warning("Timed out draining request background tasks")
+            await xrpc.drain_background_tasks(timeout=5.0)
+        except Exception:
+            pass
+        # Interaction tasks may still be running. The history service stops
+        # accepting new writes and drains only its own writes and hydration.
         try:
             await app.state.request_less_history.drain()
         except Exception:
@@ -351,7 +352,7 @@ button above to set your key.
 
 Some endpoints also require the key to be granted a named **scope**. The
 endpoints that act on behalf of a specific user, `/slate/generate`,
-`/slate/interactions` and the `/users/{user_did}/…` preference endpoints,
+`/slate/interactions` and the `/users/{user_did}/…` endpoints,
 require the `user-config` scope.
 Each endpoint's description says which scope it needs; a key without it gets
 HTTP 403.
@@ -400,9 +401,11 @@ _TAGS = [
     {
         "name": "user-preferences",
         "description": (
-            "Read and update a specific user's feed controls on their behalf, with "
-            "the same validation and side effects as the user saving them in "
-            "Settings. Requires an API key with the `user-config` scope."
+            "Act on a specific user's feed settings on their behalf: read and "
+            "update their feed controls, preview a feed with unsaved settings and "
+            "accept the preview, and list recent feed loads with the pipeline detail "
+            "behind each post. Same validation and side effects as the user doing "
+            "it in Settings. Requires an API key with the `user-config` scope."
         ),
     },
     {

@@ -458,9 +458,22 @@ Deploy to Cloud Run:
 # Deploy with custom configuration
 ./scripts/deploy.sh \
   --environment prod \
-  --min-instances 2 \
-  --max-instances 50
+  --min-instances 4 \
+  --max-instances 12
 ```
+
+Instance limits are set on the service (`gcloud run deploy --min/--max`) and
+written on every deploy, so `deploy.sh` is the source of truth: prod runs
+2–8 instances and stage 1–20 (rationale in the comment above
+`API_INSTANCES_MIN_PROD`). `--min-instances`/`--max-instances` override them
+for one deploy. To change them without deploying, e.g. to raise the prod floor
+during an incident:
+
+```bash
+gcloud run services update greenearth-api-prod --region us-east1 --min 4
+```
+
+The next deploy puts them back, so make a lasting change in `deploy.sh`.
 
 The deployment script will:
 
@@ -599,8 +612,8 @@ PROJECT_ID=your-project \
   --project-id your-project \
   --region us-west1 \
   --environment prod \
-  --min-instances 2 \
-  --max-instances 50
+  --min-instances 4 \
+  --max-instances 12
 ```
 
 Deployment selects the promoted average user embedding from the environment's
@@ -628,8 +641,7 @@ Available configuration inputs across `gcp_setup.sh` and `deploy.sh`:
 - `GE_INFERENCE_BASE_URL` - Explicit inference endpoint override (highest priority)
 - `GE_INFERENCE_DOMAIN` - Domain-mapped inference host used when base URL override is not set
 - `GE_ENABLE_INFERENCE_DOMAIN_MAPPING` - Toggle mapped-domain resolution in `deploy.sh` (default: true)
-- `API_INSTANCES_MIN` - Minimum instances (default: 1)
-- `API_INSTANCES_MAX` - Maximum instances (default: 20)
+- `--min-instances` / `--max-instances` - Service-level instance limits for one deploy (defaults: prod 2–8, stage 1–20, set in `deploy.sh`)
 
 For occasional local inference development while keeping stage/prod defaults:
 
@@ -1589,7 +1601,7 @@ The two-tower generator and heavy ranker share a per-user Firestore document
 features. The loader fetches up to 80 recent likes, drops entries that cannot be
 hydrated, and keeps up to 64 usable entries, newest first. The cache stores those
 selected entries and `raw_like_count`, the number of likes fetched before
-filtering. Requests use one of two fixed, bounded stale-while-refresh policies:
+filtering. Requests use one of three fixed, bounded stale-while-refresh policies:
 
 - Normal feeds return cached history directly through 10 minutes. After 10 and
   before 30 minutes, they return stale history while a managed background task
@@ -1598,8 +1610,21 @@ filtering. Requests use one of two fixed, bounded stale-while-refresh policies:
   until 30 days, they return stale history while a background refresh runs. At
   30 days, the entry is a hard miss. Explore previews are feed requests with no
   cursor and a requested limit of 2–8 posts.
+- Tracked feeds are normal feed loads by users with `precompute_artifacts`, the
+  users the jetstream ingester tracks. Their history only changes when they
+  like or unlike a post, and the ingester stamps `invalidated_at` on their
+  document once that like is searchable (see the ingex jetstream README). They
+  return cached history directly for up to 6 hours unless it has been marked
+  since it was fetched. A marked or older entry is returned while a background
+  task refreshes it, until 24 hours; at 24 hours the entry is a hard miss.
+  The time limits only matter when a mark is lost: an ingester outage, or a
+  user who started being tracked in the last hour.
 
-Both policies share the stored history and a 30-second transactional Firestore
+A history's `fetched_at` is when its Elasticsearch fetch started, and writes
+merge into the document without touching `invalidated_at`, so a mark that lands
+while a refresh is running still makes the refreshed entry stale.
+
+All policies share the stored history and a 30-second transactional Firestore
 refresh lease, so API instances do not duplicate stale-refresh Elasticsearch
 work. A failed refresh releases the lease and sets a 60-second retry cooldown;
 the stale value remains usable until the requesting policy's serving limit or
@@ -1627,7 +1652,8 @@ still count as complete and may be cached.
 Lookups record `user_history.cache.age_seconds` and
 `user_history.cache.lookup_count`; background work records `refresh_count` and
 `write_count`, each labelled by outcome. Lookup and refresh counters also carry
-a `policy` label (`normal` or `explore`). Firestore native TTL uses `expires_at`,
+a `policy` label (`normal`, `explore` or `tracked`); a tracked lookup served
+because of a mark has outcome `invalidated`. Firestore native TTL uses `expires_at`,
 which is set to 30 days after each successful history write, regardless of the
 request policy. Serving cached history does not extend its expiration. Normal
 feeds still stop serving history at 30 minutes even though it remains stored for
@@ -1836,6 +1862,24 @@ than written as null, so a transient failure never erases a handle PostHog
 already has. `feedLoaded` takes the handle from the live PLC resolution;
 interaction events read it from the Firestore user doc that the same request
 already wrote, avoiding an extra directory round-trip on a background path.
+
+## Querying Production Metrics
+
+`scripts/query_metrics.py` summarizes one api metric from Cloud Monitoring over a window. It prints n, mean and
+bucket-bound percentiles (or a counter's sum) per label group. It's handy after a deploy and for sizing
+performance work.
+
+```bash
+pipenv run python scripts/query_metrics.py feed.request.duration_ms \
+    --by surface page --where 'metric.labels.traffic="real"'
+pipenv run python scripts/query_metrics.py firestore.op.duration_ms --env stage --hours 2 --by op
+```
+
+`scripts/repeat_loads.py` compares each user's back-to-back feed sessions in Firestore (read-only): the gap
+between them, and how many top-30 posts they share. It scans every `feed_activity` document to find active
+users (~1.4M in prod, about $0.80 of reads), so don't run it routinely.
+
+Both need `gcloud` credentials with read access to the project.
 
 ## Elasticsearch Query Profiling
 

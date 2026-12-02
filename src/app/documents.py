@@ -220,6 +220,20 @@ class FeedCacheDocument(BaseModel):
         default=None,
         description="Deterministic fingerprint of the effective generation preferences.",
     )
+    prefetch_started_at: datetime | None = Field(
+        default=None,
+        description="Lease on generating this session's next batch ahead of the reader; "
+        "cleared when the batch is appended or the attempt ends.",
+    )
+    pending_discards: list[str] = Field(
+        default_factory=list,
+        description="Low-score URIs from a prefetched batch, recorded as discarded only once "
+        "that batch is served (from item pending_discards_from on).",
+    )
+    pending_discards_from: int | None = Field(
+        default=None,
+        description="Offset of the first item of the prefetched batch pending_discards came from.",
+    )
     load_test: bool = Field(
         default=False,
         description="True when this cache entry was created by a load-test session. The cache "
@@ -787,6 +801,14 @@ class FeedSnapshotDocument(BaseModel):
     generator_legend: list[GeneratorMeta] = Field(default_factory=list)
     generator_diagnostics: list[GeneratorDiagnostic] = Field(default_factory=list)
     items_meta: list[PipelineItemMeta] = Field(default_factory=list)
+    page_offset: int = Field(
+        default=0,
+        description=(
+            "Position in its generated batch of the first item. Pages of one batch "
+            "share generated_at, and their snapshot writes run in the background, so "
+            "this orders pages whose writes land out of order."
+        ),
+    )
 
 
 class PopularityCacheDocument(BaseModel):
