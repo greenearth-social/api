@@ -326,6 +326,32 @@ def test_cpu_stays_allocated_between_requests(tmp_path: Path) -> None:
     assert "--no-cpu-throttling" in recorded_args(tmp_path, "deploy_args")
 
 
+@pytest.mark.parametrize(
+    ("arguments", "minimum", "maximum"),
+    [
+        ([], "1", "20"),
+        (["--environment", "prod"], "2", "8"),
+        (["--environment", "prod", "--min-instances", "4"], "4", "8"),
+        (["--max-instances", "6"], "1", "6"),
+    ],
+    ids=["stage", "prod", "prod-min-override", "stage-max-override"],
+)
+def test_instance_limits_are_set_on_the_service_every_deploy(
+    tmp_path: Path, arguments: list[str], minimum: str, maximum: str
+) -> None:
+    # Service-level limits written on every deploy make deploy.sh authoritative;
+    # revision-level limits are cleared so they can't override them (issue #602).
+    result = run_deploy(tmp_path, arguments)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    deploy_args = recorded_args(tmp_path, "deploy_args")
+    assert f"--min={minimum}" in deploy_args
+    assert f"--max={maximum}" in deploy_args
+    assert "--min-instances=default" in deploy_args
+    assert "--max-instances=default" in deploy_args
+    assert "--memory=1Gi" in deploy_args
+
+
 def test_posthog_secret_key_is_mounted(tmp_path: Path) -> None:
     result = run_deploy(tmp_path)
 

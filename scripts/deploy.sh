@@ -70,15 +70,34 @@ NOTIFY_BSKY_SECRET="bsky-app-password-notify-prod"
 GE_POSTHOG_HOST="https://us.i.posthog.com"
 
 # Service configuration
-API_INSTANCES_MIN="1"
-# Sized from prod telemetry (issue #389): a CPU-vs-concurrency regression over
-# two load tests puts this 1-vCPU instance's saturation point at ~25 concurrent
-# requests; --concurrency below is set well under that. Cutting concurrency
-# from its previous 80 quarters the per-instance capacity, so the ceiling here
-# is raised to compensate -- CPU-throughput math (~0.34 CPU-s/request) says the
-# already-observed peak (460 req/min) needs only ~4 instances at a sane
-# per-instance utilization target, so 20 leaves several times that headroom.
-API_INSTANCES_MAX="20"
+#
+# Instance limits are set on the service, not the revision, and every deploy
+# writes them, so these values are authoritative: a temporary
+# `gcloud run services update --min=N` lasts only until the next deploy.
+# --min-instances / --max-instances override them for one deploy.
+#
+# Prod floor (issue #602): with CPU always allocated, every floor instance is
+# billed around the clock (~$50/month at 1 vCPU). The prod peak is ~1.25 req/s,
+# using ~0.5 vCPU including post-response work, so two instances run at
+# ~25-30% CPU each, and either can carry the peak alone while the other is
+# replaced. Background work now counts toward the CPU the autoscaler watches,
+# so a busier hour adds instances for it too. Don't drop to 1: a replacement
+# takes ~20 s to start, past the AppView's 10 s feed timeout.
+#
+# Ceilings: a CPU-vs-concurrency regression over two load tests (issue #389)
+# puts this 1-vCPU instance's saturation point at ~25 concurrent requests, and
+# ~0.34 CPU-s/request means 8 instances cover ~10x today's prod peak. Stage
+# keeps 20 for load tests.
+API_INSTANCES_MIN_PROD="2"
+API_INSTANCES_MAX_PROD="8"
+API_INSTANCES_MIN_STAGE="1"
+API_INSTANCES_MAX_STAGE="20"
+# One-deploy overrides from --min-instances / --max-instances.
+API_INSTANCES_MIN=""
+API_INSTANCES_MAX=""
+# 512Mi ran at ~65% median and was OOM-killed three times on 2026-11-28/29, and
+# the smaller prod floor sends each instance twice the traffic (issue #602).
+API_MEMORY="1Gi"
 API_REQUEST_TIMEOUT="60"
 
 # Colors for output
@@ -461,13 +480,26 @@ deploy_api_service() {
     # instead of calling PostHog on every feed request (issue #602).
     deploy_cmd="$deploy_cmd --set-secrets=GE_POSTHOG_SECRET_KEY=posthog-secret-key-$ENVIRONMENT:latest"
 
-    # Resource and scaling configuration
-    deploy_cmd="$deploy_cmd --min-instances=$API_INSTANCES_MIN"
-    deploy_cmd="$deploy_cmd --max-instances=$API_INSTANCES_MAX"
+    # Resource and scaling configuration. Limits are service-level (see the
+    # comment on API_INSTANCES_MIN_PROD). Revision-level limits are cleared so a
+    # leftover per-revision value can't cap or pad them.
+    local min_instances="$API_INSTANCES_MIN_STAGE"
+    local max_instances="$API_INSTANCES_MAX_STAGE"
+    if [ "$ENVIRONMENT" = "prod" ]; then
+        min_instances="$API_INSTANCES_MIN_PROD"
+        max_instances="$API_INSTANCES_MAX_PROD"
+    fi
+    min_instances="${API_INSTANCES_MIN:-$min_instances}"
+    max_instances="${API_INSTANCES_MAX:-$max_instances}"
+    log_info "Instances: min $min_instances, max $max_instances (service-level)"
+    deploy_cmd="$deploy_cmd --min=$min_instances"
+    deploy_cmd="$deploy_cmd --max=$max_instances"
+    deploy_cmd="$deploy_cmd --min-instances=default"
+    deploy_cmd="$deploy_cmd --max-instances=default"
     deploy_cmd="$deploy_cmd --cpu=1"
-    deploy_cmd="$deploy_cmd --memory=512Mi"
+    deploy_cmd="$deploy_cmd --memory=$API_MEMORY"
     deploy_cmd="$deploy_cmd --timeout=$API_REQUEST_TIMEOUT"
-    # See the API_INSTANCES_MAX comment above (issue #389): 80 let far more
+    # See the instance-ceiling comment above (issue #389): 80 let far more
     # requests pile onto this 1-vCPU instance than it could actually run
     # concurrently, so the autoscaler didn't add instances until CPU was
     # already saturated. 20 keeps typical per-instance utilization ~75%,
@@ -920,8 +952,8 @@ while [[ $# -gt 0 ]]; do
             echo "                             use posts_recent if the quality corpus is not backfilled)"
             echo "  --average-user-embedding-uri URI  Pin this artifact instead of the promoted default"
             echo "  --without-average-user-embedding  Explicitly deploy without an average embedding"
-            echo "  --min-instances N        Minimum instances (default: 1)"
-            echo "  --max-instances N        Maximum instances (default: 20)"
+            echo "  --min-instances N        Minimum service instances, this deploy only (default: prod 2, stage 1)"
+            echo "  --max-instances N        Maximum service instances, this deploy only (default: prod 8, stage 20)"
             echo "  --timeout SECONDS        Cloud Run request timeout (default: 60)"
             echo "  --skip-ux-post-sync      Ship the current UX post manifest without syncing"
             echo "  --help                   Show this help message"

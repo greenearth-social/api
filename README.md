@@ -458,9 +458,22 @@ Deploy to Cloud Run:
 # Deploy with custom configuration
 ./scripts/deploy.sh \
   --environment prod \
-  --min-instances 2 \
-  --max-instances 50
+  --min-instances 4 \
+  --max-instances 12
 ```
+
+Instance limits are set on the service (`gcloud run deploy --min/--max`) and
+written on every deploy, so `deploy.sh` is the source of truth: prod runs
+2–8 instances and stage 1–20 (rationale in the comment above
+`API_INSTANCES_MIN_PROD`). `--min-instances`/`--max-instances` override them
+for one deploy. To change them without deploying, e.g. to raise the prod floor
+during an incident:
+
+```bash
+gcloud run services update greenearth-api-prod --region us-east1 --min 4
+```
+
+The next deploy puts them back, so make a lasting change in `deploy.sh`.
 
 The deployment script will:
 
@@ -599,8 +612,8 @@ PROJECT_ID=your-project \
   --project-id your-project \
   --region us-west1 \
   --environment prod \
-  --min-instances 2 \
-  --max-instances 50
+  --min-instances 4 \
+  --max-instances 12
 ```
 
 Deployment selects the promoted average user embedding from the environment's
@@ -628,8 +641,7 @@ Available configuration inputs across `gcp_setup.sh` and `deploy.sh`:
 - `GE_INFERENCE_BASE_URL` - Explicit inference endpoint override (highest priority)
 - `GE_INFERENCE_DOMAIN` - Domain-mapped inference host used when base URL override is not set
 - `GE_ENABLE_INFERENCE_DOMAIN_MAPPING` - Toggle mapped-domain resolution in `deploy.sh` (default: true)
-- `API_INSTANCES_MIN` - Minimum instances (default: 1)
-- `API_INSTANCES_MAX` - Maximum instances (default: 20)
+- `--min-instances` / `--max-instances` - Service-level instance limits for one deploy (defaults: prod 2–8, stage 1–20, set in `deploy.sh`)
 
 For occasional local inference development while keeping stage/prod defaults:
 
