@@ -201,6 +201,24 @@ def _age_seconds(value: datetime | None, now: datetime) -> float | None:
     return (now - _as_utc(value)).total_seconds()
 
 
+def drift_age_band(age_seconds: float | None) -> str:
+    """Coarse age of a replaced entry, for labelling refresh drift.
+
+    The edges are the fresh TTL (6 h) and the 24 h Explore TTL proposed in
+    #643: drift in the ``6h_24h`` band is what a longer TTL would serve
+    without refreshing.
+    """
+    if age_seconds is None:
+        return "unknown"
+    if age_seconds < 6 * 3600:
+        return "under_6h"
+    if age_seconds < 86_400:
+        return "6h_24h"
+    if age_seconds < 7 * 86_400:
+        return "1d_7d"
+    return "over_7d"
+
+
 def _pending_adds(entry: "FollowedUsersCacheDocument") -> list[tuple[str, str]]:
     """``pending_add_records`` as ``(rkey, did)``; malformed records are skipped."""
     adds = []
@@ -592,9 +610,12 @@ class FollowedUsersCache:
         refreshed = set(fetch.dids)
         added = len(refreshed - served)
         removed = len(served - refreshed)
+        # Labelled by how old the replaced entry was, so the drift a longer
+        # TTL would leave unrefreshed can be read per age band (#643).
+        age_band = drift_age_band(_age_seconds(previous.generated_at, datetime.now(timezone.utc)))
         if mc := get_metric_collector():
-            mc.record("follows_cache.refresh_added", added)
-            mc.record("follows_cache.refresh_removed", removed)
+            mc.record("follows_cache.refresh_added", added, age_band=age_band)
+            mc.record("follows_cache.refresh_removed", removed, age_band=age_band)
         if added or removed:
             logger.info(
                 "Followed-users refresh for %s moved the set: +%d -%d",

@@ -149,6 +149,32 @@ USER_HISTORY_CACHE_AGE_SEC_BOUNDARIES: tuple[float, ...] = (
     30 * 86_400,
 )
 
+# Age of a followed-users cache entry when it is served. Entries live up to 30
+# days (RETENTION_DAYS); the default millisecond buckets stopped at 10,000 s,
+# so everything past ~2.8 h fell in the overflow bucket. The fresh TTL (6 h)
+# and the 24 h Explore TTL proposed in #643 are exact edges, so the share of
+# lookups each policy would refresh reads off the distribution directly.
+FOLLOWS_CACHE_AGE_SEC_BOUNDARIES: tuple[float, ...] = (
+    60,
+    300,
+    900,
+    1800,
+    3600,
+    2 * 3600,
+    3 * 3600,
+    6 * 3600,
+    9 * 3600,
+    12 * 3600,
+    18 * 3600,
+    86_400,
+    36 * 3600,
+    2 * 86_400,
+    3 * 86_400,
+    7 * 86_400,
+    14 * 86_400,
+    30 * 86_400,
+)
+
 # Age of a user's previous render at a first-page load (issue #633's shadow
 # hit rate). The candidate ready-slate thresholds (5, 10, 20, 30, 60 min and
 # the 2 h stale ceiling) are exact edges so each candidate's hit rate reads off
@@ -258,6 +284,8 @@ def histogram_boundaries(name: str) -> tuple[float, ...] | None:
         return USER_HISTORY_CACHE_AGE_SEC_BOUNDARIES
     if name == "feed.ready_slate.shadow_age_seconds":
         return READY_SLATE_AGE_SEC_BOUNDARIES
+    if name == "follows_cache.age_seconds":
+        return FOLLOWS_CACHE_AGE_SEC_BOUNDARIES
     if name == "candidates.two_tower.history_size":
         # Separate no usable history from one like, up to the 64-like window.
         return (0, 1, 2, 4, 8, 16, 32, 64)

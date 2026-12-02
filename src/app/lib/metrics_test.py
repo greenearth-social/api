@@ -530,6 +530,18 @@ class TestHistogramBoundariesApplied:
         assert len([count for count in point.bucket_counts if count]) == len(ages)
         assert point.bucket_counts[-1] == 0
 
+    def test_follows_cache_age_has_exact_ttl_edges(self):
+        """The 6 h and 24 h TTLs are bucket edges, and month-old entries are finite."""
+        collector, reader = _make_collector()
+        ages = (600, 3 * 3600, 6 * 3600 + 1, 86_400 + 1, 29 * 86_400)
+        for age in ages:
+            collector.record("follows_cache.age_seconds", age)
+        point = self._points(reader, "follows_cache.age_seconds")
+        assert {6 * 3600, 86_400, 30 * 86_400} <= set(point.explicit_bounds)
+        assert point.count == len(ages)
+        assert len([count for count in point.bucket_counts if count]) == len(ages)
+        assert point.bucket_counts[-1] == 0
+
     def test_counters_are_unaffected(self):
         collector, reader = _make_collector()
         collector.record("feed.render.failure_count", 1)
