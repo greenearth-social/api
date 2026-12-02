@@ -12,7 +12,6 @@ from pydantic import BaseModel, Field
 
 from ...models import RankPredictResult, CandidatePost
 
-# Shared by the pipeline's ranker deadline and optional work inside rankers.
 try:
     RANK_MODEL_TIMEOUT_SEC: float = float(
         os.environ.get("GE_RANK_MODEL_TIMEOUT_SEC", "2.5")
@@ -39,6 +38,10 @@ class RankerExecutionError(Exception):
         self.name = name
         self.message = message
         super().__init__(f"Ranker '{name}' failed: {message}")
+
+
+class RankerTimeoutError(RankerExecutionError):
+    """A ranker or its dependency exhausted its deadline."""
 
 
 class Ranker(ABC):

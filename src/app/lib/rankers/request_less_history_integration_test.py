@@ -16,6 +16,7 @@ from ..embeddings import (
 )
 from ..user_history_cache import UserHistory, UserHistoryItem
 from . import heavy_ranker as heavy_module
+from .base import RankerExecutionError
 from .heavy_ranker import HeavyRanker
 
 USER = "did:plc:request-less-integration"
@@ -107,7 +108,7 @@ async def _rank():
         ("pending", 0.8, True),
         ("exhausted", 0.8, False),
         ("corrupt", 0.8, False),
-        ("invalid_document", 0.8, False),
+        ("missing_document", 0.8, False),
         ("partial", 0.5, True),
     ],
 )
@@ -118,9 +119,9 @@ async def test_rank_uses_only_valid_saved_features(
         [_item(state) for state in ["pending", "ready", "exhausted", "corrupt"]]
         if kind == "partial" else [_item(kind)]
     )
-    service, data, read = _service(monkeypatch, items)
-    if kind == "invalid_document":
-        data["schema_version"] = -1
+    service, _, read = _service(monkeypatch, items)
+    if kind == "missing_document":
+        read.return_value.exists = False
     hydrate = AsyncMock()
     monkeypatch.setattr(service, "_hydrate", hydrate)
 
@@ -145,6 +146,48 @@ async def test_rank_uses_only_valid_saved_features(
         )
     else:
         assert negative_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["invalid_document", "read_error"])
+async def test_saved_history_failure_fails_ranking(monkeypatch, inference, failure):
+    service, data, read = _service(monkeypatch, [_item("ready")])
+    if failure == "invalid_document":
+        data["schema_version"] = -1
+    else:
+        read.side_effect = RuntimeError("Firestore unavailable")
+    hydrate = AsyncMock()
+    monkeypatch.setattr(service, "_hydrate", hydrate)
+
+    try:
+        with pytest.raises(RankerExecutionError):
+            await _rank()
+    finally:
+        await service.drain()
+
+    read.assert_awaited_once_with()
+    hydrate.assert_not_awaited()
+    assert all(call.args[1] == [POSITIVE_AUTHOR] for call in inference.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_saved_history_read_uses_the_rankers_budget(monkeypatch, inference):
+    service, _, read = _service(monkeypatch, [_item("ready")])
+    snapshot = read.return_value
+
+    async def delayed_read():
+        # The read can exceed half a second when the caller allows more time.
+        await asyncio.sleep(0.55)
+        return snapshot
+
+    read.side_effect = delayed_read
+    try:
+        result = await asyncio.wait_for(_rank(), timeout=1)
+    finally:
+        await service.drain()
+
+    assert result.result.rankings[0].rank_score == pytest.approx(0.5)
+    assert inference.await_count == 2
 
 
 @pytest.mark.asyncio

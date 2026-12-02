@@ -1,5 +1,6 @@
 """RequestLess adjustment through the shared ranker and its public surfaces."""
 
+import asyncio
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -14,6 +15,9 @@ from ..lib.embeddings import encode_float32_b64
 from ..lib.feed_cache import InMemoryFeedCache
 from ..lib.firebase_auth import verify_firebase_auth
 from ..lib.rankers import heavy_ranker
+from ..lib.rankers import perspective as perspective_ranker
+from ..lib.rankers import predict as predict_module
+from ..lib.rankers.base import RankerResult
 from ..lib.request_context import reset_traffic, set_traffic
 from ..lib.request_less_history import RequestLessHistory, RequestLessHistoryItem
 from ..lib.user_history_cache import UserHistory, UserHistoryItem
@@ -22,8 +26,10 @@ from ..models import (
     CandidateGenerateResult,
     CandidatePost,
     FeedCursor,
+    RankedCandidate,
     RankModelSpec,
     RankPredictRequest,
+    RankPredictResult,
 )
 from ..security import verify_api_key
 from . import slate, xrpc
@@ -58,10 +64,10 @@ def ranking_surfaces(monkeypatch):
     monkeypatch.setattr(posthog_client, "_posthog_client", posthog)
     monkeypatch.setattr(metrics, "_metric_collector", None)
     monkeypatch.setenv("GE_FEED_CONTEXT_SECRET", "request-less-integration-secret")
-    monkeypatch.setattr(app.state, "es", AsyncMock(), raising=False)
-    monkeypatch.setattr(app.state, "firestore", MagicMock(), raising=False)
+    monkeypatch.setitem(app.state._state, "es", AsyncMock())
+    monkeypatch.setitem(app.state._state, "firestore", MagicMock())
     cache = InMemoryFeedCache()
-    monkeypatch.setattr(app.state, "feed_cache", cache, raising=False)
+    monkeypatch.setitem(app.state._state, "feed_cache", cache)
     monkeypatch.setitem(app.dependency_overrides, verify_api_key, lambda: "test-key")
     monkeypatch.setitem(
         app.dependency_overrides, slate.require_user_config_scope, lambda: "test-key"
@@ -150,7 +156,7 @@ def ranking_surfaces(monkeypatch):
     traffic_token = set_traffic("real")
     try:
         yield SimpleNamespace(
-            client=TestClient(app),
+            client=TestClient(app, raise_server_exceptions=False),
             candidates=candidates,
             flag=flag,
             posthog=posthog,
@@ -164,26 +170,24 @@ def ranking_surfaces(monkeypatch):
         xrpc._clear_initial_request_cache()
 
 
-def _render_surface(state, surface, *, limit=9, cursor=None):
+def _request_surface(state, surface, *, limit=9, cursor=None, ranker="heavy_ranker", models=None):
+    model_specs = models if models is not None else [{"name": ranker, "weight": 1.0}]
     if surface == "direct":
-        response = state.client.post(
+        return state.client.post(
             "/rank/predict",
             json={
                 "user_did": USER_DID,
-                "models": [{"name": "heavy_ranker", "weight": 1.0}],
+                "models": model_specs,
                 "candidates": [candidate.model_dump(mode="json") for candidate in state.candidates],
             },
         )
-        assert response.status_code == 200, response.text
-        items = response.json()["rankings"]
-        return SimpleNamespace(items=items, cursor=None)
     if surface in {"slate", "slate_preview"}:
         body = {
             "feed_name": "partner-feed",
             "user_did": USER_DID,
             "limit": limit,
             "generators": [{"name": "popularity", "weight": 1.0}],
-            "rankers": [{"name": "heavy_ranker", "weight": 1.0}],
+            "rankers": model_specs,
             "diversify": False,
             "preview": surface == "slate_preview",
         }
@@ -194,15 +198,24 @@ def _render_surface(state, surface, *, limit=9, cursor=None):
                 "limit": limit,
                 "cursor": cursor,
             }
-        response = state.client.post("/slate/generate", json=body)
-        assert response.status_code == 200, response.text
-        return SimpleNamespace(items=response.json()["items"], cursor=response.json()["cursor"])
+        return state.client.post("/slate/generate", json=body)
     if surface == "xrpc":
         params = {"feed": FEED_URI, "limit": limit}
         if cursor is not None:
             params["cursor"] = cursor
-        response = state.client.get("/xrpc/app.bsky.feed.getFeedSkeleton", params=params)
-        assert response.status_code == 200, response.text
+        return state.client.get("/xrpc/app.bsky.feed.getFeedSkeleton", params=params)
+    assert surface == "settings_preview"
+    return state.client.post("/api/feeds/your-feed/preview", json={})
+
+
+def _render_surface(state, surface, *, limit=9, cursor=None, models=None):
+    response = _request_surface(state, surface, limit=limit, cursor=cursor, models=models)
+    assert response.status_code == 200, response.text
+    if surface == "direct":
+        return SimpleNamespace(items=response.json()["rankings"], cursor=None)
+    if surface in {"slate", "slate_preview"}:
+        return SimpleNamespace(items=response.json()["items"], cursor=response.json()["cursor"])
+    if surface == "xrpc":
         next_cursor = response.json()["cursor"]
         cached = state.cache._docs[FeedCursor.decode(next_cursor).id]
         by_uri = {item.at_uri: item.model_dump() for item in cached.items_meta}
@@ -211,8 +224,6 @@ def _render_surface(state, surface, *, limit=9, cursor=None):
             cursor=next_cursor,
         )
     assert surface == "settings_preview"
-    response = state.client.post("/api/feeds/your-feed/preview", json={})
-    assert response.status_code == 200, response.text
     cached = state.cache._docs[response.json()["request_id"]]
     return SimpleNamespace(items=[item.model_dump() for item in cached.items_meta], cursor=None)
 
@@ -247,6 +258,273 @@ def test_request_less_adjustment_is_shared_by_all_ranking_surfaces(
     ]
     assert len(flag_calls) == 1
     assert flag_calls[0].args == (USER_DID,)
+
+
+@pytest.mark.parametrize(
+    "surface", ["direct", "slate", "slate_preview", "xrpc", "settings_preview"]
+)
+@pytest.mark.parametrize("diagnostic_name", ["heavy_ranker", "perspective"])
+@pytest.mark.parametrize("outcome", ["success", "error", "dependency_timeout", "deadline"])
+def test_zero_weight_rankers_are_optional_diagnostics_on_every_ranking_surface(
+    ranking_surfaces, monkeypatch, surface, diagnostic_name, outcome
+):
+    state = ranking_surfaces
+    state.flag["enabled"] = False
+    active_name = "perspective" if diagnostic_name == "heavy_ranker" else "heavy_ranker"
+    xrpc.get_user.return_value = UserDocument(
+        user_did=USER_DID, purpose=1.0 if diagnostic_name == "heavy_ranker" else 0.0
+    )
+    models = [
+        {"name": diagnostic_name, "weight": 0.0},
+        {"name": active_name, "weight": 1.0},
+    ]
+    cancelled = []
+    diagnostic_scores = dict(zip(URIS, (0.1, 0.5, 0.9), strict=True))
+
+    async def diagnostic(*_args):
+        if outcome == "deadline":
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0)
+                cancelled.append(True)
+        if outcome == "dependency_timeout":
+            raise TimeoutError("diagnostic dependency deadline")
+        if outcome == "error":
+            raise RuntimeError("diagnostic service unavailable")
+        return RankerResult(
+            model=diagnostic_name,
+            result=RankPredictResult(rankings=[
+                RankedCandidate(at_uri=uri, rank=index, rank_score=diagnostic_scores[uri])
+                for index, uri in enumerate(reversed(URIS), start=1)
+            ]),
+        )
+
+    diagnostic_predict = AsyncMock(side_effect=diagnostic)
+    monkeypatch.setattr(predict_module.get_ranker(diagnostic_name), "predict", diagnostic_predict)
+    if outcome == "deadline":
+        monkeypatch.setattr(predict_module, "RANK_MODEL_TIMEOUT_SEC", 0.1)
+    score = AsyncMock(return_value=dict(zip(URIS, (0.8, 0.6, 0.4), strict=True)))
+    monkeypatch.setattr(perspective_ranker, "score_candidates", score)
+    monkeypatch.setitem(
+        FEEDS,
+        "your-feed",
+        FEEDS["your-feed"].model_copy(
+            update={
+                "rank_request_template": RankPredictRequest(
+                    candidates=[], user_did=USER_DID, models=models
+                ),
+            }
+        ),
+    )
+
+    result = _render_surface(state, surface, models=models)
+
+    assert [item["at_uri"] for item in result.items] == URIS
+    assert [item["rank_score"] for item in result.items] == pytest.approx([0.8, 0.6, 0.4])
+    diagnostic_predict.assert_awaited_once()
+    state.request_less.assert_not_called()
+    if active_name == "heavy_ranker":
+        state.inference.assert_awaited_once()
+        score.assert_not_called()
+    else:
+        score.assert_awaited_once()
+        state.inference.assert_not_called()
+    if outcome == "deadline":
+        assert cancelled == [True]
+    if surface in {"xrpc", "settings_preview"}:
+        assert state.cache._docs
+        for cached in state.cache._docs.values():
+            for item in cached.items_meta:
+                by_name = {model.name: model for model in item.model_scores}
+                assert by_name[active_name].weight == 1.0
+                if outcome == "success":
+                    assert set(by_name) == {active_name, diagnostic_name}
+                    assert by_name[diagnostic_name].weight == 0.0
+                    assert by_name[diagnostic_name].score == diagnostic_scores[item.at_uri]
+                else:
+                    assert set(by_name) == {active_name}
+
+
+@pytest.mark.parametrize(
+    "surface", ["direct", "slate", "slate_preview", "xrpc", "settings_preview"]
+)
+@pytest.mark.parametrize("failure", ["inference", "timeout"])
+def test_request_less_failure_fails_every_ranking_surface(
+    ranking_surfaces, monkeypatch, surface, failure
+):
+    state = ranking_surfaces
+    predict = state.inference.side_effect
+    negative_cancelled = []
+
+    async def fail_negative(history_embeddings, *args, **kwargs):
+        if history_embeddings == [[-1.0, 0.0]]:
+            if failure == "timeout":
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    negative_cancelled.append(True)
+            raise RuntimeError("RequestLess inference unavailable")
+        return await predict(history_embeddings, *args, **kwargs)
+
+    state.inference.side_effect = fail_negative
+    if failure == "timeout":
+        monkeypatch.setattr(predict_module, "RANK_MODEL_TIMEOUT_SEC", 0.1)
+
+    # Other feature flags, including fail-fast, are false in this fixture.
+    # A required score failure must not return positive-only or unranked posts.
+    response = _request_surface(state, surface)
+
+    assert response.status_code == (502 if surface == "direct" else 500), response.text
+    state.request_less.assert_awaited_once_with(USER_DID)
+    assert state.inference.await_count == 2
+    assert not state.cache._docs
+    slate.save_api_slate.assert_not_awaited()
+    if failure == "timeout":
+        assert negative_cancelled == [True]
+
+
+@pytest.mark.parametrize(
+    "surface", ["direct", "slate", "slate_preview", "xrpc", "settings_preview"]
+)
+@pytest.mark.parametrize("failure", ["inference", "timeout", "features"])
+def test_positive_heavy_failure_fails_every_ranking_surface(
+    ranking_surfaces, monkeypatch, surface, failure
+):
+    state = ranking_surfaces
+    state.flag["enabled"] = False
+    positive_cancelled = []
+
+    async def fail_positive(*_args, **_kwargs):
+        if failure == "timeout":
+            try:
+                await asyncio.Event().wait()
+            finally:
+                positive_cancelled.append(True)
+        raise RuntimeError("Positive inference unavailable")
+
+    if failure == "features":
+        monkeypatch.setattr(
+            heavy_ranker,
+            "fetch_user_history_features",
+            AsyncMock(side_effect=RuntimeError("Like history unavailable")),
+        )
+    else:
+        state.inference.side_effect = fail_positive
+    if failure == "timeout":
+        monkeypatch.setattr(predict_module, "RANK_MODEL_TIMEOUT_SEC", 0.1)
+
+    response = _request_surface(state, surface)
+
+    assert response.status_code == (502 if surface == "direct" else 500), response.text
+    state.request_less.assert_not_awaited()
+    assert not state.cache._docs
+    slate.save_api_slate.assert_not_awaited()
+    if failure == "features":
+        state.inference.assert_not_awaited()
+    else:
+        state.inference.assert_awaited_once()
+    if failure == "timeout":
+        assert positive_cancelled == [True]
+
+
+@pytest.mark.parametrize("surface", ["direct", "slate"])
+@pytest.mark.parametrize(
+    "outputs", [[], [0.5], [0.8, float("nan"), 0.4]], ids=["empty", "mismatch", "invalid"]
+)
+def test_malformed_positive_scores_fail_the_request(ranking_surfaces, surface, outputs):
+    state = ranking_surfaces
+    state.flag["enabled"] = False
+    state.inference.side_effect = None
+    state.inference.return_value = outputs
+
+    response = _request_surface(state, surface)
+
+    assert response.status_code == (502 if surface == "direct" else 500), response.text
+    state.inference.assert_awaited_once()
+    assert not state.cache._docs
+    slate.save_api_slate.assert_not_awaited()
+
+
+@pytest.mark.parametrize("surface", ["direct", "slate"])
+@pytest.mark.parametrize("failure", ["inference", "timeout"])
+def test_empty_history_heavy_failures_also_fail_the_request(
+    ranking_surfaces, monkeypatch, surface, failure
+):
+    state = ranking_surfaces
+    cancelled = []
+
+    async def fail_inference(*_args, **_kwargs):
+        if failure == "timeout":
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.append(True)
+        raise RuntimeError("Empty-history inference unavailable")
+
+    state.inference.side_effect = fail_inference
+    if failure == "timeout":
+        monkeypatch.setattr(predict_module, "RANK_MODEL_TIMEOUT_SEC", 0.1)
+
+    response = _request_surface(state, surface, ranker="heavy_ranker_empty_history")
+
+    assert response.status_code == (502 if surface == "direct" else 500), response.text
+    state.inference.assert_awaited_once()
+    state.request_less.assert_not_awaited()
+    assert not state.cache._docs
+    slate.save_api_slate.assert_not_awaited()
+    if failure == "timeout":
+        assert cancelled == [True]
+
+
+@pytest.mark.parametrize(
+    "surface", ["direct", "slate", "slate_preview", "xrpc", "settings_preview"]
+)
+@pytest.mark.parametrize("failure", ["deadline", "dependency_timeout", "error"])
+def test_perspective_execution_failure_fails_every_ranking_surface(
+    ranking_surfaces, monkeypatch, surface, failure
+):
+    state = ranking_surfaces
+    cancelled = []
+
+    async def fail_scoring(_candidates):
+        if failure == "deadline":
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.append(True)
+        if failure == "dependency_timeout":
+            raise TimeoutError("Perspective API retries exhausted")
+        raise RuntimeError("Perspective unavailable")
+
+    score = AsyncMock(side_effect=fail_scoring)
+    monkeypatch.setattr(perspective_ranker, "score_candidates", score)
+    monkeypatch.setattr(predict_module, "RANK_MODEL_TIMEOUT_SEC", 0.1)
+    monkeypatch.setitem(
+        FEEDS,
+        "your-feed",
+        FEEDS["your-feed"].model_copy(
+            update={
+                "rank_request_template": RankPredictRequest(
+                    candidates=[],
+                    user_did=USER_DID,
+                    models=[RankModelSpec(name="perspective", weight=1.0)],
+                ),
+            }
+        ),
+    )
+
+    # Fail-fast is disabled in this fixture. Execution failures must still fail the
+    # request before any unranked slate can be returned or cached.
+    response = _request_surface(state, surface, ranker="perspective")
+
+    assert response.status_code == (502 if surface == "direct" else 500), response.text
+    score.assert_awaited_once()
+    state.inference.assert_not_awaited()
+    assert not state.cache._docs
+    slate.save_api_slate.assert_not_awaited()
+    if failure == "deadline":
+        assert cancelled == [True]
 
 
 @pytest.mark.parametrize("surface", ["slate", "xrpc"])

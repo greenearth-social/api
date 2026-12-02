@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
+from elastic_transport import ConnectionTimeout
 
 from . import user_history_cache as user_history_module
 from .elasticsearch import DEFAULT_LIKED_POSTS_LIMIT
@@ -571,7 +572,8 @@ def _install_index_hydration(
 
 
 @pytest.mark.asyncio
-async def test_cache_hit_skips_elasticsearch(monkeypatch):
+@pytest.mark.parametrize("require_complete", [False, True])
+async def test_cache_hit_skips_elasticsearch(monkeypatch, require_complete):
     cached = UserHistory(
         items=[
             UserHistoryItem(
@@ -589,7 +591,9 @@ async def test_cache_hit_skips_elasticsearch(monkeypatch):
     monkeypatch.setattr(user_history_module, "fetch_recent_liked_post_uris_and_times", recent)
     monkeypatch.setattr(user_history_module, "fetch_post_embeddings_and_metadata", hydrate)
 
-    assert await fetch_user_history_features(object(), "did:plc:user1") == cached
+    assert await fetch_user_history_features(
+        object(), "did:plc:user1", require_complete=require_complete
+    ) == cached
     recent.assert_not_awaited()
     hydrate.assert_not_awaited()
 
@@ -747,7 +751,8 @@ def test_cache_counter_policy_can_override_request_context(monkeypatch, metric, 
 
 
 @pytest.mark.asyncio
-async def test_cache_miss_fetches_aligns_and_stores_history(monkeypatch):
+@pytest.mark.parametrize("require_complete", [False, True])
+async def test_cache_miss_fetches_aligns_and_stores_history(monkeypatch, require_complete):
     cache = _FakeCache()
     set_user_history_cache(cache)
     monkeypatch.setattr(
@@ -780,7 +785,9 @@ async def test_cache_miss_fetches_aligns_and_stores_history(monkeypatch):
     monkeypatch.setattr(user_history_module, "fetch_post_embeddings_and_metadata", hydrate)
     es = object()
 
-    history = await fetch_user_history_features(es, "did:plc:user1")
+    history = await fetch_user_history_features(
+        es, "did:plc:user1", require_complete=require_complete
+    )
     await cache.drain()
 
     assert history.items == [
@@ -890,6 +897,66 @@ async def test_partial_hydration_returns_available_history_without_caching(
         assert cache.store_calls == []
         assert cache.claim_calls == []
         assert cache.value is (expired if cache_state == "expired" else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_index", ["posts", "replies"])
+@pytest.mark.parametrize("failure_kind", ["error", "timeout"])
+async def test_required_history_rejects_a_failed_index_even_when_sibling_is_empty(
+    monkeypatch, failed_index, failure_kind
+):
+    cache = _FakeCache()
+    set_user_history_cache(cache)
+    cancelled_indexes: set[str] = set()
+    recent, hydrate = _install_index_hydration(
+        monkeypatch,
+        failures={failed_index: RuntimeError("index unavailable")} if failure_kind == "error" else {},
+        stalled_indexes={failed_index} if failure_kind == "timeout" else set(),
+        empty_indexes=("posts", "replies"),
+        cancelled_indexes=cancelled_indexes,
+    )
+    monkeypatch.setattr(user_history_module, "USER_HISTORY_ES_FETCH_TIMEOUT_SECONDS", 0.01)
+
+    error_type = TimeoutError if failure_kind == "timeout" else RuntimeError
+    with pytest.raises(error_type) as exc_info:
+        await asyncio.wait_for(
+            fetch_user_history_features(object(), "did:plc:user1", require_complete=True),
+            timeout=1,
+        )
+
+    if failure_kind == "error":
+        assert str(exc_info.value) == "index unavailable"
+    recent.assert_awaited_once()
+    assert hydrate.await_count == 2
+    assert cancelled_indexes == ({failed_index} if failure_kind == "timeout" else set())
+    assert cache.store_calls == []
+    assert cache._pending_histories == {}
+    assert cache._tasks == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [RuntimeError("posts unavailable"), TimeoutError("search deadline"), ConnectionTimeout("ES deadline")],
+)
+async def test_required_history_rejects_partial_history_shared_by_request_cache(monkeypatch, failure):
+    recent, hydrate = _install_index_hydration(
+        monkeypatch, failures={"posts": failure}
+    )
+    es = object()
+
+    async with request_cache_scope():
+        partial = await fetch_user_history_features(es, "did:plc:user1")
+        assert partial.liked_uris == ["at://liked/reply"]
+
+        with pytest.raises(type(failure)) as exc_info:
+            await fetch_user_history_features(es, "did:plc:user1", require_complete=True)
+
+        assert exc_info.value is failure
+        assert await fetch_user_history_features(es, "did:plc:user1") is partial
+
+    recent.assert_awaited_once()
+    assert hydrate.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -1188,6 +1255,26 @@ async def test_both_hydration_failures_raise_and_are_not_cached(monkeypatch, cap
         await cache.drain()
         assert cache.store_calls == []
         assert cache._pending_histories == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timed_out_index", ["posts", "replies"])
+@pytest.mark.parametrize("timeout_type", [TimeoutError, ConnectionTimeout])
+async def test_hydration_timeout_takes_priority_over_sibling_error(
+    monkeypatch, timed_out_index, timeout_type
+):
+    timeout = timeout_type("search deadline")
+    failures = {
+        index: timeout if index == timed_out_index else RuntimeError("index unavailable")
+        for index in ("posts", "replies")
+    }
+    _recent, hydrate = _install_index_hydration(monkeypatch, failures=failures)
+
+    with pytest.raises(timeout_type) as exc_info:
+        await fetch_user_history_features(object(), "did:plc:user1", require_complete=True)
+
+    assert exc_info.value is timeout
+    assert hydrate.await_count == 2
 
 
 @pytest.mark.asyncio

@@ -506,6 +506,27 @@ def test_request_less_heavy_ranker_is_disabled_without_flag_snapshot():
     assert request_less_heavy_ranker_enabled(client, USER_DID) is False
 
 
+@pytest.mark.parametrize("remote_error", [False, True], ids=["missing-flag", "network-error"])
+def test_request_less_heavy_ranker_is_disabled_for_unresolved_sdk_evaluation(remote_error):
+    client = Posthog("phc_test", host="https://posthog.invalid", send=False)
+    try:
+        # Exercise the SDK's empty snapshot after either a missing flag or a
+        # swallowed remote error, with HTTP and exposure events kept offline.
+        with (
+            patch(
+                "posthog.client.flags",
+                return_value={"featureFlags": {}},
+                side_effect=ConnectionError("PostHog unavailable") if remote_error else None,
+            ) as request,
+            patch.object(client, "capture"),
+            patch.object(client, "disabled", False),
+        ):
+            assert request_less_heavy_ranker_enabled(client, USER_DID) is False
+            request.assert_called_once()
+    finally:
+        client.shutdown()
+
+
 @pytest.mark.parametrize("failure_source", ["evaluation", "access"])
 def test_request_less_heavy_ranker_is_disabled_when_flag_lookup_fails(failure_source):
     client = MagicMock()

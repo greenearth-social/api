@@ -35,7 +35,6 @@ from .metrics import get_metric_collector
 from .request_cache import request_cache_scope
 from .user_history_cache import (
     USER_HISTORY_CACHE_BACKGROUND_TIMEOUT_SECONDS,
-    USER_HISTORY_CACHE_READ_TIMEOUT_SECONDS,
     USER_HISTORY_MODEL_LIMIT,
 )
 
@@ -260,46 +259,42 @@ class RequestLessHistoryService:
         """Return saved features and schedule eligible work without awaiting it.
 
         Hydration never changes this returned snapshot; saved results become
-        available on a later read. A missing or unreadable document returns an
-        empty history without falling back to synchronous ES work. An invalid
-        embedding only makes that entry's returned features unavailable; its
-        feedback and the rest of the history are still returned.
+        available on a later read. A missing document returns an empty history
+        without falling back to synchronous ES work. Reads use the caller's
+        deadline and propagate errors. An invalid embedding only makes that
+        entry's returned features unavailable; its feedback and the rest of
+        the history are still returned.
         """
-        try:
-            async with asyncio.timeout(USER_HISTORY_CACHE_READ_TIMEOUT_SECONDS):
-                snapshot = await self._document(user_did).get()
-            if not snapshot.exists:
-                return RequestLessHistory([])
-            history = _parse_history(snapshot.to_dict(), user_did)
-            items = []
-            for item in history.items:
-                embedding = None
-                if item.embedding_b64 is not None:
-                    try:
-                        embedding = decode_float32_b64(item.embedding_b64)
-                        if not _valid_embedding(embedding):
-                            raise ValueError("Invalid saved requestLess embedding")
-                    except ValueError:
-                        logger.warning(
-                            "Ignoring invalid saved requestLess embedding for %s",
-                            item.at_uri,
-                            exc_info=True,
-                        )
-                        # Exclude only the returned embedding. Keep the stored
-                        # feedback and retry budget unchanged, without repair.
-                        embedding = None
-                items.append(RequestLessHistoryItem(
-                    item.at_uri, item.received_at, embedding,
-                    item.author_did, item.like_count,
-                ))
-            # If any posts need hydration, schedule a background task. The
-            # schedule_hydration() function will handle concurrent calls and avoid duplicate work.
-            if any(item.eligible(_now()) for item in history.items):
-                self.schedule_hydration(user_did)
-            return RequestLessHistory(items)
-        except Exception:
-            logger.warning("Failed to read requestLess history", exc_info=True)
+        snapshot = await self._document(user_did).get()
+        if not snapshot.exists:
             return RequestLessHistory([])
+        history = _parse_history(snapshot.to_dict(), user_did)
+        items = []
+        for item in history.items:
+            embedding = None
+            if item.embedding_b64 is not None:
+                try:
+                    embedding = decode_float32_b64(item.embedding_b64)
+                    if not _valid_embedding(embedding):
+                        raise ValueError("Invalid saved requestLess embedding")
+                except ValueError:
+                    logger.warning(
+                        "Ignoring invalid saved requestLess embedding for %s",
+                        item.at_uri,
+                        exc_info=True,
+                    )
+                    # Exclude only the returned embedding. Keep the stored
+                    # feedback and retry budget unchanged, without repair.
+                    embedding = None
+            items.append(RequestLessHistoryItem(
+                item.at_uri, item.received_at, embedding,
+                item.author_did, item.like_count,
+            ))
+        # If any posts need hydration, schedule a background task. The
+        # schedule_hydration() function will handle concurrent calls and avoid duplicate work.
+        if any(item.eligible(_now()) for item in history.items):
+            self.schedule_hydration(user_did)
+        return RequestLessHistory(items)
 
     async def _claim_due(self, user_did: str) -> list[_HydrationClaim]:
         """Reserve eligible attempts atomically before any ES work starts.
@@ -495,6 +490,8 @@ def set_request_less_history_service(service: RequestLessHistoryService | None) 
 
 
 async def fetch_request_less_history_features(user_did: str) -> RequestLessHistory:
-    """Read saved history and schedule eligible retries without awaiting hydration."""
+    """Read saved history, requiring an available service and propagating errors."""
     service = get_request_less_history_service()
-    return await service.retrieve(user_did) if service else RequestLessHistory([])
+    if service is None:
+        raise RuntimeError("RequestLess history service is not configured")
+    return await service.retrieve(user_did)

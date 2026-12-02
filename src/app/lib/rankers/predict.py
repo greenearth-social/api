@@ -10,6 +10,9 @@ import asyncio
 import logging
 import statistics
 
+import httpx
+from elastic_transport import ConnectionTimeout
+
 from ...models import RankedCandidate, RankPredictRequest, RankPredictResult
 from ..feed_debug import current_recorder
 from ..telemetry import timed
@@ -19,6 +22,7 @@ from .base import (
     RankerError,
     RankerExecutionError,
     RankerResult,
+    RankerTimeoutError,
     get_ranker,
 )
 from ..metrics import get_metric_collector
@@ -39,31 +43,50 @@ async def _run_one(
     request: RankPredictRequest,
     name: str,
     ranker: Ranker,
+    *,
+    required: bool,
 ) -> RankerResult:
+    outcome = "success"
+    metric_attrs = {"model_name": name, "role": "required" if required else "diagnostic"}
     try:
         async with timed(
             logger,
             "rank.model.duration_ms",
             record_metric=True,
-            metric_attrs={"model_name": name},
+            metric_attrs=metric_attrs,
             n_candidates=len(request.candidates),
         ):
             return await asyncio.wait_for(
                 ranker.predict(es, user_did, request.candidates),
                 timeout=RANK_MODEL_TIMEOUT_SEC,
             )
-    except RankerError:
+    except asyncio.CancelledError:
+        outcome = "cancelled"
         raise
-    except RankerExecutionError:
-        raise
-    except TimeoutError:
+    except (RankerTimeoutError, TimeoutError, httpx.TimeoutException, ConnectionTimeout) as exc:
+        outcome = "timeout"
         logger.warning(
-            "Ranker '%s' timed out after %.1fs", name, RANK_MODEL_TIMEOUT_SEC
+            "Ranker '%s' timed out (configured budget %.1fs)", name, RANK_MODEL_TIMEOUT_SEC
         )
+        if isinstance(exc, RankerTimeoutError):
+            raise
+        raise RankerTimeoutError(name, "timed out") from exc
+    except (RankerError, RankerExecutionError):
+        outcome = "error"
         raise
     except Exception as exc:
+        outcome = "error"
         logger.exception("Ranker '%s' failed", name)
         raise RankerExecutionError(name, str(exc) or exc.__class__.__name__) from exc
+    finally:
+        # One terminal outcome per executed model.
+        # Caller cancellation is distinct from this ranker's own deadline.
+        collector = get_metric_collector()
+        if collector is not None:
+            try:
+                collector.record("rank.model.outcome_count", 1, **metric_attrs, outcome=outcome)
+            except Exception:
+                logger.exception("Failed to record ranker outcome")
 
 
 async def run_predict(
@@ -72,13 +95,15 @@ async def run_predict(
 ) -> RankPredictResult:
     """Rank the supplied candidates by combining the requested rank models.
 
-    Each model runs in parallel and supplies scores ready for combination.
+    Models run in parallel. Positive-weight models supply scores for combination;
+    zero-weight models supply diagnostic scores and their failures are ignored.
     Scores are combined directly via a weighted average, with weights
     normalized to sum to 1. Individual contributions and their medians retain
     their signs; only the combined score is floored at zero, before politics.
     The final ordering is by combined score, descending, with ties broken by
     original candidate order.
-    If a candidate at_uri has no valid scores from any model, it is dropped.
+    If a candidate at_uri has no valid scores from any positive-weight model,
+    it is dropped.
     If it has a score from at least one model but not the others, the median
     (per-model results) is filled in for those missing scores.
     """
@@ -95,15 +120,21 @@ async def run_predict(
             raise RankModelNotFoundError(spec.name)
         resolved.append((spec.name, spec.weight, ranker))
 
-    # return_exceptions=True so one ranker timing out doesn't cancel the
-    # others mid-flight and discard their already-completed results.
+    # Collect every result before choosing which failure to propagate so a
+    # fallback-eligible error cannot mask an execution failure.
     results = await asyncio.gather(
         *(
-            _run_one(es, request.user_did, request, name, ranker)
-            for name, _weight, ranker in resolved
+            _run_one(es, request.user_did, request, name, ranker, required=weight > 0)
+            for name, weight, ranker in resolved
         ),
         return_exceptions=True,
     )
+
+    # Required execution failures (including timeouts) must reach the feed
+    # pipeline even when another model returned a fallback-eligible error first.
+    for (_name, weight, _ranker), result in zip(resolved, results):
+        if weight > 0 and isinstance(result, RankerExecutionError):
+            raise result
 
     rec = current_recorder()
 
@@ -114,13 +145,9 @@ async def run_predict(
     models_with_valid_results: list[tuple[str, float, Ranker]] = [] # filtered version of resolved
     for (name, weight, ranker), result in zip(resolved, results):
         if isinstance(result, BaseException):
-            # A disabled model is best-effort for transparency only. It must
-            # never prevent a pure single-model ranking from succeeding.
-            if weight == 0:
-                continue
-            # A model that timed out contributes no scores, same as one that
-            # returned zero valid rankings. Any other error still propagates.
-            if isinstance(result, TimeoutError):
+            # Diagnostic failures are already recorded by _run_one. Cancellation
+            # remains control flow and must not turn into a successful request.
+            if weight == 0 and isinstance(result, Exception):
                 continue
             raise result
 
@@ -147,12 +174,12 @@ async def run_predict(
         (c.at_uri, c.politics_score) for c in request.candidates if c.at_uri
     ]
     valid_uris_and_politics_scores = []
-    active_model_names = {name for name, weight, _ranker in models_with_valid_results if weight > 0}
+    active_models = [model for model in models_with_valid_results if model[1] > 0]
+    active_model_names = {name for name, _weight, _ranker in active_models}
     scores_by_model: dict[str, dict[str, float]] = {}  # {model_name: {uri: score}}
     dropped_candidate_count = 0
     for uri, politics_score in candidate_uris_and_politics_scores:
-        # Zero-weight models are recorded for transparency, but only an active
-        # model can make a candidate eligible for the ranked result set.
+        # Diagnostic scores cannot admit a candidate that no required model scored.
         if not any(name in results_by_candidate.get(uri, {}) for name in active_model_names):
             dropped_candidate_count += 1
             continue
@@ -180,12 +207,12 @@ async def run_predict(
                 raw_scores=raw_scores_by_model.get(model_name, {}),
             )
 
-    total_weight = sum(weight for _name, weight, _ranker in models_with_valid_results)
+    total_weight = sum(weight for _name, weight, _ranker in active_models)
 
     def _combined(at_uri: str) -> float:
         return sum(
             (weight / total_weight) * scores_by_model[name].get(at_uri, 0.0)
-            for name, weight, _ in models_with_valid_results
+            for name, weight, _ in active_models
         )
 
     candidates_with_scores_initial_order = [

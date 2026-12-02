@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import UTC, datetime
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import ValidationError
@@ -15,8 +16,9 @@ from ...models import (
 )
 from ..feed_debug import FeedDebugRecorder, feed_debug_scope
 from . import predict as predict_module
-from .base import RankerExecutionError, RankerResult
+from .base import RankerError, RankerExecutionError, RankerResult, RankerTimeoutError
 from .candidate_score import CandidateScoreRanker
+from .heavy_ranker import HeavyRanker
 
 
 class StubRanker:
@@ -125,14 +127,19 @@ def test_run_predict_wraps_unexpected_ranker_failure(monkeypatch):
         )
 
 
-def test_run_predict_raises_for_unknown_model(monkeypatch):
-    monkeypatch.setattr(predict_module, "get_ranker", lambda name: None)
+@pytest.mark.parametrize("weight", [0.0, 1.0])
+def test_run_predict_raises_for_unknown_model_even_when_disabled(monkeypatch, weight):
+    active = StubRanker("active", {"at://post/1": 0.8})
+    monkeypatch.setattr(predict_module, "get_ranker", {"active": active}.get)
 
     with pytest.raises(predict_module.RankModelNotFoundError):
         asyncio.run(
             predict_module.run_predict(
                 _request(
-                    models=[RankModelSpec(name="does_not_exist", weight=1.0)],
+                    models=[
+                        RankModelSpec(name="active", weight=1.0),
+                        RankModelSpec(name="does_not_exist", weight=weight),
+                    ],
                     candidates=[CandidatePost(at_uri="at://post/1", score=0.5)],
                 ),
                 es=object(),
@@ -307,7 +314,7 @@ def test_run_predict_uses_median_of_candidate_score_normalized_outputs(monkeypat
     ]
 
 
-def test_run_predict_keeps_zero_weight_model_transparency_only(monkeypatch):
+def test_run_predict_keeps_zero_weight_scores_for_transparency_only(monkeypatch):
     candidates = [
         CandidatePost(at_uri="at://post/active"),
         CandidatePost(at_uri="at://post/inactive-only"),
@@ -319,6 +326,8 @@ def test_run_predict_keeps_zero_weight_model_transparency_only(monkeypatch):
             {"at://post/active": 0.1, "at://post/inactive-only": 1.0},
         ),
     }
+    inactive_predict = AsyncMock(wraps=rankers["inactive"].predict)
+    monkeypatch.setattr(rankers["inactive"], "predict", inactive_predict)
     monkeypatch.setattr(predict_module, "get_ranker", lambda name: rankers[name])
 
     rec = FeedDebugRecorder(feed_name="f", regenerated=False)
@@ -341,18 +350,29 @@ def test_run_predict_keeps_zero_weight_model_transparency_only(monkeypatch):
     ]
     assert rec.model_scores == [
         ("active", 1.0, {"at://post/active": pytest.approx(0.8)}),
-        (
-            "inactive",
-            0.0,
-            {"at://post/active": pytest.approx(0.1)},
-        ),
+        ("inactive", 0.0, {"at://post/active": pytest.approx(0.1)}),
     ]
+    assert rec.raw_model_scores["inactive"] == {
+        "at://post/active": 0.1,
+        "at://post/inactive-only": 1.0,
+    }
+    inactive_predict.assert_awaited_once()
 
 
-def test_run_predict_ignores_failure_from_zero_weight_model(monkeypatch):
+@pytest.mark.parametrize("failure", ["error", "timeout", "hang"])
+def test_run_predict_ignores_zero_weight_errors_and_timeouts(monkeypatch, failure):
     active = StubRanker("active", {"at://post/1": 0.8})
-    rankers = {"active": active, "inactive": ExplodingRanker()}
+    inactive = {
+        "error": ExplodingRanker(),
+        "timeout": TimingOutRanker("inactive"),
+        "hang": HangingRanker("inactive"),
+    }[failure]
+    inactive_predict = AsyncMock(wraps=inactive.predict)
+    monkeypatch.setattr(inactive, "predict", inactive_predict)
+    rankers = {"active": active, "inactive": inactive}
     monkeypatch.setattr(predict_module, "get_ranker", lambda name: rankers[name])
+    if failure == "hang":
+        monkeypatch.setattr(predict_module, "RANK_MODEL_TIMEOUT_SEC", 0.05)
 
     result = asyncio.run(
         predict_module.run_predict(
@@ -370,6 +390,175 @@ def test_run_predict_ignores_failure_from_zero_weight_model(monkeypatch):
     assert [(ranking.at_uri, ranking.rank_score) for ranking in result.rankings] == [
         ("at://post/1", pytest.approx(0.8))
     ]
+    inactive_predict.assert_awaited_once()
+
+
+@pytest.mark.parametrize("weight", [0.0, 1.0])
+def test_heavy_ranker_failure_is_fatal_only_when_its_weight_is_positive(monkeypatch, weight):
+    failure = RankerExecutionError("heavy_ranker", "inference failed")
+    heavy = HeavyRanker("heavy_ranker", "actual")
+    monkeypatch.setattr(heavy, "predict", AsyncMock(side_effect=failure))
+    rankers = {
+        "active": StubRanker("active", {"at://post/1": 0.8}),
+        "heavy_ranker": heavy,
+    }
+    monkeypatch.setattr(predict_module, "get_ranker", lambda name: rankers[name])
+    request = _request(
+        models=[
+            RankModelSpec(name="active", weight=1.0),
+            RankModelSpec(name="heavy_ranker", weight=weight),
+        ],
+        candidates=[CandidatePost(at_uri="at://post/1")],
+    )
+
+    if weight > 0:
+        with pytest.raises(RankerExecutionError) as exc_info:
+            asyncio.run(predict_module.run_predict(request, es=object()))
+        assert exc_info.value is failure
+    else:
+        result = asyncio.run(predict_module.run_predict(request, es=object()))
+        assert [(ranking.at_uri, ranking.rank_score) for ranking in result.rankings] == [
+            ("at://post/1", pytest.approx(0.8))
+        ]
+    heavy.predict.assert_awaited_once()
+
+
+def test_diagnostic_scores_cannot_replace_empty_required_results(monkeypatch):
+    rankers = {
+        "active": StubRanker("active", {}),
+        "diagnostic": StubRanker("diagnostic", {"at://post/a": 0.9}),
+    }
+    monkeypatch.setattr(predict_module, "get_ranker", rankers.get)
+    request = _request(
+        models=[
+            RankModelSpec(name="active", weight=1.0),
+            RankModelSpec(name="diagnostic", weight=0.0),
+        ],
+        candidates=[CandidatePost(at_uri="at://post/a")],
+    )
+
+    result = asyncio.run(predict_module.run_predict(request, es=object()))
+
+    assert result.rankings == []
+
+
+@pytest.mark.parametrize("diagnostic_score", [float("nan"), float("inf"), float("-inf")])
+def test_diagnostic_scores_never_enter_blend_arithmetic(monkeypatch, diagnostic_score):
+    rankers = {
+        "active": StubRanker("active", {"at://post/a": 0.8}),
+        "diagnostic": StubRanker("diagnostic", {"at://post/a": diagnostic_score}),
+    }
+    monkeypatch.setattr(predict_module, "get_ranker", rankers.get)
+    request = _request(
+        models=[
+            RankModelSpec(name="active", weight=1.0),
+            RankModelSpec(name="diagnostic", weight=0.0),
+        ],
+        candidates=[CandidatePost(at_uri="at://post/a")],
+    )
+
+    result = asyncio.run(predict_module.run_predict(request, es=object()))
+
+    assert result.rankings[0].rank_score == pytest.approx(0.8)
+
+
+@pytest.mark.parametrize("diagnostic_first", [False, True])
+@pytest.mark.parametrize("failure", [RuntimeError("required failed"), TimeoutError("required deadline")])
+def test_diagnostic_failure_cannot_mask_required_failure(monkeypatch, diagnostic_first, failure):
+    active = StubRanker("active", {})
+    monkeypatch.setattr(active, "predict", AsyncMock(side_effect=failure))
+    rankers = {"active": active, "diagnostic": TimingOutRanker("diagnostic")}
+    monkeypatch.setattr(predict_module, "get_ranker", rankers.get)
+    models = [
+        RankModelSpec(name="active", weight=1.0),
+        RankModelSpec(name="diagnostic", weight=0.0),
+    ]
+    if diagnostic_first:
+        models.reverse()
+
+    with pytest.raises(RankerExecutionError) as exc_info:
+        asyncio.run(predict_module.run_predict(
+            _request(models=models, candidates=[CandidatePost(at_uri="at://post/a")]),
+            es=object(),
+        ))
+
+    assert exc_info.value.name == "active"
+    assert exc_info.value.__cause__ is failure
+
+
+@pytest.mark.asyncio
+async def test_parent_cancellation_still_cancels_and_drains_diagnostic_work(monkeypatch):
+    started = asyncio.Event()
+    cleaned_up = asyncio.Event()
+
+    async def wait_for_cancellation(*_args):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            cleaned_up.set()
+
+    diagnostic = StubRanker("diagnostic", {})
+    monkeypatch.setattr(diagnostic, "predict", wait_for_cancellation)
+    rankers = {
+        "active": StubRanker("active", {"at://post/a": 0.8}),
+        "diagnostic": diagnostic,
+    }
+    monkeypatch.setattr(predict_module, "get_ranker", rankers.get)
+    request = _request(
+        models=[
+            RankModelSpec(name="active", weight=1.0),
+            RankModelSpec(name="diagnostic", weight=0.0),
+        ],
+        candidates=[CandidatePost(at_uri="at://post/a")],
+    )
+    task = asyncio.create_task(predict_module.run_predict(request, es=object()))
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert cleaned_up.is_set()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RuntimeError("inference unavailable"),
+        RankerExecutionError("failed", "inference unavailable"),
+        TimeoutError("dependency deadline"),
+    ],
+)
+@pytest.mark.parametrize("execution_first", [False, True])
+def test_run_predict_prioritizes_execution_failure_over_fallback_eligible_error(
+    monkeypatch, failure, execution_first
+):
+    failed = StubRanker("failed", {})
+    fallback = StubRanker("fallback", {})
+    monkeypatch.setattr(failed, "predict", AsyncMock(side_effect=failure))
+    monkeypatch.setattr(fallback, "predict", AsyncMock(side_effect=RankerError("no scores")))
+    rankers = {"failed": failed, "fallback": fallback}
+    monkeypatch.setattr(predict_module, "get_ranker", lambda name: rankers[name])
+    names = ["failed", "fallback"] if execution_first else ["fallback", "failed"]
+    request = _request(
+        models=[RankModelSpec(name=name, weight=1.0) for name in names],
+        candidates=[CandidatePost(at_uri="at://post/1")],
+    )
+
+    with pytest.raises(RankerExecutionError) as exc_info:
+        asyncio.run(predict_module.run_predict(request, es=object()))
+
+    assert exc_info.value.name == "failed"
+    if isinstance(failure, RankerExecutionError):
+        assert exc_info.value is failure
+    else:
+        assert exc_info.value.__cause__ is failure
+    if isinstance(failure, TimeoutError):
+        assert isinstance(exc_info.value, RankerTimeoutError)
 
 
 @pytest.mark.parametrize(
@@ -577,10 +766,7 @@ def test_run_predict_ignores_ranker_with_no_valid_scores(monkeypatch):
     ]
 
 
-def test_run_predict_excludes_timed_out_ranker_without_losing_fast_ranker(monkeypatch):
-    """A ranker that exceeds the per-model timeout is excluded from the
-    combination (same as an empty-result ranker), and does not cause a
-    concurrently-running fast ranker's results to be discarded."""
+def test_run_predict_timeout_fails_even_with_a_successful_ranker(monkeypatch):
     candidates = [
         CandidatePost(at_uri="at://post/a", score=0.5),
         CandidatePost(at_uri="at://post/b", score=0.5),
@@ -591,42 +777,45 @@ def test_run_predict_excludes_timed_out_ranker_without_losing_fast_ranker(monkey
     }
     monkeypatch.setattr(predict_module, "get_ranker", lambda name: rankers[name])
 
-    result = asyncio.run(
-        predict_module.run_predict(
-            _request(
-                models=[
-                    RankModelSpec(name="x", weight=1.0),
-                    RankModelSpec(name="slow", weight=9.0),
-                ],
-                candidates=candidates,
-            ),
-            es=object(),
+    with pytest.raises(RankerTimeoutError) as exc_info:
+        asyncio.run(
+            predict_module.run_predict(
+                _request(
+                    models=[
+                        RankModelSpec(name="x", weight=1.0),
+                        RankModelSpec(name="slow", weight=9.0),
+                    ],
+                    candidates=candidates,
+                ),
+                es=object(),
+            )
         )
-    )
 
-    assert [(r.at_uri, r.rank, r.rank_score) for r in result.rankings] == [
-        ("at://post/a", 1, pytest.approx(1.0)),
-        ("at://post/b", 2, pytest.approx(0.0)),
-    ]
+    assert exc_info.value.name == "slow"
+    assert isinstance(exc_info.value.__cause__, TimeoutError)
 
 
-def test_run_predict_wait_for_actually_times_out_a_hanging_ranker(monkeypatch):
+@pytest.mark.parametrize("history_mode", [None, "actual", "empty"])
+def test_run_predict_wait_for_actually_times_out_a_hanging_ranker(monkeypatch, history_mode):
     """Sanity check that a genuinely hanging ranker is bounded by
     `RANK_MODEL_TIMEOUT_SEC` via `asyncio.wait_for`, not just handled when
     the exception is raised directly (as in the test above)."""
     monkeypatch.setattr(predict_module, "RANK_MODEL_TIMEOUT_SEC", 0.01)
     candidates = [CandidatePost(at_uri="at://post/a", score=0.5)]
-    rankers = {"slow": HangingRanker("slow")}
-    monkeypatch.setattr(predict_module, "get_ranker", lambda name: rankers[name])
-
-    result = asyncio.run(
-        predict_module.run_predict(
-            _request(models=[RankModelSpec(name="slow", weight=1.0)], candidates=candidates),
-            es=object(),
-        )
+    if history_mode is None:
+        ranker = HangingRanker("slow")
+    else:
+        ranker = HeavyRanker("heavy_ranker", history_mode)
+        monkeypatch.setattr(ranker, "predict", HangingRanker("slow").predict)
+    monkeypatch.setattr(predict_module, "get_ranker", lambda name: ranker)
+    request = _request(
+        models=[RankModelSpec(name=ranker.name, weight=1.0)], candidates=candidates
     )
 
-    assert result.rankings == []
+    with pytest.raises(RankerTimeoutError) as exc_info:
+        asyncio.run(predict_module.run_predict(request, es=object()))
+    assert isinstance(exc_info.value.__cause__, TimeoutError)
+    assert exc_info.value.name == ranker.name
 
 
 def test_run_predict_records_empty_model_scores_for_empty_ranker(monkeypatch):

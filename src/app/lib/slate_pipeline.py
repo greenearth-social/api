@@ -43,7 +43,7 @@ from .pipeline_context import (
     current_pipeline_context,
     pipeline_context_scope,
 )
-from .rankers import run_predict
+from .rankers import RankerExecutionError, run_predict
 from .release import api_release_sha
 from .request_cache import request_cache_scope
 from .telemetry import timed
@@ -214,6 +214,10 @@ async def run_ranking_pipeline(
                 ]
                 ranked = True
             except Exception as exc:
+                # The shared ranker pipeline filters out diagnostic failures.
+                # Remaining execution failures must fail the request, including timeouts.
+                if isinstance(exc, RankerExecutionError):
+                    raise
                 logger.exception("Ranking stage failed; falling back to unranked ordering")
                 if ctx is not None:
                     component = getattr(exc, "name", type(exc).__name__)
