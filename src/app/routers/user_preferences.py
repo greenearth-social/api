@@ -11,7 +11,7 @@ PATCH /users/{did}/feeds/preferences/{feed}   — update one feed's controls
 POST  /users/{did}/feeds/{feed}/preview       — preview a feed with unsaved settings
 GET   /users/{did}/feeds/previews/{id}        — one preview's detail
 POST  /users/{did}/feeds/{feed}/previews/{id}/accept
-                                              — save a preview's settings; next load shows it
+                                              — after a save, the next load shows the preview
 """
 
 from typing import Annotated
@@ -161,7 +161,11 @@ async def accept_user_feed_preview(
     request_id: str,
     body: AcceptFeedPreviewRequest,
 ) -> AcceptedFeedPreviewResponse:
-    """Save a preview's settings; the user's next load of the feed opens on it.
+    """Stage a preview for its feed's next load, once its settings are saved.
+
+    Saving is a separate PATCH to the preferences, made first: accepting checks
+    the saved settings match the preview's and answers 409 if they don't. The
+    user's next load of the feed then opens on the posts they were shown.
 
     Requires an API key granted the `user-config` scope.
     """
