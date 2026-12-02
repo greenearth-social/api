@@ -74,7 +74,8 @@ def ranking_surfaces(monkeypatch):
     )
     monkeypatch.setitem(app.dependency_overrides, verify_firebase_auth, lambda: "request-less-user")
     monkeypatch.setattr(xrpc, "verify_auth_header", AsyncMock(return_value=USER_DID))
-    monkeypatch.setattr(xrpc, "get_user", AsyncMock(return_value=UserDocument(user_did=USER_DID)))
+    get_user = AsyncMock(return_value=UserDocument(user_did=USER_DID))
+    monkeypatch.setattr(xrpc, "get_user", get_user)
     monkeypatch.setattr(xrpc, "_generation_exclusions", AsyncMock(return_value=[]))
     monkeypatch.setattr(xrpc, "get_recent_seen_uris", AsyncMock(return_value=[]))
     monkeypatch.setattr(xrpc, "get_recent_discarded_uris", AsyncMock(return_value=[]))
@@ -84,7 +85,8 @@ def ranking_surfaces(monkeypatch):
     monkeypatch.setattr(slate, "_spawn_background", lambda coroutine: coroutine.close())
     monkeypatch.setattr(slate, "claim_api_preview", AsyncMock(return_value=(None, "none")))
     monkeypatch.setattr(slate, "get_api_slate", AsyncMock(return_value=None))
-    monkeypatch.setattr(slate, "save_api_slate", AsyncMock())
+    save_api_slate = AsyncMock()
+    monkeypatch.setattr(slate, "save_api_slate", save_api_slate)
     monkeypatch.setattr(slate, "delete_api_slate", AsyncMock())
     monkeypatch.setitem(
         FEEDS,
@@ -164,6 +166,8 @@ def ranking_surfaces(monkeypatch):
             inference=inference,
             request_less=request_less,
             generate=generate,
+            get_user=get_user,
+            save_api_slate=save_api_slate,
         )
     finally:
         reset_traffic(traffic_token)
@@ -271,7 +275,7 @@ def test_zero_weight_rankers_are_optional_diagnostics_on_every_ranking_surface(
     state = ranking_surfaces
     state.flag["enabled"] = False
     active_name = "perspective" if diagnostic_name == "heavy_ranker" else "heavy_ranker"
-    xrpc.get_user.return_value = UserDocument(
+    state.get_user.return_value = UserDocument(
         user_did=USER_DID, purpose=1.0 if diagnostic_name == "heavy_ranker" else 0.0
     )
     models = [
@@ -312,7 +316,8 @@ def test_zero_weight_rankers_are_optional_diagnostics_on_every_ranking_surface(
         FEEDS["your-feed"].model_copy(
             update={
                 "rank_request_template": RankPredictRequest(
-                    candidates=[], user_did=USER_DID, models=models
+                    candidates=[], user_did=USER_DID,
+                    models=[RankModelSpec.model_validate(model) for model in models],
                 ),
             }
         ),
@@ -379,7 +384,7 @@ def test_request_less_failure_fails_every_ranking_surface(
     state.request_less.assert_awaited_once_with(USER_DID)
     assert state.inference.await_count == 2
     assert not state.cache._docs
-    slate.save_api_slate.assert_not_awaited()
+    state.save_api_slate.assert_not_awaited()
     if failure == "timeout":
         assert negative_cancelled == [True]
 
@@ -419,7 +424,7 @@ def test_positive_heavy_failure_fails_every_ranking_surface(
     assert response.status_code == (502 if surface == "direct" else 500), response.text
     state.request_less.assert_not_awaited()
     assert not state.cache._docs
-    slate.save_api_slate.assert_not_awaited()
+    state.save_api_slate.assert_not_awaited()
     if failure == "features":
         state.inference.assert_not_awaited()
     else:
@@ -443,7 +448,7 @@ def test_malformed_positive_scores_fail_the_request(ranking_surfaces, surface, o
     assert response.status_code == (502 if surface == "direct" else 500), response.text
     state.inference.assert_awaited_once()
     assert not state.cache._docs
-    slate.save_api_slate.assert_not_awaited()
+    state.save_api_slate.assert_not_awaited()
 
 
 @pytest.mark.parametrize("surface", ["direct", "slate"])
@@ -472,7 +477,7 @@ def test_empty_history_heavy_failures_also_fail_the_request(
     state.inference.assert_awaited_once()
     state.request_less.assert_not_awaited()
     assert not state.cache._docs
-    slate.save_api_slate.assert_not_awaited()
+    state.save_api_slate.assert_not_awaited()
     if failure == "timeout":
         assert cancelled == [True]
 
@@ -522,7 +527,7 @@ def test_perspective_execution_failure_fails_every_ranking_surface(
     score.assert_awaited_once()
     state.inference.assert_not_awaited()
     assert not state.cache._docs
-    slate.save_api_slate.assert_not_awaited()
+    state.save_api_slate.assert_not_awaited()
     if failure == "deadline":
         assert cancelled == [True]
 

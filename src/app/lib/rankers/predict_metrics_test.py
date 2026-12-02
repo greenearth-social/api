@@ -1,8 +1,7 @@
 """Per-invocation outcomes for the shared ranker pipeline."""
 
 import asyncio
-from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import create_autospec
 
 import httpx
 import pytest
@@ -18,7 +17,7 @@ from .. import metrics as metrics_module
 from ..metrics import MetricCollector
 from ..request_context import reset_endpoint, reset_traffic, set_endpoint, set_traffic
 from . import predict as predict_module
-from .base import RankerError, RankerExecutionError, RankerResult, RankerTimeoutError
+from .base import Ranker, RankerError, RankerExecutionError, RankerResult, RankerTimeoutError
 
 
 @pytest.fixture
@@ -65,20 +64,24 @@ def _assert_outcomes(reader, expected):
     for point in outcomes:
         assert isinstance(point, NumberDataPoint)
         assert point.value == 1
+        assert point.attributes is not None
         model_name, role = point.attributes["model_name"], point.attributes["role"]
         assert point.attributes == {
             **labels, "model_name": model_name, "role": role, "outcome": expected[(model_name, role)]
         }
     durations = metrics["rank.model.duration_ms"]
     assert len(durations) == len(expected)
-    assert {(point.attributes["model_name"], point.attributes["role"]) for point in durations} == set(expected)
+    duration_keys = set()
     for point in durations:
         assert isinstance(point, HistogramDataPoint)
         assert point.count == 1
         assert point.sum >= 0
+        assert point.attributes is not None
+        duration_keys.add((point.attributes["model_name"], point.attributes["role"]))
         assert point.attributes == {
             **labels, "model_name": point.attributes["model_name"], "role": point.attributes["role"]
         }
+    assert duration_keys == set(expected)
 
 
 def _assert_single_outcome(reader, outcome, *, required=True):
@@ -90,7 +93,8 @@ def _assert_single_outcome(reader, outcome, *, required=True):
 async def test_successful_ranker_records_one_success_including_empty_results(ranker_metrics, empty):
     _, reader = ranker_metrics
     result = _result(empty=empty)
-    ranker = SimpleNamespace(predict=AsyncMock(return_value=result))
+    ranker = create_autospec(Ranker, instance=True)
+    ranker.predict.return_value = result
     request = _request()
 
     actual = await predict_module._run_one(None, request.user_did, request, "perspective", ranker, required=True)
@@ -107,7 +111,8 @@ async def test_zero_weight_ranker_records_diagnostic_outcome_without_failing_req
 ):
     _, reader = ranker_metrics
     result = _result()
-    active = SimpleNamespace(predict=AsyncMock(return_value=result))
+    active = create_autospec(Ranker, instance=True)
+    active.predict.return_value = result
     cancelled = asyncio.Event()
 
     async def diagnose(*_args):
@@ -122,7 +127,8 @@ async def test_zero_weight_ranker_records_diagnostic_outcome_without_failing_req
                 cancelled.set()
         return result.model_copy(update={"model": "heavy_ranker"})
 
-    inactive = SimpleNamespace(predict=AsyncMock(side_effect=diagnose))
+    inactive = create_autospec(Ranker, instance=True)
+    inactive.predict.side_effect = diagnose
     if outcome == "deadline":
         monkeypatch.setattr(predict_module, "RANK_MODEL_TIMEOUT_SEC", 0.01)
     monkeypatch.setattr(
@@ -159,7 +165,8 @@ async def test_zero_weight_ranker_records_diagnostic_outcome_without_failing_req
 )
 async def test_dependency_timeouts_record_one_timeout_and_propagate(ranker_metrics, error):
     _, reader = ranker_metrics
-    ranker = SimpleNamespace(predict=AsyncMock(side_effect=error))
+    ranker = create_autospec(Ranker, instance=True)
+    ranker.predict.side_effect = error
     request = _request()
 
     with pytest.raises(RankerTimeoutError) as raised:
@@ -184,7 +191,8 @@ async def test_ranker_deadline_records_timeout_after_cancelling_work(ranker_metr
             cancelled.set()
 
     monkeypatch.setattr(predict_module, "RANK_MODEL_TIMEOUT_SEC", 0.01)
-    ranker = SimpleNamespace(predict=hang)
+    ranker = create_autospec(Ranker, instance=True)
+    ranker.predict.side_effect = hang
     request = _request()
 
     with pytest.raises(RankerTimeoutError):
@@ -205,7 +213,8 @@ async def test_ranker_deadline_records_timeout_after_cancelling_work(ranker_metr
 )
 async def test_ranker_errors_record_one_error_and_preserve_failure(ranker_metrics, error):
     _, reader = ranker_metrics
-    ranker = SimpleNamespace(predict=AsyncMock(side_effect=error))
+    ranker = create_autospec(Ranker, instance=True)
+    ranker.predict.side_effect = error
     request = _request()
 
     with pytest.raises((RankerError, RankerExecutionError)) as raised:
@@ -232,7 +241,8 @@ async def test_parent_cancellation_records_cancelled_instead_of_timeout(ranker_m
         finally:
             cancelled.set()
 
-    ranker = SimpleNamespace(predict=hang)
+    ranker = create_autospec(Ranker, instance=True)
+    ranker.predict.side_effect = hang
     request = _request()
     task = asyncio.create_task(
         predict_module._run_one(None, request.user_did, request, "perspective", ranker, required=required)
@@ -264,7 +274,9 @@ async def test_outcome_recording_failure_does_not_change_ranker_result(ranker_me
     monkeypatch.setattr(collector, "record", fail_outcome_metric)
     error = RankerExecutionError("perspective", "original failure")
     result = _result()
-    ranker = SimpleNamespace(predict=AsyncMock(side_effect=error if fails else None, return_value=result))
+    ranker = create_autospec(Ranker, instance=True)
+    ranker.predict.side_effect = error if fails else None
+    ranker.predict.return_value = result
     request = _request()
 
     if fails:

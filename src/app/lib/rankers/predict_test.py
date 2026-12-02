@@ -397,7 +397,8 @@ def test_run_predict_ignores_zero_weight_errors_and_timeouts(monkeypatch, failur
 def test_heavy_ranker_failure_is_fatal_only_when_its_weight_is_positive(monkeypatch, weight):
     failure = RankerExecutionError("heavy_ranker", "inference failed")
     heavy = HeavyRanker("heavy_ranker", "actual")
-    monkeypatch.setattr(heavy, "predict", AsyncMock(side_effect=failure))
+    predict = AsyncMock(side_effect=failure)
+    monkeypatch.setattr(heavy, "predict", predict)
     rankers = {
         "active": StubRanker("active", {"at://post/1": 0.8}),
         "heavy_ranker": heavy,
@@ -420,7 +421,7 @@ def test_heavy_ranker_failure_is_fatal_only_when_its_weight_is_positive(monkeypa
         assert [(ranking.at_uri, ranking.rank_score) for ranking in result.rankings] == [
             ("at://post/1", pytest.approx(0.8))
         ]
-    heavy.predict.assert_awaited_once()
+    predict.assert_awaited_once()
 
 
 def test_diagnostic_scores_cannot_replace_empty_required_results(monkeypatch):
