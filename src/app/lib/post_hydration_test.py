@@ -14,6 +14,7 @@ async def _async_iter(items):
 
 
 from .post_hydration import (
+    HYDRATION_CACHE_VERSION,
     _empty_hydration,
     _fetch_posts_batch,
     _parse_bsky_post,
@@ -116,6 +117,8 @@ def test_parse_post_with_images():
         "https://cdn.bsky.app/img/b.jpg",
     ]
     assert data["media"]["labels"] == ["2 images"]
+    assert data["media"]["video_url"] is None
+    assert data["media"]["video_thumbnail_url"] is None
 
 
 def test_parse_post_with_single_image():
@@ -149,12 +152,29 @@ def test_parse_post_with_video():
     uri, data = _parse_bsky_post(
         _post(
             embed={
-                "$type": "app.bsky.embed.video",
+                "$type": "app.bsky.embed.video#view",
+                "playlist": "https://video.bsky.app/hls/playlist.m3u8",
+                "thumbnail": "https://video.bsky.app/hls/thumbnail.jpg",
+            }
+        )
+    )
+    assert data["media"]["video_url"] == "https://video.bsky.app/hls/playlist.m3u8"
+    assert data["media"]["video_thumbnail_url"] == "https://video.bsky.app/hls/thumbnail.jpg"
+    assert data["media"]["image_urls"] == []
+    assert data["media"]["labels"] == ["video"]
+
+
+def test_parse_post_with_video_without_thumbnail():
+    uri, data = _parse_bsky_post(
+        _post(
+            embed={
+                "$type": "app.bsky.embed.video#view",
                 "playlist": "https://video.bsky.app/hls/playlist.m3u8",
             }
         )
     )
     assert data["media"]["video_url"] == "https://video.bsky.app/hls/playlist.m3u8"
+    assert data["media"]["video_thumbnail_url"] is None
     assert data["media"]["labels"] == ["video"]
 
 
@@ -192,6 +212,7 @@ def test_empty_hydration_has_all_keys():
     assert "media" in empty
     assert "engagement" in empty
     assert empty["author"]["handle"] is None
+    assert empty["media"]["video_thumbnail_url"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -249,7 +270,7 @@ async def test_get_cached_hydrated_posts_hit():
     mock_doc.to_dict.return_value = {
         "data": {"author": {"handle": "cached.bsky.social"}},
         "expires_at": datetime(2099, 1, 1, tzinfo=timezone.utc),
-        "version": 2,
+        "version": HYDRATION_CACHE_VERSION,
     }
     db.get_all = MagicMock(return_value=_async_iter([mock_doc]))
 
@@ -257,6 +278,27 @@ async def test_get_cached_hydrated_posts_hit():
     assert uri in cached
     assert cached[uri]["author"]["handle"] == "cached.bsky.social"
     assert missing == []
+
+
+@pytest.mark.asyncio
+async def test_get_cached_hydrated_posts_refetches_v2_entries_without_video_thumbnail():
+    from .post_hydration import _post_rkey
+    db = MagicMock()
+    uri = "at://a/app.bsky.feed.post/p1"
+    mock_doc = MagicMock()
+    mock_doc.exists = True
+    mock_doc.id = _post_rkey(uri)
+    mock_doc.to_dict.return_value = {
+        "data": {"author": {"handle": "v2.bsky.social"}},
+        "expires_at": datetime(2099, 1, 1, tzinfo=timezone.utc),
+        "version": 2,
+    }
+    db.get_all = MagicMock(return_value=_async_iter([mock_doc]))
+
+    cached, missing = await get_cached_hydrated_posts(db, [uri])
+
+    assert cached == {}
+    assert missing == [uri]
 
 
 @pytest.mark.asyncio
@@ -270,7 +312,7 @@ async def test_get_cached_hydrated_posts_expired():
     mock_doc.to_dict.return_value = {
         "data": {"author": {"handle": "stale.bsky.social"}},
         "expires_at": datetime(2000, 1, 1, tzinfo=timezone.utc),
-        "version": 2,
+        "version": HYDRATION_CACHE_VERSION,
     }
     db.get_all = MagicMock(return_value=_async_iter([mock_doc]))
 
@@ -357,7 +399,7 @@ async def test_hydrate_posts_all_cached():
     mock_doc.to_dict.return_value = {
         "data": {"author": {"handle": "cached.bsky.social"}, "content": "cached content"},
         "expires_at": datetime(2099, 1, 1, tzinfo=timezone.utc),
-        "version": 2,
+        "version": HYDRATION_CACHE_VERSION,
     }
     db.get_all = MagicMock(return_value=_async_iter([mock_doc]))
 

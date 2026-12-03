@@ -1159,6 +1159,7 @@ def test_get_feed_detail_returns_merged_data(mock_get_snapshot, mock_hydrate, cl
             "media": {
                 "image_urls": [],
                 "video_url": None,
+                "video_thumbnail_url": None,
                 "link_card_url": None,
                 "link_card_title": None,
                 "link_card_description": None,
@@ -1192,6 +1193,37 @@ def test_get_feed_detail_returns_merged_data(mock_get_snapshot, mock_hydrate, cl
     assert item["model_scores"][0]["score"] == 0.92
     assert item["politics_adjustment"] is None
     assert item["diversification"]["relevance"] == 0.95
+    assert item["media"]["video_thumbnail_url"] is None
+
+
+@patch("app.routers.feed_transparency.hydrate_posts")
+@patch("app.routers.feed_transparency.get_feed_snapshot")
+def test_get_feed_detail_returns_video_thumbnail_url(mock_get_snapshot, mock_hydrate, client):
+    uri = "at://did:plc:author/app.bsky.feed.post/post1"
+    mock_get_snapshot.return_value = _snapshot_doc()
+    mock_hydrate.return_value = {
+        uri: {
+            "author": {"handle": "alice.bsky.social", "display_name": None, "avatar_url": None},
+            "content": "a video",
+            "created_at": None,
+            "media": {
+                "image_urls": [],
+                "video_url": "https://video.bsky.app/hls/playlist.m3u8",
+                "video_thumbnail_url": "https://video.bsky.app/hls/thumbnail.jpg",
+                "link_card_url": None,
+                "link_card_title": None,
+                "link_card_description": None,
+                "labels": ["video"],
+            },
+            "engagement": {"reply_count": 0, "repost_count": 0, "like_count": 0},
+        }
+    }
+
+    response = client.get("/api/feeds/req-abc")
+    assert response.status_code == 200
+    media = response.json()["items"][0]["media"]
+    assert media["video_url"] == "https://video.bsky.app/hls/playlist.m3u8"
+    assert media["video_thumbnail_url"] == "https://video.bsky.app/hls/thumbnail.jpg"
 
 
 @pytest.mark.parametrize("partial_preview", [False, True])
@@ -1280,6 +1312,7 @@ def test_get_feed_detail_uses_snake_case_keys(mock_get_snapshot, mock_hydrate, c
             "media": {
                 "image_urls": [],
                 "video_url": None,
+                "video_thumbnail_url": None,
                 "link_card_url": None,
                 "link_card_title": None,
                 "link_card_description": None,
@@ -1330,6 +1363,7 @@ def test_get_feed_detail_diversification_null_when_absent(mock_get_snapshot, moc
             "media": {
                 "image_urls": [],
                 "video_url": None,
+                "video_thumbnail_url": None,
                 "link_card_url": None,
                 "link_card_title": None,
                 "link_card_description": None,
@@ -1380,6 +1414,7 @@ def test_get_feed_detail_multiple_items(mock_get_snapshot, mock_hydrate, client)
             "media": {
                 "image_urls": [],
                 "video_url": None,
+                "video_thumbnail_url": None,
                 "link_card_url": None,
                 "link_card_title": None,
                 "link_card_description": None,
@@ -1394,6 +1429,7 @@ def test_get_feed_detail_multiple_items(mock_get_snapshot, mock_hydrate, client)
             "media": {
                 "image_urls": [],
                 "video_url": None,
+                "video_thumbnail_url": None,
                 "link_card_url": None,
                 "link_card_title": None,
                 "link_card_description": None,
@@ -1777,6 +1813,7 @@ def _hydrated(uri: str, handle: str = "alice.bsky.social") -> dict:
             "media": {
                 "image_urls": [],
                 "video_url": None,
+                "video_thumbnail_url": None,
                 "link_card_url": None,
                 "link_card_title": None,
                 "link_card_description": None,
@@ -2008,6 +2045,7 @@ def test_get_feed_detail_diverse_pipeline_metadata(mock_get_snapshot, mock_hydra
             "media": {
                 "image_urls": [],
                 "video_url": None,
+                "video_thumbnail_url": None,
                 "link_card_url": None,
                 "link_card_title": None,
                 "link_card_description": None,
