@@ -79,6 +79,7 @@ class DiversificationView(BaseModel):
 class MediaView(BaseModel):
     image_urls: list[str] = Field(default_factory=list)
     video_url: str | None = None
+    video_thumbnail_url: str | None = None
     link_card_url: str | None = None
     link_card_title: str | None = None
     link_card_description: str | None = None
