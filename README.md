@@ -244,13 +244,13 @@ endpoints retain their existing authentication.
 Run from `api/`; `--environment` can be placed before or after the subcommand:
 
 ```bash
-pipenv run python scripts/apikeys.py --environment prod generate developer@example.com
+pipenv run python scripts/apikeys.py generate --environment prod developer@example.com
 # Optional named capabilities (repeat --scope for additional scopes)
-pipenv run python scripts/apikeys.py --environment prod generate service@example.com --scope user-config
-pipenv run python scripts/apikeys.py --environment prod list
-pipenv run python scripts/apikeys.py --environment prod usage KEY_ID
-pipenv run python scripts/apikeys.py --environment prod rotate KEY_ID
-pipenv run python scripts/apikeys.py --environment prod revoke KEY_ID
+pipenv run python scripts/apikeys.py generate --environment prod service@example.com --scope user-config
+pipenv run python scripts/apikeys.py list --environment prod
+pipenv run python scripts/apikeys.py usage --environment prod KEY_ID
+pipenv run python scripts/apikeys.py rotate --environment prod KEY_ID
+pipenv run python scripts/apikeys.py revoke --environment prod KEY_ID
 ```
 
 Use `--environment stage` for staging. Add `--admin` to `generate` only for
@@ -281,11 +281,11 @@ as a new operation after an uncertain result.
 
 ```bash
 # Read-only report with latest-used keep/revoke decisions
-pipenv run python scripts/apikeys.py --environment prod deduplicate
+pipenv run python scripts/apikeys.py deduplicate --environment prod
 # Recompute in a transaction, revoke duplicates, and populate the owner index
-pipenv run python scripts/apikeys.py --environment prod deduplicate --apply
+pipenv run python scripts/apikeys.py deduplicate --environment prod --apply
 # Select a retained key explicitly when usage/privileges are ambiguous
-pipenv run python scripts/apikeys.py --environment prod deduplicate --keep KEY_ID --apply
+pipenv run python scripts/apikeys.py deduplicate --environment prod --keep KEY_ID --apply
 ```
 
 Cleanup retains the most recently successfully used active key per owner.
@@ -322,7 +322,7 @@ discarded history and recording discards, so it requires an API key granted the
 get HTTP 403; missing or invalid keys get HTTP 401. Issue one with:
 
 ```bash
-pipenv run python scripts/apikeys.py --environment prod generate partner@example.com --scope user-config
+pipenv run python scripts/apikeys.py generate --environment prod partner@example.com --scope user-config
 ```
 
 ```bash
@@ -1000,7 +1000,7 @@ The `default` scope and admin status do not grant this capability: admin keys
 also need `user-config` explicitly. Issue a scoped key from the `api/` directory:
 
 ```bash
-pipenv run python scripts/apikeys.py --environment prod generate service@example.com --scope user-config
+pipenv run python scripts/apikeys.py generate --environment prod service@example.com --scope user-config
 ```
 
 ```bash

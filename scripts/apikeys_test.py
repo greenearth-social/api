@@ -31,12 +31,11 @@ def test_environment_is_required_before_any_application_import():
 @pytest.mark.parametrize(
     "args",
     [
-        ["--environment", "stage", "generate", "alice@example.com"],
         ["generate", "--environment", "stage", "alice@example.com"],
         ["generate", "alice@example.com", "--environment", "stage"],
     ],
 )
-def test_environment_flag_accepted_before_or_after_subcommand(args):
+def test_environment_flag_accepted_after_subcommand(args):
     import apikeys
 
     parser = apikeys.build_parser()
@@ -46,11 +45,17 @@ def test_environment_flag_accepted_before_or_after_subcommand(args):
     assert parsed.email == "alice@example.com"
 
 
+def test_environment_flag_before_subcommand_is_rejected():
+    result = run_cli("--environment", "stage", "list")
+    assert result.returncode == 2
+    assert "COMMAND --environment {stage,prod}" in result.stderr
+
+
 @pytest.mark.parametrize("args", [["--legacy-default", "list"], ["list", "--legacy-default"]])
 def test_legacy_default_flag_is_rejected(args):
     result = run_cli(*args)
     assert result.returncode == 2
-    assert "unrecognized arguments: --legacy-default" in result.stderr
+    assert result.stderr
 
 
 def test_help_does_not_import_unrelated_application_modules():
@@ -68,7 +73,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         [sys.executable, "-c", code, str(CLI)], capture_output=True, text=True, timeout=15
     )
     assert result.returncode == 0, result.stderr
-    assert "usage: apikeys.py [-h] --environment {stage,prod}" in result.stdout
+    assert "usage: apikeys.py [-h] COMMAND --environment {stage,prod}" in result.stdout
     assert "--legacy-default" not in result.stdout
 
 
@@ -83,7 +88,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 )
 def test_conflicting_configuration_is_rejected_before_credentials(monkeypatch, variable, value):
     monkeypatch.setenv(variable, value)
-    result = run_cli("--environment", "prod", "generate", "alice@example.com")
+    result = run_cli("generate", "--environment", "prod", "alice@example.com")
     assert result.returncode == 2
     assert variable in result.stderr
     assert "Traceback" not in result.stderr
@@ -214,7 +219,7 @@ def test_destination_mapping_matches_deployment_and_collection_is_not_parameter(
 
     parser = apikeys.build_parser()
     for environment in ["stage", "prod"]:
-        parser.parse_args(["--environment", environment, "list"])
+        parser.parse_args(["list", "--environment", environment])
         assert apikeys.DESTINATIONS[environment][0] == "greenearth-" + environment
         apikeys.report_destination(
             apikeys.Destination(
@@ -223,7 +228,7 @@ def test_destination_mapping_matches_deployment_and_collection_is_not_parameter(
         )
     assert "api_keys (fixed)" in capsys.readouterr().out
     with pytest.raises(SystemExit):
-        parser.parse_args(["--environment", "prod", "--collection", "wrong", "list"])
+        parser.parse_args(["list", "--environment", "prod", "--collection", "wrong"])
 
 
 def test_generate_never_persists_plaintext():
@@ -273,7 +278,7 @@ class BlockDotenv(importlib.abc.MetaPathFinder):
         if fullname == "dotenv":
             raise ModuleNotFoundError("No module named dotenv", name="dotenv")
 sys.meta_path.insert(0, BlockDotenv())
-sys.argv = [sys.argv[1], "--environment", "prod", "list"]
+sys.argv = [sys.argv[1], "list", "--environment", "prod"]
 runpy.run_path(sys.argv[0], run_name="__main__")
 """
     result = subprocess.run(

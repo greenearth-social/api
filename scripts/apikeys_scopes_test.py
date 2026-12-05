@@ -70,7 +70,7 @@ def test_generate_persists_and_displays_scopes(
     admin, scopes, expected_scopes, firestore_mock, monkeypatch, capsys
 ):
     db, doc_ref, _ = firestore_mock
-    argv = ["apikeys.py", "--environment", "prod", "generate", "service@example.com"]
+    argv = ["apikeys.py", "generate", "--environment", "prod", "service@example.com"]
     if admin:
         argv.append("--admin")
     for scope in scopes:
@@ -103,7 +103,7 @@ def test_generate_requires_a_value_for_scope(firestore_mock, monkeypatch, capsys
     _, _, mock_init = firestore_mock
     monkeypatch.setattr(
         "sys.argv",
-        ["apikeys.py", "--environment", "prod", "generate", "service@example.com", "--scope"],
+        ["apikeys.py", "generate", "--environment", "prod", "service@example.com", "--scope"],
     )
 
     with pytest.raises(SystemExit) as exc:
@@ -132,7 +132,7 @@ def test_list_displays_effective_scopes_for_legacy_and_new_keys(
             yield snapshot
 
     db.collection.return_value.stream.side_effect = stream
-    monkeypatch.setattr("sys.argv", ["apikeys.py", "--environment", "prod", "list"])
+    monkeypatch.setattr("sys.argv", ["apikeys.py", "list", "--environment", "prod"])
 
     apikeys.main()
 
@@ -171,7 +171,7 @@ def test_usage_displays_effective_scopes(
     snapshot.to_dict.return_value = record
     doc_ref.get.return_value = snapshot
     monkeypatch.setattr(
-        "sys.argv", ["apikeys.py", "--environment", "prod", "usage", record["key_id"]]
+        "sys.argv", ["apikeys.py", "usage", "--environment", "prod", record["key_id"]]
     )
 
     apikeys.main()

@@ -16,11 +16,11 @@ No interactive human approval is required by the CLI.
 ## Issue, inspect, rotate, revoke
 
 ```bash
-pipenv run python scripts/apikeys.py --environment prod generate developer@example.com
-pipenv run python scripts/apikeys.py --environment prod list
-pipenv run python scripts/apikeys.py --environment prod usage KEY_ID
-pipenv run python scripts/apikeys.py --environment prod rotate KEY_ID
-pipenv run python scripts/apikeys.py --environment prod revoke KEY_ID
+pipenv run python scripts/apikeys.py generate --environment prod developer@example.com
+pipenv run python scripts/apikeys.py list --environment prod
+pipenv run python scripts/apikeys.py usage --environment prod KEY_ID
+pipenv run python scripts/apikeys.py rotate --environment prod KEY_ID
+pipenv run python scripts/apikeys.py revoke --environment prod KEY_ID
 ```
 
 Use `stage` for stage keys. Normal developer keys are non-admin; `generate --admin`
@@ -41,9 +41,9 @@ repeating rotation with the old inactive ID must not create another replacement.
 ## Deduplicate existing records
 
 ```bash
-pipenv run python scripts/apikeys.py --environment prod deduplicate
-pipenv run python scripts/apikeys.py --environment prod deduplicate --apply
-pipenv run python scripts/apikeys.py --environment prod deduplicate --keep KEY_ID --apply
+pipenv run python scripts/apikeys.py deduplicate --environment prod
+pipenv run python scripts/apikeys.py deduplicate --environment prod --apply
+pipenv run python scripts/apikeys.py deduplicate --environment prod --keep KEY_ID --apply
 ```
 
 Dry-run does not write. Apply re-reads usage and key/owner state transactionally;

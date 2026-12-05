@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Manage API keys in an explicitly selected Firestore database.
 
-Run from api/: pipenv run python scripts/apikeys.py --environment prod generate EMAIL
+Run from api/: pipenv run python scripts/apikeys.py generate --environment prod EMAIL
 Collection api_keys is fixed; --environment selects the database, not a collection.
 """
 
@@ -11,10 +11,8 @@ import argparse
 import asyncio
 import os
 import sys
-from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeVar, overload
 
 PROJECT_ID = "greenearth-471522"
 # Stage intentionally uses its Cloud Run URL; the old api-stage DNS is not configured.
@@ -51,48 +49,18 @@ def resolve_destination(args: argparse.Namespace) -> Destination:
     return destination
 
 
-_N = TypeVar("_N")
-
-
-class ApiKeyArgumentParser(argparse.ArgumentParser):
-    """ArgumentParser that requires a destination before or after the subcommand."""
-
-    @overload
-    def parse_args(
-        self, args: Iterable[str] | None = None, namespace: None = None
-    ) -> argparse.Namespace: ...
-
-    @overload
-    def parse_args(self, args: Iterable[str] | None, namespace: _N) -> _N: ...
-
-    @overload
-    def parse_args(self, *, namespace: _N) -> _N: ...
-
-    def parse_args(
-        self,
-        args: Iterable[str] | None = None,
-        namespace: Any = None,
-    ) -> Any:
-        res = super().parse_args(args, namespace)
-        assert res is not None
-        if not hasattr(res, "environment"):
-            self.error("the following argument is required: --environment {stage,prod}")
-        return res
-
-
 def build_parser() -> argparse.ArgumentParser:
-    destination_parser = ApiKeyArgumentParser(add_help=False)
+    destination_parser = argparse.ArgumentParser(add_help=False)
     destination_parser.add_argument(
         "--environment",
         choices=DESTINATIONS,
-        default=argparse.SUPPRESS,
-        help="Required Firestore destination. May appear before or after the subcommand.",
+        required=True,
+        help="Firestore destination",
     )
 
-    parser = ApiKeyArgumentParser(
+    parser = argparse.ArgumentParser(
         description=__doc__,
-        parents=[destination_parser],
-        usage="%(prog)s [-h] --environment {stage,prod} COMMAND ...",
+        usage="%(prog)s [-h] COMMAND --environment {stage,prod} ...",
     )
     sub = parser.add_subparsers(dest="command", required=True)
     gen = sub.add_parser(
