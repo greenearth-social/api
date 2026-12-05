@@ -627,28 +627,33 @@ async def test_reader_sees_newly_saved_features_within_the_same_request(store, m
 
 
 @pytest.mark.asyncio
-async def test_unconfigured_service_returns_empty_history():
+async def test_reader_requires_a_configured_service():
     assert history_module.get_request_less_history_service() is None
-    assert (await history_module.fetch_request_less_history_features(USER)).items == []
+    with pytest.raises(RuntimeError, match="service is not configured"):
+        await history_module.fetch_request_less_history_features(USER)
 
 
 @pytest.mark.asyncio
-async def test_firestore_read_failure_returns_empty_without_es_fallback(store, monkeypatch, clock):
+async def test_reader_propagates_firestore_errors_without_es_fallback(store, monkeypatch, clock):
     seed = _service(store, monkeypatch)
     await _record(seed, USER, {URI: NOW})
     store.read_error = RuntimeError("Firestore unavailable")
     hydrate = AsyncMock()
     monkeypatch.setattr(history_module, "fetch_post_embeddings_and_metadata", hydrate)
     service = _service(store, monkeypatch, background=True)
+    history_module.set_request_less_history_service(service)
 
-    assert (await service.retrieve(USER)).items == []
+    with pytest.raises(RuntimeError, match="Firestore unavailable"):
+        await history_module.fetch_request_less_history_features(USER)
     await service.drain()
 
     hydrate.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("field,value", [("schema_version", 999), ("embedding_key", "other-model")])
+@pytest.mark.parametrize(
+    "field,value", [("schema_version", 999), ("embedding_key", "other-model"), ("items", None)]
+)
 async def test_incompatible_documents_are_not_served_rehydrated_or_overwritten(
     store,
     monkeypatch,
@@ -662,7 +667,8 @@ async def test_incompatible_documents_are_not_served_rehydrated_or_overwritten(
     previous = deepcopy(store.data())
     cast(MagicMock, service._start_hydration).reset_mock()
 
-    assert (await service.retrieve(USER)).items == []
+    with pytest.raises(ValueError):
+        await service.retrieve(USER)
     cast(MagicMock, service._start_hydration).assert_not_called()
     with pytest.raises(ValueError):
         await _record(service, USER, {OTHER_URI: NOW})
@@ -1134,7 +1140,7 @@ async def test_transaction_deadline_prevents_unclaimed_es_attempts(store, monkey
 
 
 @pytest.mark.asyncio
-async def test_read_deadline_returns_empty_without_hydration_or_attempt_metrics(
+async def test_caller_read_deadline_cancels_without_hydration_or_attempt_metrics(
     store, monkeypatch, clock
 ):
     seed = _service(store, monkeypatch)
@@ -1149,21 +1155,45 @@ async def test_read_deadline_returns_empty_without_hydration_or_attempt_metrics(
 
     collector = MagicMock()
     monkeypatch.setattr(history_module, "get_metric_collector", lambda: collector)
-    monkeypatch.setattr(history_module, "USER_HISTORY_CACHE_READ_TIMEOUT_SECONDS", 0.01)
     fetch = AsyncMock()
     monkeypatch.setattr(history_module, "fetch_post_embeddings_and_metadata", fetch)
     service = _service(store, monkeypatch, background=True)
     ref = MagicMock(get=AsyncMock(side_effect=hanging_read))
     monkeypatch.setattr(service, "_document", lambda user_did: ref)
 
-    result = await asyncio.wait_for(service.retrieve(USER), timeout=0.2)
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(service.retrieve(USER), timeout=0.01)
     await service.drain()
 
-    assert result.items == []
     assert cancelled.is_set()
     fetch.assert_not_awaited()
     assert store.data()["items"][0]["attempt_count"] == 0
     assert _metric_total(collector, "attempt_count") == 0
+
+
+@pytest.mark.asyncio
+async def test_reader_waits_for_history_and_schedules_pending_hydration(
+    store, monkeypatch, clock
+):
+    service = _service(store, monkeypatch)
+    await _record(service, USER, {URI: NOW})
+    history_module.set_request_less_history_service(service)
+    cast(MagicMock, service._start_hydration).reset_mock()
+
+    async def slow_read():
+        await asyncio.sleep(0.02)
+        return _Snapshot(store.data())
+
+    ref = MagicMock(get=AsyncMock(side_effect=slow_read))
+    monkeypatch.setattr(service, "_document", lambda user_did: ref)
+
+    history = await asyncio.wait_for(
+        history_module.fetch_request_less_history_features(USER), timeout=0.2
+    )
+
+    assert [item.at_uri for item in history.items] == [URI]
+    assert history.items_with_embeddings == []
+    cast(MagicMock, service._start_hydration).assert_called_once_with(USER)
 
 
 @pytest.mark.asyncio

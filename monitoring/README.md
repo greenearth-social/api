@@ -231,6 +231,58 @@ Row 2's ranking gap chart pairs series across repos by `model_name`: api's
 rather than by literal label equality. The `user-tower` inference call belongs
 to two-tower candidate generation, not the ranking stage.
 
+### Ranker outcomes
+
+`rank.model.outcome_count` records one outcome per executed ranker:
+`success`, `timeout`, `error`, or `cancelled`. Both this counter and
+`rank.model.duration_ms` carry `model_name` and `role`: `required` for a
+positive-weight model or `diagnostic` for a zero-weight model. Diagnostic calls
+run and record their actual outcomes, but their errors and timeouts do not fail
+the ranking request. They are still awaited under the same ranker deadline and
+can add latency or contribute to the overall feed-request deadline.
+A timeout is the ranker's own deadline or
+an exhausted dependency timeout; caller cancellation
+(for example, the whole-feed deadline) is recorded separately. A normal return
+with missing scores is a success. These are invocation counts, not HTTP request
+counts: one request can execute multiple rankers, while cached feed pages do not
+run them. The metrics become available after deploying this instrumentation.
+
+Counts by model, role, and outcome over a day, excluding probes and previews:
+
+```promql
+sum by (model_name, role, outcome) (
+  increase({__name__="custom.googleapis.com/greenearth-api/rank.model.outcome_count",
+    monitored_resource="generic_task", namespace="prod", traffic="real"}[1d])
+)
+```
+
+Timeout percentage for required calls by model, including cancelled required
+invocations in the denominator. Diagnostic calls are excluded from both sides.
+The zero-valued alternative includes models with no recorded timeouts:
+
+```promql
+100 * (
+  sum by (model_name) (
+    increase({__name__="custom.googleapis.com/greenearth-api/rank.model.outcome_count",
+      monitored_resource="generic_task", namespace="prod", traffic="real", role="required", outcome="timeout"}[1d])
+  )
+  or
+  0 * sum by (model_name) (
+    increase({__name__="custom.googleapis.com/greenearth-api/rank.model.outcome_count",
+      monitored_resource="generic_task", namespace="prod", traffic="real", role="required"}[1d])
+  )
+) / sum by (model_name) (
+  increase({__name__="custom.googleapis.com/greenearth-api/rank.model.outcome_count",
+    monitored_resource="generic_task", namespace="prod", traffic="real", role="required"}[1d])
+)
+```
+
+Use `rank.model.duration_ms` for latency percentiles and proximity to the
+configured deadline. It includes all outcomes and time spent cancelling work;
+filter or group by `role` to distinguish required scoring from diagnostic work.
+The older `rank.model.failure_count` counts inference HTTP failures, including
+user-tower calls, so it is not the numerator for these per-ranker timeout rates.
+
 ### Smoothing
 
 Most latency and rate charts are PromQL with a **5-minute sliding window**
