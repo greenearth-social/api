@@ -76,6 +76,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     assert "usage: apikeys.py [-h] COMMAND --environment {stage,prod}" in result.stdout
     assert "--legacy-default" not in result.stdout
 
+    subcommand_help = run_cli("generate", "--help")
+    assert subcommand_help.returncode == 0
+    assert "usage: apikeys.py generate [-h] --environment {stage,prod}" in subcommand_help.stdout
+
 
 @pytest.mark.parametrize(
     "variable,value",

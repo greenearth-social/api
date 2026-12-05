@@ -62,7 +62,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=__doc__,
         usage="%(prog)s [-h] COMMAND --environment {stage,prod} ...",
     )
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", required=True, prog=parser.prog)
     gen = sub.add_parser(
         "generate",
         parents=[destination_parser],
