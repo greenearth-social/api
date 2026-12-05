@@ -1,7 +1,5 @@
 """Shared preference operations for Firebase users and scoped service callers."""
 
-import logging
-
 from fastapi import HTTPException, status
 from google.cloud.firestore import AsyncClient
 
@@ -10,9 +8,7 @@ from ..feeds import FEEDS
 from ..models_feed_transparency import FeedPreferences, PreferencesResponse
 from .feed_preferences import resolve_feed_preferences
 from .feed_settings_analytics import record_feed_settings_state
-from .firestore import delete_most_recent_seen_bucket, get_user, patch_user_feed_preferences
-
-logger = logging.getLogger(__name__)
+from .firestore import get_user, patch_user_feed_preferences
 
 
 async def get_preferences_for_user(db: AsyncClient, user_did: str) -> PreferencesResponse:
@@ -41,7 +37,7 @@ async def patch_preferences_for_user(
     clears created_by_load_test, updates updated_at, and atomically removes the
     feed's accepted-preview handoff. This intentionally treats service writes
     like user saves, including protecting load-test-created users from cleanup.
-    After committing, clear today's UTC seen-post bucket on a best-effort basis.
+    Seen-post history is preserved across settings changes.
     """
     feed = FEEDS.get(feed_name)
     if feed is None or not feed.public or not feed.controls:
@@ -73,12 +69,4 @@ async def patch_preferences_for_user(
         patch,
     )
     await record_feed_settings_state(db, user_did)
-    try:
-        # Seen buckets are account-wide: today's posts can become eligible again
-        # across feeds. Older buckets and the raw interaction history are retained.
-        await delete_most_recent_seen_bucket(db, user_did)
-    except Exception:
-        # Preference persistence has already committed. Seen-history cleanup is
-        # best-effort and must not make the client roll back a successful save.
-        logger.exception("Failed to clear seen-post history for user '%s'", user_did)
     return FeedPreferences.model_validate(updated.model_dump(exclude_none=True))

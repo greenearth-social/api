@@ -1062,12 +1062,7 @@ service updates and requests whose values already match the saved preferences:
   sequence designated for the next fresh feed load; removing it prevents older
   settings from determining that load and coordinates with concurrent preview
   acceptance. This does not delete all cached previews.
-- After committing, it attempts to delete the user's regular `seen_posts`
-  bucket for the current UTC day, allowing candidates to be reconsidered under
-  the saved settings. The bucket is shared across feeds, so posts seen earlier
-  that day may appear again in other feeds as well. Older daily buckets and raw
-  interaction records remain. This cleanup is best-effort: failures are logged
-  and the preference save still succeeds.
+- Seen-post history is preserved, including when saving unchanged preferences.
 
 ### Debugging Feeds (CLI)
 

@@ -1029,10 +1029,6 @@ def test_saved_preview_acceptance_mysky_and_waist_share_one_organic_slate(client
             return_value=preferences,
         ),
         patch(
-            "app.lib.user_preferences.delete_most_recent_seen_bucket",
-            new_callable=AsyncMock,
-        ),
-        patch(
             "app.routers.feed_transparency.generate_feed_preview",
             new_callable=AsyncMock,
             side_effect=generate_preview,
@@ -1533,11 +1529,10 @@ def test_get_preferences_returns_stored_value(mock_get_user, client):
     }
 
 
-@patch("app.lib.user_preferences.delete_most_recent_seen_bucket")
 @patch("app.lib.user_preferences.patch_user_feed_preferences")
 @pytest.mark.parametrize("presumed_pinned", [False, True])
 def test_patch_preferences_updates_only_selected_feed(
-    mock_patch_prefs, mock_delete_seen, client, presumed_pinned
+    mock_patch_prefs, client, presumed_pinned
 ):
     mock_patch_prefs.return_value = FeedPreferencesDocument(
         freshness=4,
@@ -1569,14 +1564,13 @@ def test_patch_preferences_updates_only_selected_feed(
     args = mock_patch_prefs.await_args.args
     assert args[1:3] == ("did:plc:test-user", "best-of-friends")
     assert args[3].model_dump(exclude_none=True) == {"freshness": 4}
-    mock_delete_seen.assert_awaited_once()
+    app.state.firestore.collection.return_value.document.return_value.collection.assert_not_called()
 
 
-@patch("app.lib.user_preferences.delete_most_recent_seen_bucket")
 @patch("app.lib.user_preferences.patch_user_feed_preferences")
 @pytest.mark.parametrize("politics", [0.0, 2.0])
 def test_patch_preferences_updates_politics_for_your_feed(
-    mock_patch_prefs, mock_delete_seen, politics, client
+    mock_patch_prefs, politics, client
 ):
     mock_patch_prefs.return_value = FeedPreferencesDocument(politics=politics)
 
@@ -1590,16 +1584,15 @@ def test_patch_preferences_updates_politics_for_your_feed(
     args = mock_patch_prefs.await_args.args
     assert args[1:3] == ("did:plc:test-user", "your-feed")
     assert args[3].model_dump(exclude_none=True) == {"politics": politics}
-    mock_delete_seen.assert_awaited_once_with(app.state.firestore, "did:plc:test-user")
+    app.state.firestore.collection.return_value.document.return_value.collection.assert_not_called()
 
 
-@patch("app.lib.user_preferences.delete_most_recent_seen_bucket")
 @patch("app.lib.user_preferences.patch_user_feed_preferences")
 @pytest.mark.parametrize("feed_name", ["your-feed", "best-of-friends"])
 @pytest.mark.parametrize("field", ["author_penalty", "topic_penalty"])
 @pytest.mark.parametrize("value", [0.0, 1.0])
 def test_patch_preferences_accepts_penalty_boundaries(
-    mock_patch_prefs, mock_delete_seen, feed_name, field, value, client
+    mock_patch_prefs, feed_name, field, value, client
 ):
     mock_patch_prefs.return_value = FeedPreferencesDocument.model_validate({field: value})
 
@@ -1613,15 +1606,14 @@ def test_patch_preferences_accepts_penalty_boundaries(
     args = mock_patch_prefs.await_args.args
     assert args[1:3] == ("did:plc:test-user", feed_name)
     assert args[3].model_dump(exclude_none=True) == {field: value}
-    mock_delete_seen.assert_awaited_once_with(app.state.firestore, "did:plc:test-user")
+    app.state.firestore.collection.return_value.document.return_value.collection.assert_not_called()
 
 
-@patch("app.lib.user_preferences.delete_most_recent_seen_bucket")
 @patch("app.lib.user_preferences.patch_user_feed_preferences")
 @pytest.mark.parametrize("feed_name", ["your-feed", "best-of-friends"])
 @pytest.mark.parametrize("purpose", [0.0, 1.0])
 def test_patch_preferences_accepts_pure_purpose(
-    mock_patch_prefs, mock_delete_seen, feed_name, purpose, client
+    mock_patch_prefs, feed_name, purpose, client
 ):
     mock_patch_prefs.return_value = FeedPreferencesDocument(purpose=purpose)
 
@@ -1635,7 +1627,7 @@ def test_patch_preferences_accepts_pure_purpose(
     args = mock_patch_prefs.await_args.args
     assert args[1:3] == ("did:plc:test-user", feed_name)
     assert args[3].model_dump(exclude_none=True) == {"purpose": purpose}
-    mock_delete_seen.assert_awaited_once_with(app.state.firestore, "did:plc:test-user")
+    app.state.firestore.collection.return_value.document.return_value.collection.assert_not_called()
 
 
 @patch("app.lib.user_preferences.patch_user_feed_preferences")
@@ -1662,22 +1654,20 @@ def test_patch_preferences_rejects_out_of_range_purpose(mock_patch_prefs, purpos
     mock_patch_prefs.assert_not_awaited()
 
 
-@patch("app.lib.user_preferences.delete_most_recent_seen_bucket")
 @patch("app.lib.user_preferences.patch_user_feed_preferences")
-def test_patch_preferences_succeeds_when_seen_cleanup_fails(
-    mock_patch_prefs, mock_delete_seen, client
-):
+def test_repeated_preference_saves_preserve_seen_history(mock_patch_prefs, client):
     mock_patch_prefs.return_value = FeedPreferencesDocument(freshness=4, purpose=0.65)
-    mock_delete_seen.side_effect = RuntimeError("cleanup unavailable")
 
-    response = client.patch(
-        "/api/feeds/preferences/best-of-friends",
-        json={"freshness": 4},
-    )
+    for _ in range(2):
+        response = client.patch(
+            "/api/feeds/preferences/best-of-friends",
+            json={"freshness": 4},
+        )
 
-    assert response.status_code == 200
-    assert response.json() == {"freshness": 4, "purpose": 0.65}
-    mock_delete_seen.assert_awaited_once()
+        assert response.status_code == 200
+        assert response.json() == {"freshness": 4, "purpose": 0.65}
+    assert mock_patch_prefs.await_count == 2
+    app.state.firestore.collection.return_value.document.return_value.collection.assert_not_called()
 
 
 @patch("app.lib.user_preferences.patch_user_feed_preferences")
@@ -1712,10 +1702,9 @@ def test_patch_preferences_rejects_out_of_range(mock_patch_prefs, client):
         },
     ],
 )
-@patch("app.lib.user_preferences.delete_most_recent_seen_bucket")
 @patch("app.lib.user_preferences.patch_user_feed_preferences")
 def test_patch_preferences_accepts_atomic_source_weights(
-    mock_patch_prefs, mock_delete_seen, weight_values, client
+    mock_patch_prefs, weight_values, client
 ):
     from ..documents import FeedPreferencesDocument, SourceWeightsDocument
 

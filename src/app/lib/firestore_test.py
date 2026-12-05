@@ -41,7 +41,6 @@ from ..lib.firestore import (
     claim_accepted_feed_slate,
     claim_api_preview,
     delete_feed_snapshot,
-    delete_most_recent_seen_bucket,
     get_api_slate,
     get_feed_activity,
     get_feed_debug,
@@ -1311,24 +1310,6 @@ class TestSettingsVisit:
 # ---------------------------------------------------------------------------
 # record_seen_posts
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_delete_seen_bucket_targets_only_current_utc_day():
-    db, doc_ref = _mock_seen_posts_write_client()
-    now = datetime(2026, 10, 15, 1, 0, tzinfo=UTC)
-
-    with patch("app.lib.firestore.datetime") as clock:
-        clock.now.return_value = now
-        await delete_most_recent_seen_bucket(db, USER_DID)
-
-    clock.now.assert_called_once_with(UTC)
-    db.collection.assert_called_once_with("users")
-    db.collection.return_value.document.assert_called_once_with(user_doc_id(USER_DID))
-    subcollection = db.collection.return_value.document.return_value.collection
-    subcollection.assert_called_once_with("seen_posts")
-    subcollection.return_value.document.assert_called_once_with("2026-10-15")
-    doc_ref.delete.assert_awaited_once_with()
 
 
 class TestRecordSeenPosts:
