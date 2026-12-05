@@ -56,16 +56,6 @@ is not evidence of use. Tied usage, never-used duplicates, or different admin
 privileges (admin status or scopes) need explicit `--keep KEY_ID`; repeat for different owners. Do not use
 creation time alone to replace a genuinely used key. Records remain for audit.
 
-The legacy `(default)` database is separate and not used by deployed APIs:
-
-```bash
-pipenv run python scripts/apikeys.py --legacy-default list
-pipenv run python scripts/apikeys.py --legacy-default deduplicate --keep KEY_ID --apply
-```
-
-It supports inspection/revocation/cleanup only, never generation or rotation.
-No automatic migration to production occurs.
-
 ## Verification
 
 ```bash

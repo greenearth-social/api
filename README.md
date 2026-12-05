@@ -277,7 +277,7 @@ uncertain, inspect metadata and explicitly rotate the existing active key.
 Only one active replacement is permitted; rotation is not silently retried
 as a new operation after an uncertain result.
 
-### Duplicate cleanup and legacy database
+### Duplicate cleanup
 
 ```bash
 # Read-only report with latest-used keep/revoke decisions
@@ -296,15 +296,6 @@ repeat `--keep` for different ambiguous owners. Apply recomputes the current
 choices, so a report is not a frozen plan. Revoked records remain for audit;
 no key hashes are changed and no plaintext is generated. A single bounded
 transaction prevents partial cleanup when any owner remains ambiguous.
-
-The unused `(default)` database is available **only** through explicit
-`--legacy-default` for `list`, `usage`, `revoke`, or `deduplicate`. It cannot
-issue or rotate keys and records are never automatically copied into prod:
-
-```bash
-pipenv run python scripts/apikeys.py --legacy-default list
-pipenv run python scripts/apikeys.py --legacy-default deduplicate --keep KEY_ID --apply
-```
 
 Use the official CLI for administration; do not bypass destination/uniqueness
 checks with ad hoc Firestore scripts. See [the issuance runbook](docs/internal/api-key-issuance.md).

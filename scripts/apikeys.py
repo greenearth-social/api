@@ -28,17 +28,12 @@ DESTINATIONS = {
 class Destination:
     environment: str
     database: str
-    api_url: str | None
+    api_url: str
 
 
 def resolve_destination(args: argparse.Namespace) -> Destination:
-    if args.legacy_default:
-        if args.command not in {"deduplicate", "list", "usage", "revoke"}:
-            raise ValueError("--legacy-default only supports inspection, revoke, and deduplicate")
-        destination = Destination("legacy-default", "(default)", None)
-    else:
-        database, api_url = DESTINATIONS[args.environment]
-        destination = Destination(args.environment, database, api_url)
+    database, api_url = DESTINATIONS[args.environment]
+    destination = Destination(args.environment, database, api_url)
     expected = {
         "GE_FIRESTORE_PROJECT": PROJECT_ID,
         "PROJECT_ID": PROJECT_ID,
@@ -60,7 +55,7 @@ _N = TypeVar("_N")
 
 
 class ApiKeyArgumentParser(argparse.ArgumentParser):
-    """ArgumentParser that validates mutually exclusive destination options across subcommands."""
+    """ArgumentParser that requires a destination before or after the subcommand."""
 
     @overload
     def parse_args(
@@ -80,31 +75,25 @@ class ApiKeyArgumentParser(argparse.ArgumentParser):
     ) -> Any:
         res = super().parse_args(args, namespace)
         assert res is not None
-        env = getattr(res, "environment", None)
-        legacy = getattr(res, "legacy_default", False)
-        if not env and not legacy:
-            self.error("one of the arguments --environment --legacy-default is required")
-        if env and legacy:
-            self.error("argument --legacy-default: not allowed with argument --environment")
         if not hasattr(res, "environment"):
-            res.environment = None
-        if not hasattr(res, "legacy_default"):
-            res.legacy_default = False
+            self.error("the following argument is required: --environment {stage,prod}")
         return res
 
 
 def build_parser() -> argparse.ArgumentParser:
     destination_parser = ApiKeyArgumentParser(add_help=False)
-    destination = destination_parser.add_mutually_exclusive_group()
-    destination.add_argument("--environment", choices=DESTINATIONS, default=argparse.SUPPRESS)
-    destination.add_argument(
-        "--legacy-default",
-        action="store_true",
+    destination_parser.add_argument(
+        "--environment",
+        choices=DESTINATIONS,
         default=argparse.SUPPRESS,
-        help="Explicitly inspect/clean the unused legacy (default) database; never issue keys",
+        help="Required Firestore destination. May appear before or after the subcommand.",
     )
 
-    parser = ApiKeyArgumentParser(description=__doc__, parents=[destination_parser])
+    parser = ApiKeyArgumentParser(
+        description=__doc__,
+        parents=[destination_parser],
+        usage="%(prog)s [-h] --environment {stage,prod} COMMAND ...",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
     gen = sub.add_parser(
         "generate",
@@ -155,7 +144,7 @@ def report_destination(destination: Destination) -> None:
     print(f"Environment : {destination.environment}")
     print(f"Database    : {destination.database}")
     print("Collection  : api_keys (fixed)")
-    print(f"API URL     : {destination.api_url or 'none (legacy database)'}")
+    print(f"API URL     : {destination.api_url}")
 
 
 async def verify_key(api_url: str, full_key: str) -> bool:
@@ -192,7 +181,6 @@ async def execute(args: argparse.Namespace, destination: Destination) -> int:
             print(f"Scopes      : {', '.join(doc.scopes)}")
             print(f"Key         : {full_key}", flush=True)
             print("Save securely: plaintext is displayed once and never stored.", flush=True)
-            assert destination.api_url is not None
             if not await verify_key(destination.api_url, full_key):
                 print(
                     f"Key {doc.key_id} WAS CREATED. "
