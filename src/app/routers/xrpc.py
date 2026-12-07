@@ -600,7 +600,7 @@ async def _run_pipeline_capturing(
             )
         )
 
-    return capture.snapshot, capture.low_score_uris
+    return capture.snapshot, capture.discarded_uris
 
 
 def _feed_request_timeout_sec() -> float:
@@ -949,7 +949,7 @@ async def user_exclusions(
     include_seen: bool,
     include_discarded: bool,
 ) -> list[str]:
-    """The user's recently-seen posts and posts discarded for low rank score.
+    """The user's recently-seen posts and discarded unusable or low-scoring posts.
 
     Fail-soft on each source: a Firestore hiccup should degrade the feature
     (possible repeats) rather than break feed serving, so errors are logged and
@@ -990,7 +990,7 @@ async def _generation_exclusions(
     """Fetch post URIs to exclude from candidate generation, de-duped.
 
     Combines every contextual top-post URI, the user's recently-seen posts (for feeds with
-    ``exclude_seen_posts``) and posts previously discarded for low rank score
+    ``exclude_seen_posts``) and previously discarded unusable or low-scoring posts
     (for feeds with a ``min_rank_score`` floor).
     """
     user_uris = await user_exclusions(
@@ -1067,7 +1067,7 @@ async def generate_feed_preview(
     )
 
     request_id = uuid.uuid4().hex
-    snapshot, _low_score_uris = await _run_pipeline_capturing_with_timeout(
+    snapshot, _discarded_uris = await _run_pipeline_capturing_with_timeout(
         request,
         db,
         configured.feed_cfg,
@@ -1132,7 +1132,7 @@ async def generate_feed_preview(
 async def _record_discarded(
     db, user_did: str, post_uris: list[str], *, load_test: bool = False
 ) -> None:
-    """Persist low-rank-score post URIs in the background; failures are logged.
+    """Persist discarded post URIs in the background; failures are logged.
 
     Load-test traffic writes to the user's separate load-test bucket so the
     exclusion path is exercised without polluting their real discarded set.
@@ -1275,7 +1275,7 @@ async def _prefetch_next_batch(
     """Generate and append the session's next batch ahead of the reader.
 
     Mirrors the end-of-batch regeneration on the cursor path (same exclusions,
-    batch size and session cap), except that low-score discards are held on
+    batch size and session cap), except that discards are held on
     the session until the batch is served.
     """
     # Label this work's metrics as a prefetch without relabelling the cursor
@@ -1311,7 +1311,7 @@ async def _prefetch_next_batch(
                 **generators_override,
             }
         )
-        generated_snapshot, low_score_uris = await _run_pipeline_capturing_with_timeout(
+        generated_snapshot, discarded_uris = await _run_pipeline_capturing_with_timeout(
             request,
             db,
             feed_cfg,
@@ -1336,7 +1336,7 @@ async def _prefetch_next_batch(
                 request_id,
                 new_uris,
                 [meta_by_uri[uri] for uri in new_uris if uri in meta_by_uri],
-                pending_discards=low_score_uris,
+                pending_discards=discarded_uris,
             )
         appended = updated is not None
         record("appended" if appended else "expired")
@@ -2108,7 +2108,7 @@ async def get_feed_skeleton(
                             **generators_override,
                         }
                     )
-                    generated_snapshot, low_score_uris = await _run_pipeline_capturing_with_timeout(
+                    generated_snapshot, discarded_uris = await _run_pipeline_capturing_with_timeout(
                         request,
                         db,
                         feed_cfg,
@@ -2123,12 +2123,12 @@ async def get_feed_skeleton(
                         _spawn_background(
                             _stamp_feed_activity(db, user_did, feed_name, "last_render_at")
                         )
-                    if low_score_uris and not is_anonymous:
+                    if discarded_uris and not is_anonymous:
                         _spawn_background(
                             _record_discarded(
                                 db,
                                 user_did,
-                                low_score_uris,
+                                discarded_uris,
                                 load_test=is_load_test,
                             )
                         )
@@ -2348,7 +2348,7 @@ async def get_feed_skeleton(
                     }
                 )
 
-                generated_snapshot, low_score_uris = await _run_pipeline_capturing_with_timeout(
+                generated_snapshot, discarded_uris = await _run_pipeline_capturing_with_timeout(
                     request,
                     db,
                     feed_cfg,
@@ -2363,9 +2363,9 @@ async def get_feed_skeleton(
                     _spawn_background(
                         _stamp_feed_activity(db, user_did, feed_name, "last_render_at")
                     )
-                if low_score_uris and not is_anonymous:
+                if discarded_uris and not is_anonymous:
                     _spawn_background(
-                        _record_discarded(db, user_did, low_score_uris, load_test=is_load_test)
+                        _record_discarded(db, user_did, discarded_uris, load_test=is_load_test)
                     )
                 new_uris = [
                     uri for uri in generated_snapshot.items if uri not in contextual_pin_uris
@@ -2597,7 +2597,7 @@ async def get_feed_skeleton(
             # Pass the feed load type to all the function nested function calls so that the user
             # history cache (used for two tower and heavy ranker models) can use it.
             with user_history_policy_scope("explore" if is_explore_preview else "normal"):
-                generated_snapshot, low_score_uris = await _run_pipeline_capturing_with_timeout(
+                generated_snapshot, discarded_uris = await _run_pipeline_capturing_with_timeout(
                     request,
                     db,
                     feed_cfg,
@@ -2610,13 +2610,13 @@ async def get_feed_skeleton(
                 )
             # An Explore load's rejected candidates should not affect future feed loads.
             if (
-                low_score_uris
+                discarded_uris
                 and not is_anonymous
                 and not is_appview_one_item_check
                 and not is_explore_preview
             ):
                 _spawn_background(
-                    _record_discarded(db, user_did, low_score_uris, load_test=is_load_test)
+                    _record_discarded(db, user_did, discarded_uris, load_test=is_load_test)
                 )
             all_uris = [uri for uri in generated_snapshot.items if uri not in contextual_pin_uris]
 

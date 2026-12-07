@@ -16,6 +16,8 @@ from ..models import (
     SlateConfig,
 )
 from .candidates.base import CandidateGenerator, CandidateResult
+from .candidates.generate import hydrate_posts
+from .candidates.post_features_cache import remember_post_features
 from .embeddings import encode_float32_b64
 from .feed_debug import FeedDebugRecorder, feed_debug_scope
 from .slate_pipeline import normalize_scores_by_generator, run_ranking_pipeline
@@ -220,7 +222,7 @@ async def test_flag_off_serves_raw_rank_order():
 
     # Top half by raw score: the LLM source is shut out entirely.
     assert result.uris == ["at://f/1", "at://f/2", "at://f/3"]
-    assert result.low_score_uris == ["at://l/3"]
+    assert result.discarded_uris == ["at://l/3"]
 
 
 @pytest.mark.asyncio
@@ -230,7 +232,7 @@ async def test_flag_on_cuts_on_raw_score_then_grades_each_generator_on_its_curve
     result = await _run(_slate(normalize_rank_by_generator=True), recorder)
 
     # The absolute floor still applies to the raw score ...
-    assert result.low_score_uris == ["at://l/3"]
+    assert result.discarded_uris == ["at://l/3"]
     # ... then survivors interleave: both sources reach the served half.
     assert result.uris == ["at://f/1", "at://l/1", "at://f/2"]
     # Ties (f/1 & l/1 at 1.0, f/3 & l/2 at 0.0) keep the raw-score order.
@@ -248,3 +250,70 @@ async def test_flag_on_cuts_on_raw_score_then_grades_each_generator_on_its_curve
         ("at://f/3", "followed_users", 0.5, 0.0),
         ("at://l/2", "llm_query_vector", 0.3, 0.0),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hydration_error", [None, TimeoutError(), RuntimeError("ES unavailable")])
+async def test_only_confirmed_missing_embeddings_are_discarded(hydration_error):
+    candidates = [
+        *[c.model_copy(update={"politics_score": 0.5}) for c in CANDIDATES],
+        CandidatePost(at_uri="at://missing", content="post without an embedding"),
+    ]
+    collector = MagicMock()
+
+    async def generate(*args, **kwargs):
+        return CandidateGenerateResult(candidates=await hydrate_posts(None, candidates))
+
+    with (
+        patch("app.lib.slate_pipeline.run_generate", side_effect=generate),
+        patch("app.lib.slate_pipeline.run_predict", return_value=RANKINGS) as rank,
+        patch("app.lib.slate_pipeline.get_metric_collector", return_value=collector),
+        patch(
+            "app.lib.candidates.generate.fetch_post_embeddings_and_politics_scores",
+            return_value=[],
+            side_effect=hydration_error,
+        ),
+    ):
+        result = await run_ranking_pipeline(
+            _slate(max_render_share=None), _gen_request(), None, feed_name="your-feed"
+        )
+
+    assert result.uris == [c.at_uri for c in CANDIDATES[:-1]]
+    assert rank.await_args is not None
+    assert [c.at_uri for c in rank.await_args.args[0].candidates] == [
+        c.at_uri for c in CANDIDATES
+    ]
+    expected_invalid = ["at://missing"] if hydration_error is None else []
+    assert result.discarded_uris == [*expected_invalid, "at://l/3"]
+    # Embedding drops must not inflate the metric for the rank-score floor.
+    cutoff_counts = {
+        call.kwargs["reason"]: call.args[1]
+        for call in collector.record.call_args_list
+        if call.args[0] == "feed.slate.cutoff_count"
+    }
+    assert cutoff_counts == (
+        {"missing_embedding": 1, "rank_score": 1}
+        if hydration_error is None else {"rank_score": 1}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ranked", [True, False])
+async def test_confirmed_invalid_posts_are_discarded_even_when_the_ranked_slate_is_empty(ranked):
+    candidates = [CandidatePost(at_uri="at://missing", content="post without an embedding")]
+    # Source generators that fetch embeddings themselves remember successful
+    # lookups too, including posts that have no usable embedding.
+    remember_post_features(candidates)
+    with (
+        patch(
+            "app.lib.slate_pipeline.run_generate",
+            return_value=CandidateGenerateResult(candidates=candidates),
+        ),
+        patch("app.lib.slate_pipeline.run_predict") as rank,
+    ):
+        slate = _slate() if ranked else _slate(rank_request_template=None)
+        result = await run_ranking_pipeline(slate, _gen_request(), None, feed_name="your-feed")
+
+    assert result.uris == ([] if ranked else ["at://missing"])
+    assert result.discarded_uris == (["at://missing"] if ranked else [])
+    rank.assert_not_awaited()

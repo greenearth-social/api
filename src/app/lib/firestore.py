@@ -1173,10 +1173,9 @@ async def delete_most_recent_seen_bucket(db: AsyncClient, user_did: str) -> None
 async def record_discarded_posts(
     db: AsyncClient, user_did: str, post_uris: list[str], *, load_test: bool = False
 ) -> None:
-    """Append low-ranker-score post URIs to the user's bucket for the current UTC day.
+    """Append unusable or low-scoring post URIs to the user's current UTC-day bucket.
 
-    Discarded posts scored below a feed's ``min_rank_score`` and will never be
-    displayed, so future candidate generation excludes them.
+    Future candidate generation excludes these posts until the bucket expires.
     """
     await _record_daily_bucket_uris(
         db,
