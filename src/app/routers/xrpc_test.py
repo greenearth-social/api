@@ -3445,6 +3445,90 @@ class TestSlateCutoffs:
             "at://disc/1",
         ]
 
+    def test_missing_embedding_discard_is_excluded_on_next_cursor(self, monkeypatch):
+        """Confirmed unrankable posts stop consuming slots on the next generation."""
+        monkeypatch.setattr(FEEDS["your-feed"], "min_rank_score", 0.5)
+        monkeypatch.setattr(FEEDS["your-feed"], "favorite_video_post_uri", None)
+        monkeypatch.setattr(FEEDS["your-feed"], "survey_post_uri", None)
+        invalid_uri = "at://unrankable/1"
+        candidates = [
+            CandidatePost(at_uri=invalid_uri, content="No stored embedding"),
+            *[
+                candidate.model_copy(update={"politics_score": 0.5})
+                for candidate in _make_candidates("p", 2, with_embedding=True)
+            ],
+        ]
+        gen_patch, primary_gen = self._patch_generators(candidates)
+        persisted_discards: list[str] = []
+
+        async def generate(**kwargs):
+            excluded = set(kwargs.get("exclude_uris") or [])
+            # A bounded source query must get past the unrankable result to
+            # retrieve the next eligible post when this cursor regenerates.
+            available = [candidate for candidate in candidates if candidate.at_uri not in excluded]
+            return CandidateResult(generator_name="two_tower", candidates=available[:2])
+
+        async def record_discards(_db, _user_did, uris, **_kwargs):
+            persisted_discards.extend(uris)
+
+        async def read_discards(_db, _user_did):
+            return list(persisted_discards)
+
+        async def rank(request, _es):
+            return RankPredictResult(
+                rankings=[
+                    RankedCandidate(at_uri=candidate.at_uri, rank=index, rank_score=0.8)
+                    for index, candidate in enumerate(request.candidates, start=1)
+                ]
+            )
+
+        primary_gen.generate.side_effect = generate
+        with (
+            gen_patch,
+            patch("app.routers.xrpc.get_user", new_callable=AsyncMock, return_value=None),
+            patch(
+                "app.lib.candidates.generate.fetch_post_embeddings_and_politics_scores",
+                new_callable=AsyncMock,
+                return_value=[],
+            ) as hydrate,
+            patch("app.lib.slate_pipeline.run_predict", side_effect=rank) as predict,
+            patch("app.routers.xrpc.record_discarded_posts", side_effect=record_discards),
+            patch("app.routers.xrpc.get_recent_discarded_uris", side_effect=read_discards),
+            patch("app.routers.xrpc.merge_feed_snapshot", new_callable=AsyncMock),
+            patch("app.routers.xrpc.stamp_feed_activity", new_callable=AsyncMock),
+            patch(
+                "app.routers.xrpc.get_recent_seen_uris",
+                new_callable=AsyncMock,
+                return_value=["at://seen/1"],
+            ),
+        ):
+            first = client.get(
+                "/xrpc/app.bsky.feed.getFeedSkeleton",
+                params={"feed": RANKED_FEED_URI, "limit": 30},
+            )
+            assert first.status_code == 200
+            assert [item["post"] for item in first.json()["feed"]] == ["at://p/0"]
+            assert persisted_discards == [invalid_uri]
+
+            second = client.get(
+                "/xrpc/app.bsky.feed.getFeedSkeleton",
+                params={"feed": RANKED_FEED_URI, "limit": 30, "cursor": first.json()["cursor"]},
+            )
+
+        assert second.status_code == 200
+        assert [item["post"] for item in second.json()["feed"]] == ["at://p/1"]
+        assert {invalid_uri, "at://seen/1", "at://p/0"}.issubset(
+            primary_gen.generate.await_args_list[1].kwargs["exclude_uris"]
+        )
+        hydrate.assert_awaited_once()
+        assert hydrate.await_args is not None
+        assert hydrate.await_args.args[1] == [invalid_uri]
+        assert [
+            [candidate.at_uri for candidate in call.args[0].candidates]
+            for call in predict.await_args_list
+        ] == [["at://p/0"], ["at://p/1"]]
+        assert persisted_discards == [invalid_uri]
+
     def test_discarded_not_fetched_without_rank_floor(self):
         """Feeds without a min_rank_score never pay for the discarded-posts read."""
         gen_patch, _ = self._patch_generators(_make_candidates("p", 2, with_embedding=True))

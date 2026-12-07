@@ -599,8 +599,8 @@ async def _generate_and_store(
         regenerated=False,
         extra_generators=extra_generators,
     )
-    if capture.low_score_uris and not preview:
-        _spawn_background(_record_discarded(db, body.user_did, capture.low_score_uris))
+    if capture.discarded_uris and not preview:
+        _spawn_background(_record_discarded(db, body.user_did, capture.discarded_uris))
 
     if not preview:
         # Use the same opt-in record and background writer as MySky's feeds,

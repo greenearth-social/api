@@ -32,6 +32,7 @@ from ..documents import FeedSnapshotDocument
 from ..models import CandidateGenerateRequest, CandidatePost, SlateConfig
 from .candidates import run_generate
 from .candidates.base import CandidateGenerator
+from .candidates.post_features_cache import get_post_features_cache
 from .diversify import mmr_rerank
 from .feed_debug import FeedDebugRecorder, current_recorder, feed_debug_scope
 from .metrics import get_metric_collector
@@ -60,9 +61,9 @@ class PipelineResult(NamedTuple):
     """Output of one ranking-pipeline run."""
 
     uris: list[str]  # final render list, after all cutoffs
-    # Candidates cut for scoring below the slate's min_rank_score; recorded as
+    # Candidates with confirmed unusable embeddings or scores below the floor;
     # discarded so future generation stops re-fetching and re-ranking them.
-    low_score_uris: list[str]
+    discarded_uris: list[str]
 
 
 # Group for candidates without a generator_name (e.g. slate API caller-supplied posts).
@@ -117,10 +118,10 @@ async def run_ranking_pipeline(
 
     After ranking/diversification the slate is cut down by the configured
     quality gates (``min_rank_score``, ``min_mmr_score``, ``max_render_share``);
-    posts cut for low rank score are surfaced so the caller can persist them as
-    discarded. With ``normalize_rank_by_generator`` set, the survivors of the
-    rank-score cut are rescaled within each generator before MMR so every
-    source is represented (see :func:`normalize_scores_by_generator`).
+    posts with unusable embeddings or low rank scores are surfaced so the caller
+    can persist them as discarded. With ``normalize_rank_by_generator`` set,
+    the survivors of the rank-score cut are rescaled within each generator
+    before MMR so every source is represented (see :func:`normalize_scores_by_generator`).
 
     ``extra_generators`` are request-scoped generators resolved by name ahead
     of the registry (see ``run_generate``).
@@ -183,13 +184,24 @@ async def run_ranking_pipeline(
         # (run_generate's hydrate_per_generator), overlapping the slower
         # generators instead of following them.
 
-        low_score_uris: list[str] = []
+        discarded_uris: list[str] = []
         # True once model rank scores are on the candidates, not the fail-open ordering.
         ranked = False
         if slate.rank_request_template is not None:
+            missing_embedding_uris = [
+                c.at_uri for c in candidates if c.at_uri and not c.minilm_l12_embedding
+            ]
+            # Only successful feature lookups populate the cache. An absent
+            # entry may mean hydration failed, so it must remain retryable.
+            features = get_post_features_cache().get_many(missing_embedding_uris)
+            discarded_uris = [
+                uri for uri in missing_embedding_uris
+                if uri in features and features[uri].embedding is None
+            ]
+            record_cutoff(feed_name, "missing_embedding", discarded_uris)
             candidates = [c for c in candidates if c.minilm_l12_embedding]
             if not candidates:
-                return PipelineResult([], [])
+                return PipelineResult([], discarded_uris)
 
             rank_req = slate.rank_request_template.model_copy(
                 update={"candidates": candidates, "user_did": gen_request.user_did}
@@ -244,6 +256,7 @@ async def run_ranking_pipeline(
                 len(ordered),
             )
             low_score_uris = [c.at_uri for c in ordered[cut_idx:] if c.at_uri]
+            discarded_uris.extend(low_score_uris)
             ordered = ordered[:cut_idx]
             record_cutoff(feed_name, "rank_score", low_score_uris)
 
@@ -328,7 +341,7 @@ async def run_ranking_pipeline(
         if rec is not None:
             rec.record_final_order(final_uris)
 
-    return PipelineResult(final_uris, low_score_uris)
+    return PipelineResult(final_uris, discarded_uris)
 
 
 @dataclass(frozen=True)
@@ -336,7 +349,7 @@ class PipelineCapture:
     """One captured pipeline run: the snapshot plus what the router may persist."""
 
     snapshot: FeedSnapshotDocument
-    low_score_uris: list[str]
+    discarded_uris: list[str]
     # The recorder that observed the run, so a caller can also build the full
     # debug document for debug-flagged users.
     recorder: FeedDebugRecorder
@@ -356,8 +369,8 @@ async def run_pipeline_capturing(
     """Run the ranking pipeline under a recorder and a pipeline context.
 
     The recorder is always installed since the snapshot is built for every
-    run; ``run_ranking_pipeline``'s own return value carries the URIs cut for
-    low rank score so the caller can persist them as discarded.
+    run; ``run_ranking_pipeline``'s own return value carries unusable and
+    low-scoring post URIs so the caller can persist them as discarded.
 
     A PipelineContext is also installed for every run so degradation events
     and the feed.render.degraded_count metric are always tracked. fail_fast=False
@@ -399,7 +412,7 @@ async def run_pipeline_capturing(
     )
     return PipelineCapture(
         snapshot=snapshot,
-        low_score_uris=pipeline_result.low_score_uris,
+        discarded_uris=pipeline_result.discarded_uris,
         recorder=recorder,
         degradations=list(ctx.degradations),
     )
