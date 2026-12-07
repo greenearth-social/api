@@ -1670,6 +1670,82 @@ code-level constants and intentionally cannot vary by deployment environment;
 changing them requires a code change and a new API deployment. See
 `src/app/lib/user_history_cache.py`.
 
+## RequestLess History in the Heavy Ranker
+
+The `request-less-heavy-ranker` PostHog flag enables a second inference
+pass in `heavy_ranker`. It uses hydrated requestLess history as the history input
+to the same model, with the same candidate features. The returned heavy score is
+`positive_score - 0.75 * request_less_score`; this is a similarity penalty, not a
+separately trained rejection probability. The coefficient lives in code.
+`heavy_ranker_empty_history` does not apply the requestLess penalty.
+
+Keep the boolean flag disabled initially and enable it for a small cohort by
+user DID. A missing or unresolved flag, or a failed flag lookup, is treated as
+disabled and leaves the positive ranking path unchanged. Disabling the flag
+stops requestLess reads and the second inference pass; setting
+`REQUEST_LESS_COEFFICIENT` in `rankers/heavy_ranker.py` to zero also
+skips flag evaluation. Logged-out traffic skips this path; probe and load-test
+traffic follow the same flag gating as ordinary requests.
+Feedback recording and ingestion-triggered hydration remain enabled regardless
+of the ranking flag. Flag changes affect newly generated rankings, not cached
+feed responses.
+
+The history read uses saved features and schedules eligible hydration retries
+without waiting for them. Empty or unhydrated history skips the second pass.
+Both inference passes and their feature reads share `GE_RANK_MODEL_TIMEOUT_SEC`
+(2.5 seconds by default), with no shorter deadline for requestLess work. Errors
+from either heavy-ranker pass, including invalid inference responses, and the
+shared ranker timeout fail the request when the model has positive weight,
+instead of serving unranked results.
+This applies with requestLess disabled and to `heavy_ranker_empty_history` too.
+History loading also rejects partial results caused by a failed search.
+A genuinely empty history or missing candidate features is not itself an error;
+an invalid response for candidates actually sent to inference is an error.
+All configured models run. Zero-weight models run for diagnostics: successful
+scores are saved for transparency, but their errors and timeouts do not fail the
+request. Only positive-weight models can make a candidate eligible for ranking
+or affect its combined score. Diagnostic calls are still awaited under the same
+ranker deadline, so they can add latency and contribute to exhausting the overall
+feed-request deadline. Parent-request cancellation still propagates.
+
+Every `RankerExecutionError` from a positive-weight model fails the request,
+regardless of which ranker raised it; this includes `RankerTimeoutError`.
+These execution failures cannot fall back to unranked results. This covers the
+shared ranker deadline and dependency timeouts
+that propagate out of the ranker. Perspective still retries a timed-out API call,
+but exhaustion of those retries fails that ranker call rather than returning a
+missing score. Quota limits, HTTP 429s, and
+unsupported languages retain their missing-score behavior. Other errors handled
+inside Perspective's per-post scoring also retain their existing missing-score
+behavior when fail-fast is disabled; they do not become `RankerExecutionError`.
+
+`rank.model.outcome_count` records one terminal outcome per ranker invocation,
+labelled by `model_name`, `role` (`required` for positive weight, `diagnostic`
+for zero weight), and `outcome`: `success`, `timeout`, `error`, or `cancelled`.
+Cancellation by the caller (including the whole-feed deadline)
+is separate from a ranker's own timeout. Success means the ranker returned
+normally, including legitimate empty or missing scores; it does not mean every
+candidate was scored. Diagnostic calls emit their actual outcomes, including
+failures ignored by the ranking pipeline. The counter inherits the request's
+endpoint, traffic, surface, and page labels where available.
+`rank.model.duration_ms` includes all outcomes and also carries `role`. See the
+[monitoring queries](monitoring/README.md#ranker-outcomes) for counts and timeout
+rates by model. The existing `rank.model.failure_count` measures individual
+inference HTTP failures and is not a count of ranker invocations.
+
+`rank.request_less.outcome_count` records one outcome per heavy-ranker call:
+`disabled`, `flag_off`, `missing_features`, `applied`, `timeout`, `error`,
+`invalid_output`, or `cancelled`. `rank.request_less.duration_ms` measures the
+requestLess path when it starts. Both use the existing metric collector and
+inherited endpoint/traffic labels; inference and hydration metrics remain in
+place.
+
+Signed heavy scores combine with other rankers using the existing weights and
+median fallback. Only the final weighted score is floored at zero, before the
+politics multiplier. Per-model debug scores retain their signed values. The
+zero floor intentionally makes all negative combined scores tie; it is not a
+post-rejection rule. Existing slate cutoffs and empty-slate fallback still apply.
+
 ## Popularity Candidate Cache
 
 Popularity candidates are identical for every user, so the API keeps one shared
