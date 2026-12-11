@@ -24,7 +24,7 @@ from ..documents import (
 from ..feeds import FEEDS, LOGGED_OUT_POST_URI
 from ..lib.candidates.base import CandidateResult
 from ..lib.embeddings import encode_float32_b64
-from ..lib.feed_cache import FeedCache, InMemoryFeedCache
+from ..lib.feed_cache import FeedCache, InMemoryFeedCache, tokens_from_meta
 from ..lib.feed_context import decode_feed_context
 from ..lib.metrics import MetricCollector, set_metric_collector
 from ..lib.user_history_cache import get_user_history_policy
@@ -929,9 +929,10 @@ async def test_politics_explanation_survives_pipeline_cache_and_pagination(
             max(0.6, political_score)
         )
 
+    # A served session is stored compact; its explanations go to feed_cache_meta.
+    docs = {"feed_cache": AsyncMock(), "feed_cache_meta": AsyncMock()}
     db = MagicMock()
-    doc_ref = AsyncMock()
-    db.collection.return_value.document.return_value = doc_ref
+    db.collection.side_effect = lambda name: MagicMock(document=MagicMock(return_value=docs[name]))
     cache = FirestoreFeedCache(db)
     await cache.store_document(
         snapshot.request_id,
@@ -941,19 +942,23 @@ async def test_politics_explanation_survives_pipeline_cache_and_pagination(
             expires_at=snapshot.expires_at,
         ),
     )
-    stored = doc_ref.set.call_args.args[0]
+    await cache.drain()
+    stored = docs["feed_cache"].set.call_args.args[0]
+    stored_meta = docs["feed_cache_meta"].set.call_args.args[0]
     # Existing cache entries may contain older items without politics metadata.
     legacy_uri = "at://did:plc:legacy/app.bsky.feed.post/1"
     stored["items"].append(legacy_uri)
-    stored["items_meta"].append({"at_uri": legacy_uri})
-    cached_document = MagicMock(exists=True)
-    cached_document.to_dict.return_value = stored
-    doc_ref.get.return_value = cached_document
+    stored["item_tokens"].append({})
+    stored_meta["items_meta"].append({"at_uri": legacy_uri})
+    for name, data in (("feed_cache", stored), ("feed_cache_meta", stored_meta)):
+        docs[name].get.return_value = MagicMock(exists=True, to_dict=MagicMock(return_value=data))
 
     restored = await cache.retrieve_document(snapshot.request_id)
     assert restored is not None
+    restored_meta = await cache.retrieve_meta(snapshot.request_id)
+    assert restored_meta is not None
     cached_snapshot = snapshot.model_copy(
-        update={"items": restored.items, "items_meta": restored.items_meta}
+        update={"items": restored.items, "items_meta": restored_meta}
     )
     page = _snapshot_page(cached_snapshot, [expected_order[1], legacy_uri])
     assert page.items == [expected_order[1], legacy_uri]
@@ -1111,7 +1116,7 @@ def test_skeleton_items_support_missing_metadata_and_preserve_load_test_attribut
     uris = ["at://post/missing", "at://post/legacy", "at://post/imputed", "at://post/scored"]
     items = xrpc._skeleton_items(
         uris,
-        [
+        tokens_from_meta([
             PipelineItemMeta(at_uri=uris[1]),
             PipelineItemMeta(
                 at_uri=uris[2],
@@ -1119,7 +1124,7 @@ def test_skeleton_items_support_missing_metadata_and_preserve_load_test_attribut
                 model_scores=[ModelScoreMeta(name="heavy_ranker", weight=1.0, score=0.5)],
             ),
             *_scored_items_meta([uris[3]]),
-        ],
+        ]),
         user_did="did:plc:testuser",
         feed_name="your-feed",
         request_id="request-with-injected-post",
@@ -1146,7 +1151,7 @@ def test_skeleton_items_omit_anonymous_tokens_even_with_metadata(monkeypatch):
     uris = ["at://post/anonymous"]
     items = xrpc._skeleton_items(
         uris,
-        _scored_items_meta(uris),
+        tokens_from_meta(_scored_items_meta(uris)),
         user_did=None,
         feed_name="random",
         request_id="anonymous-request",
@@ -3800,7 +3805,7 @@ class TestSendInteractions:
     async def test_raw_score_round_trips_to_storage_and_posthog(self, raw_score, author_did):
         (post,) = xrpc._skeleton_items(
             ["at://post/1"],
-            [
+            tokens_from_meta([
                 PipelineItemMeta(
                     at_uri="at://post/1",
                     author_did=author_did,
@@ -3810,7 +3815,7 @@ class TestSendInteractions:
                         )
                     ],
                 )
-            ],
+            ]),
             user_did="did:plc:u",
             feed_name="your-feed",
             request_id="request-1",
@@ -7967,3 +7972,142 @@ def test_get_feed_skeleton_triggers_freshness_recording_for_probes(monkeypatch):
         )
         assert response.status_code == 200
         record_mock.assert_awaited_once_with(app.state.es)
+
+
+# ---------------------------------------------------------------------------
+# Compact served sessions (issue #602)
+# ---------------------------------------------------------------------------
+
+
+class TestCompactServedSession:
+    """A served session pages from item tokens; its metadata is read in the background."""
+
+    @pytest.fixture(autouse=True)
+    def _authenticated_caller(self):
+        with (
+            patch(
+                "app.routers.xrpc.verify_auth_header",
+                new_callable=AsyncMock,
+                return_value="did:plc:testuser",
+            ),
+            patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock),
+            patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock),
+        ):
+            yield
+
+    def _session(self, uris: list[str]) -> FeedCacheDocument:
+        from .xrpc import _configured_generation
+
+        return FeedCacheDocument(
+            items=uris,
+            items_meta=_scored_items_meta(uris),
+            user_did="did:plc:testuser",
+            feed_name=FEED_RKEY,
+            generated_at=datetime.now(UTC),
+            expires_at=datetime.now(UTC) + timedelta(minutes=10),
+            preference_fingerprint=_configured_generation(FEED_RKEY, None).preference_fingerprint,
+        )
+
+    def test_cursor_page_carries_prediction_and_author_claims(self):
+        uris = [f"at://served/{index}" for index in range(6)]
+        asyncio.run(app.state.feed_cache.store_document("compact-session", self._session(uris)))
+        stored = app.state.feed_cache._docs["compact-session"]
+        assert stored.meta_detached and stored.items_meta == []
+
+        with patch(
+            "app.routers.xrpc._write_cached_page_snapshot", new_callable=AsyncMock
+        ) as write_snapshot:
+            response = client.get(
+                "/xrpc/app.bsky.feed.getFeedSkeleton",
+                params={
+                    "feed": FEED_URI,
+                    "limit": 2,
+                    "cursor": FeedCursor(id="compact-session", offset=2).encode(),
+                },
+            )
+
+        assert response.status_code == 200, response.text
+        feed = response.json()["feed"]
+        assert [item["post"] for item in feed] == uris[2:4]
+        for index, item in enumerate(feed, start=2):
+            context = decode_feed_context(item["feedContext"])
+            assert context is not None
+            assert (context.hrs, context.adid) == (index / 100, f"did:plc:author{index}")
+        write_snapshot.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_page_snapshot_gets_full_metadata_from_the_meta_document(self):
+        from .xrpc import _write_cached_page_snapshot
+
+        uris = [f"at://served/{index}" for index in range(4)]
+        cache = InMemoryFeedCache()
+        await cache.store_document("s", self._session(uris))
+        compact = await cache.retrieve_document("s")
+        assert compact is not None
+
+        with patch(
+            "app.routers.xrpc._write_feed_snapshot_background", new_callable=AsyncMock
+        ) as write:
+            await _write_cached_page_snapshot(
+                MagicMock(), cache, compact, "s", uris, uris[2:4],
+                offset=2, feed_name=FEED_RKEY, user_did="did:plc:testuser",
+                limit=2, load_test=False,
+            )
+
+        assert write.await_args is not None
+        page = write.await_args.args[3]
+        assert page.items == uris[2:4]
+        assert page.page_offset == 2
+        assert [meta.model_scores[1].raw_score for meta in page.items_meta] == [0.02, 0.03]
+
+    @pytest.mark.asyncio
+    async def test_page_snapshot_waits_once_for_metadata_still_being_written(self, monkeypatch):
+        from .xrpc import _write_cached_page_snapshot
+
+        monkeypatch.setattr("app.routers.xrpc.CACHED_PAGE_META_RETRY_SECONDS", 0.0)
+        uris = ["at://served/0"]
+        cache = InMemoryFeedCache()
+        await cache.store_document("s", self._session(uris))
+        compact = await cache.retrieve_document("s")
+        assert compact is not None
+        meta = await cache.retrieve_meta("s")
+        retrieve = AsyncMock(side_effect=[None, meta])
+        monkeypatch.setattr(cache, "retrieve_meta", retrieve)
+
+        with patch(
+            "app.routers.xrpc._write_feed_snapshot_background", new_callable=AsyncMock
+        ) as write:
+            await _write_cached_page_snapshot(
+                MagicMock(), cache, compact, "s", uris, uris,
+                offset=0, feed_name=FEED_RKEY, user_did="did:plc:testuser",
+                limit=1, load_test=False,
+            )
+
+        assert retrieve.await_count == 2
+        assert write.await_args is not None
+        (meta_item,) = write.await_args.args[3].items_meta
+        assert meta_item.author_did == "did:plc:author0"
+
+    @pytest.mark.asyncio
+    async def test_page_snapshot_without_metadata_keeps_bare_uris(self, monkeypatch):
+        from .xrpc import _write_cached_page_snapshot
+
+        monkeypatch.setattr("app.routers.xrpc.CACHED_PAGE_META_RETRY_SECONDS", 0.0)
+        uris = ["at://served/0"]
+        cache = InMemoryFeedCache()
+        await cache.store_document("s", self._session(uris))
+        compact = await cache.retrieve_document("s")
+        assert compact is not None
+        monkeypatch.setattr(cache, "retrieve_meta", AsyncMock(return_value=None))
+
+        with patch(
+            "app.routers.xrpc._write_feed_snapshot_background", new_callable=AsyncMock
+        ) as write:
+            await _write_cached_page_snapshot(
+                MagicMock(), cache, compact, "s", uris, uris,
+                offset=0, feed_name=FEED_RKEY, user_did="did:plc:testuser",
+                limit=1, load_test=False,
+            )
+
+        assert write.await_args is not None
+        assert write.await_args.args[3].items_meta == [PipelineItemMeta(at_uri="at://served/0")]

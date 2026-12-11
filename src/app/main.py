@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import uuid
@@ -211,6 +212,11 @@ async def lifespan(app: FastAPI):
         # before the Firestore client below is closed.
         try:
             await xrpc.drain_background_tasks(timeout=5.0)
+        except Exception:
+            pass
+        # Session metadata writes the feed cache started in the background.
+        try:
+            await asyncio.wait_for(app.state.feed_cache.drain(), timeout=2.0)
         except Exception:
             pass
         # Do not carry a prior into a later lifespan in the same process (tests

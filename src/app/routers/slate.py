@@ -37,7 +37,7 @@ from ..documents import (
 )
 from ..lib.candidates import get_generator
 from ..lib.candidates.supplied import SuppliedCandidatesGenerator
-from ..lib.feed_cache import DEFAULT_TTL_SECONDS
+from ..lib.feed_cache import DEFAULT_TTL_SECONDS, tokens_from_meta
 from ..lib.feed_context import decode_feed_context
 from ..lib.firestore import (
     claim_api_preview,
@@ -179,7 +179,7 @@ def _page_items(
         )
         for item in _skeleton_items(
             uris,
-            items_meta,
+            tokens_from_meta(items_meta),
             user_did=user_did,
             feed_name=feed_name,
             request_id=request_id,
