@@ -48,7 +48,7 @@ from .lib.average_user_embedding import (  # noqa: E402 - configure logging befo
     set_average_user_embedding,
 )
 from .lib.firebase_auth import init_firebase_auth
-from .lib.es_client import SlowQueryLoggingES
+from .lib.es_client import SlowQueryLoggingES, install_retry_counter
 from .lib.eventloop_monitor import start_eventloop_monitor, stop_eventloop_monitor
 from .lib.candidates.popularity_cache import PopularityCache, set_popularity_cache
 from .lib.candidates.llm_query_vector import set_llm_query_vector_db
@@ -183,6 +183,7 @@ async def lifespan(app: FastAPI):
         raise RuntimeError("GE_POSTHOG_API_KEY environment variable is required in stage/prod")
 
     app.state.es = SlowQueryLoggingES(es)
+    install_retry_counter()
     app.state.id_resolver = init_id_resolver()
     app.state.firestore = init_firestore_client()
     app.state.feed_cache = FirestoreFeedCache(app.state.firestore)

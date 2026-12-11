@@ -812,14 +812,23 @@ class TestObservability:
                 assert point.attributes["feed_name"] == FEED_NAME, name
                 assert point.attributes["traffic"] == "real", name
                 assert point.attributes["page"] == "first", name
+                assert point.attributes["surface"] == "slate", name
 
             (point,) = metrics["feed.request.duration_ms"].data.data_points
             assert dict(point.attributes) == {
                 "endpoint": "slate_generate",
                 "traffic": "real",
                 "page": "first",
+                "surface": "slate",
                 "status": "2xx",
             }
+
+            # The session write and the debug-flag read are timed per op.
+            firestore_ops = {
+                point.attributes["op"]
+                for point in metrics["firestore.op.duration_ms"].data.data_points
+            }
+            assert {"feed_cache_set", "get_user", "slate_preview_claim"} <= firestore_ops
         finally:
             set_metric_collector(None)
 
