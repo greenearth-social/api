@@ -51,7 +51,7 @@ from ..lib.posthog_client import get_posthog_client, track_slate_generated
 from ..lib.rankers import get_ranker
 from ..lib.request_context import set_request_shape, set_traffic, start_feed_timing
 from ..lib.slate_pipeline import record_render_metrics, run_pipeline_capturing_with_timeout
-from ..lib.telemetry import timed
+from ..lib.telemetry import firestore_op, timed
 from ..models import (
     EXTERNAL_GENERATOR_NAME,
     CandidateGenerateRequest,
@@ -352,7 +352,7 @@ async def slate_generate(
     # The API key was checked as a dependency: from here on is feed generation.
     start_feed_timing()
     set_traffic("preview" if body.preview else "real")
-    set_request_shape(page="cursor" if body.cursor is not None else "first")
+    set_request_shape(page="cursor" if body.cursor is not None else "first", surface="slate")
 
     db = getattr(request.app.state, "firestore", None)
     if db is None:
@@ -404,7 +404,8 @@ async def _serve_cursor_page(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="Invalid cursor") from exc
 
-    cache_doc = await feed_cache.retrieve_document(parsed.id)
+    async with firestore_op(logger, "feed_cache_get", cache_id=parsed.id):
+        cache_doc = await feed_cache.retrieve_document(parsed.id)
     if cache_doc is None:
         raise _gone(CURSOR_EXPIRED, "This slate session has expired; request a new slate")
     if not _owned_session(cache_doc, key_id, body.user_did, body.feed_name):
@@ -453,9 +454,10 @@ async def _preview(
     fingerprint = body.settings_fingerprint()
 
     try:
-        last_load = await get_api_slate(
-            db, body.user_did, api_key_id=key_id, feed_name=body.feed_name, kind="last_load"
-        )
+        async with firestore_op(logger, "slate_last_load_get"):
+            last_load = await get_api_slate(
+                db, body.user_did, api_key_id=key_id, feed_name=body.feed_name, kind="last_load"
+            )
     except Exception:
         logger.exception("Failed to read last feed load for feed '%s'", body.feed_name)
         last_load = None
@@ -474,7 +476,8 @@ async def _preview(
             }
         )
         if cache_doc.items:
-            await feed_cache.store_document(request_id, cache_doc)
+            async with firestore_op(logger, "feed_cache_set", cache_id=request_id):
+                await feed_cache.store_document(request_id, cache_doc)
         return _session_page(body, request_id, cache_doc, 0)
 
     response, cache_doc = await _generate_and_store(
@@ -504,21 +507,23 @@ async def _serve_saved_preview(
     request_id: str | None
     outcome: str
     try:
-        request_id, outcome = await claim_api_preview(
-            db,
-            body.user_did,
-            api_key_id=key_id,
-            feed_name=body.feed_name,
-            settings_fingerprint=fingerprint,
-            cache_ttl_seconds=DEFAULT_TTL_SECONDS,
-        )
+        async with firestore_op(logger, "slate_preview_claim"):
+            request_id, outcome = await claim_api_preview(
+                db,
+                body.user_did,
+                api_key_id=key_id,
+                feed_name=body.feed_name,
+                settings_fingerprint=fingerprint,
+                cache_ttl_seconds=DEFAULT_TTL_SECONDS,
+            )
     except Exception:
         logger.exception("Failed to claim preview for feed '%s'", body.feed_name)
         request_id, outcome = None, "error"
 
     cache_doc = None
     if request_id is not None:
-        cache_doc = await feed_cache.retrieve_document(request_id)
+        async with firestore_op(logger, "feed_cache_get", cache_id=request_id):
+            cache_doc = await feed_cache.retrieve_document(request_id)
         if not _owned_session(cache_doc, key_id, body.user_did, body.feed_name):
             cache_doc, outcome = None, "missing"
 
@@ -607,7 +612,8 @@ async def _generate_and_store(
         # so feed_debug.py can inspect partner feeds by user DID too.
         debug_enabled = False
         try:
-            user_doc = await get_user(db, body.user_did)
+            async with firestore_op(logger, "get_user"):
+                user_doc = await get_user(db, body.user_did)
             debug_enabled = bool(user_doc and user_doc.debug_feeds)
         except Exception:
             logger.exception("Failed to read debug flag for user '%s'", body.user_did)
@@ -640,7 +646,8 @@ async def _generate_and_store(
     )
     if cache_doc.items:
         # Only a non-empty slate has pages to cursor through.
-        await feed_cache.store_document(request_id, cache_doc)
+        async with firestore_op(logger, "feed_cache_set", cache_id=request_id):
+            await feed_cache.store_document(request_id, cache_doc)
     response = _session_page(body, request_id, cache_doc, 0)
     response.degraded = [
         DegradationMeta(stage=event.stage.value, component=event.component)

@@ -203,7 +203,16 @@ Row 7 breaks down an established user's first page (real traffic,
 labelled by `op`: `get_user`, `seen_posts_get`, `discarded_posts_get`,
 `accepted_slate_claim`, `feed_cache_get`, `feed_cache_set`,
 `feed_cache_append`, `feed_activity_get`, `snapshot_merge`, `snapshot_prune`,
-`follows_cache_get` and `popularity_cache_get`.
+`follows_cache_get` and `popularity_cache_get`. Slate API requests
+(`endpoint=slate_generate`, `surface=slate`) add `slate_preview_claim` and
+`slate_last_load_get`.
+`auth.jwt.duration_ms{outcome}` is the AT Protocol JWT check, including any
+DID-document fetch; it runs before the feed's request timing starts, so
+`feed.request.duration_ms` does not include it.
+`es.client.retry_count{op,error}` counts attempts the ES transport retried
+(e.g. `error=ConnectionError` for a reset keep-alive connection). A retried
+attempt that then succeeds never reaches `es.query.error_count`, so this is
+the only place it shows.
 `candidates.popularity.direct_query_count{reason}` (not charted) counts renders
 that ran the popularity query inline instead of using the shared pool;
 `es.query` with `op=popularity` cannot show that, because it also counts the
