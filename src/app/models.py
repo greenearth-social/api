@@ -368,6 +368,15 @@ class SlateConfig(SlateCutoffs):
         description="Request-local topic-diversity setting exposed to users as 0..1.",
     )
 
+    @property
+    def needs_post_features(self) -> bool:
+        """Whether a stage reads candidates' embeddings and topic scores.
+
+        Only ranking and MMR do; a slate with neither is ordered by generator
+        score and served as retrieved.
+        """
+        return self.rank_request_template is not None or self.diversify
+
 
 class FeedConfig(SlateConfig):
     """Configuration for a single published feed.

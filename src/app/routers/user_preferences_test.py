@@ -12,7 +12,7 @@ from ..documents import (
     FeedPreferencesDocument,
     UserDocument,
 )
-from ..lib.api_keys import generate_key
+from ..lib.api_keys import generate_key, get_usage_meter
 from ..lib.firebase_auth import verify_firebase_auth
 from ..main import app
 from ..models_feed_transparency import (
@@ -237,7 +237,9 @@ def test_patch_saves_target_user_then_clears_seen_history(
     )
     preferences_io.clear_seen.assert_awaited_once_with(app.state.firestore, USER_DID)
     key_lookup.assert_awaited_once_with(app.state.firestore, key_doc.key_id)
-    app.state.firestore.collection.return_value.document.return_value.update.assert_awaited_once()
+    # The key's use is counted, and written later in the background.
+    assert get_usage_meter().pending_uses(key_doc.key_id) == 1
+    app.state.firestore.collection.return_value.document.return_value.update.assert_not_awaited()
 
 
 def test_patch_succeeds_when_seen_cleanup_fails(client, scoped_headers, preferences_io):

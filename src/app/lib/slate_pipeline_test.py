@@ -317,3 +317,30 @@ async def test_confirmed_invalid_posts_are_discarded_even_when_the_ranked_slate_
     assert result.uris == ([] if ranked else ["at://missing"])
     assert result.discarded_uris == (["at://missing"] if ranked else [])
     rank.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ranked", "diversify", "hydrates"),
+    [(True, False, True), (False, True, True), (False, False, False)],
+)
+async def test_candidates_are_hydrated_only_when_a_stage_reads_their_features(
+    ranked, diversify, hydrates
+):
+    """Embeddings and topic scores feed ranking and MMR; nothing else reads them."""
+    slate = _slate(diversify=diversify) if ranked else _slate(
+        rank_request_template=None, diversify=diversify, min_rank_score=None
+    )
+    generate = AsyncMock(return_value=CandidateGenerateResult(candidates=CANDIDATES))
+    with (
+        patch("app.lib.slate_pipeline.run_generate", new=generate),
+        patch("app.lib.slate_pipeline.run_predict", new_callable=AsyncMock, return_value=RANKINGS),
+        patch(
+            "app.lib.slate_pipeline.mmr_rerank",
+            side_effect=lambda c, **_: [(x, 1.0) for x in c],
+        ),
+    ):
+        await run_ranking_pipeline(slate, _gen_request(), MagicMock(), feed_name="your-feed")
+
+    assert generate.await_args is not None
+    assert generate.await_args.kwargs["hydrate_per_generator"] is hydrates

@@ -21,8 +21,10 @@ instead of from ``feeds.py``, in one call (issue #542).
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 
@@ -430,13 +432,19 @@ async def _feed_load(
     _validate_component_names(body)
     fingerprint = body.settings_fingerprint()
 
-    served = await _serve_saved_preview(body, key_id, db, feed_cache, fingerprint)
-    if served is not None:
-        response, cache_doc = served
-    else:
-        response, cache_doc = await _generate_and_store(
-            request, body, key_id, db, feed_cache, fingerprint, preview=False
-        )
+    # Start generation's reads now, alongside the preview claim; a load served
+    # from a saved preview discards them.
+    reads = _GenerationReads.start(db, body.user_did, preview=False)
+    try:
+        served = await _serve_saved_preview(body, key_id, db, feed_cache, fingerprint)
+        if served is not None:
+            response, cache_doc = served
+        else:
+            response, cache_doc = await _generate_and_store(
+                request, body, key_id, db, feed_cache, fingerprint, preview=False, reads=reads
+            )
+    finally:
+        reads.discard()
     # Remembered even when empty: a preview of unchanged settings must show the
     # feed the user actually has, not an older non-empty load.
     # Off the load's latency: only the next preview reads it.
@@ -536,6 +544,49 @@ async def _serve_saved_preview(
     return _session_page(body, request_id, cache_doc, 0), cache_doc
 
 
+@dataclass
+class _GenerationReads:
+    """Firestore reads a fresh generation needs, started before it is known to run.
+
+    The exclusions gate generation; the debug flag is only needed after it,
+    so reading it alongside the pipeline keeps it off the response time.
+    """
+
+    exclusions: asyncio.Task[list[str]]
+    debug_enabled: asyncio.Task[bool] | None
+
+    @classmethod
+    def start(cls, db, user_did: str, *, preview: bool) -> _GenerationReads:
+        return cls(
+            exclusions=asyncio.create_task(
+                user_exclusions(db, user_did, include_seen=not preview, include_discarded=True)
+            ),
+            # Previews never write debug records.
+            debug_enabled=None if preview else asyncio.create_task(_debug_enabled(db, user_did)),
+        )
+
+    def discard(self) -> None:
+        """Cancel reads still running; consume the outcome of finished ones."""
+        for task in (self.exclusions, self.debug_enabled):
+            if task is None:
+                continue
+            if not task.done():
+                task.cancel()
+            elif not task.cancelled():
+                task.exception()
+
+
+async def _debug_enabled(db, user_did: str) -> bool:
+    """Whether the user opted into pipeline debug records. Fail-soft: ``False``."""
+    try:
+        async with firestore_op(logger, "get_user"):
+            user_doc = await get_user(db, user_did)
+    except Exception:
+        logger.exception("Failed to read debug flag for user '%s'", user_did)
+        return False
+    return bool(user_doc and user_doc.debug_feeds)
+
+
 async def _generate_and_store(
     request: Request,
     body: SlateGenerateRequest,
@@ -545,6 +596,7 @@ async def _generate_and_store(
     fingerprint: str,
     *,
     preview: bool,
+    reads: _GenerationReads | None = None,
 ) -> tuple[SlateGenerateResponse, FeedCacheDocument]:
     """Run the pipeline and store the result as a paging session.
 
@@ -554,9 +606,13 @@ async def _generate_and_store(
     is not stored for paging, but is still returned so a feed load can be
     remembered as empty.
     """
-    excluded = await user_exclusions(
-        db, body.user_did, include_seen=not preview, include_discarded=True
-    )
+    if reads is None:
+        reads = _GenerationReads.start(db, body.user_did, preview=preview)
+    try:
+        excluded = await reads.exclusions
+    except BaseException:
+        reads.discard()
+        raise
     gen_request = CandidateGenerateRequest(
         generators=body.generators,
         user_did=body.user_did,
@@ -607,17 +663,10 @@ async def _generate_and_store(
     if capture.discarded_uris and not preview:
         _spawn_background(_record_discarded(db, body.user_did, capture.discarded_uris))
 
-    if not preview:
+    if reads.debug_enabled is not None:
         # Use the same opt-in record and background writer as MySky's feeds,
         # so feed_debug.py can inspect partner feeds by user DID too.
-        debug_enabled = False
-        try:
-            async with firestore_op(logger, "get_user"):
-                user_doc = await get_user(db, body.user_did)
-            debug_enabled = bool(user_doc and user_doc.debug_feeds)
-        except Exception:
-            logger.exception("Failed to read debug flag for user '%s'", body.user_did)
-        if debug_enabled:
+        if await reads.debug_enabled:
             _spawn_background(
                 _write_feed_debug(
                     request,

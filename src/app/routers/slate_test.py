@@ -1237,3 +1237,49 @@ class TestInteractions:
         resp = self._post([])
         assert resp.status_code == 403
         assert resp.json() == {"detail": "API key missing required scope: user-config"}
+
+
+class TestReadsOverlapThePreviewClaim:
+    """A feed load reads exclusions and the debug flag while the preview claim runs."""
+
+    def test_exclusions_are_requested_before_the_claim_returns(self, stored_slates):
+        started_before_claim_returned = []
+
+        async def claim(*args, **kwargs):
+            # Give the load's other reads a chance to start, as a Firestore
+            # transaction's round trips would.
+            for _ in range(3):
+                await asyncio.sleep(0)
+            started_before_claim_returned.append(seen.await_count > 0)
+            return None, "none"
+
+        gen_patch, lookup_patch, _ = _fake_generators(popularity=_candidates("pop", [0.9, 0.5]))
+        with (
+            gen_patch,
+            lookup_patch,
+            patch("app.routers.slate.claim_api_preview", side_effect=claim),
+            patch(
+                "app.routers.xrpc.get_recent_seen_uris", new_callable=AsyncMock, return_value=[]
+            ) as seen,
+        ):
+            response = _post(_body(limit=2))
+
+        assert response.status_code == 200, response.text
+        assert started_before_claim_returned == [True]
+
+    def test_a_load_served_from_a_preview_does_not_wait_for_them(self, stored_slates):
+        blocked = asyncio.Event()
+
+        async def never_answers(*args, **kwargs):
+            await blocked.wait()
+            return []
+
+        gen_patch, lookup_patch, _ = _fake_generators(popularity=_candidates("pop", [0.9, 0.5]))
+        with gen_patch, lookup_patch:
+            preview = _post(_body(preview=True))
+            assert preview.status_code == 200, preview.text
+            with patch("app.routers.xrpc.get_recent_seen_uris", side_effect=never_answers):
+                load = _post(_body(limit=1))
+
+        assert load.status_code == 200, load.text
+        assert load.json()["served_from"] == "preview"

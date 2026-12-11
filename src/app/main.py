@@ -48,6 +48,7 @@ from .lib.average_user_embedding import (  # noqa: E402 - configure logging befo
     set_average_user_embedding,
 )
 from .lib.firebase_auth import init_firebase_auth
+from .lib.api_keys import get_usage_meter
 from .lib.es_client import SlowQueryLoggingES, install_retry_counter
 from .lib.eventloop_monitor import start_eventloop_monitor, stop_eventloop_monitor
 from .lib.candidates.popularity_cache import PopularityCache, set_popularity_cache
@@ -233,6 +234,11 @@ async def lifespan(app: FastAPI):
         set_user_history_cache(None)
         try:
             await app.state.user_history_cache.drain()
+        except Exception:
+            pass
+        # API-key usage is counted in process; write what is pending.
+        try:
+            await get_usage_meter().drain()
         except Exception:
             pass
         try:

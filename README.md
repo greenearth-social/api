@@ -238,6 +238,13 @@ The dependency returns the authenticated key ID. Missing, invalid, or revoked
 keys receive HTTP 401; valid keys missing the required scope receive HTTP 403.
 Admin keys must also have the named scope explicitly.
 
+Authentication stays off Firestore on most requests: each instance caches an
+active key's document for 60 seconds, so a revocation takes effect within a
+minute. The secret is still checked on every request. Usage (`monthly_call_count`,
+`last_used_at`) is counted in process and written once per key every 30
+seconds, so `usage` and `list` lag by up to that long, and an instance that is
+killed loses its last interval of counts.
+
 Omitting the scope (`require_api_scope()`) requires `default`, as do the existing
 `verify_api_key` and `RequireApiKey` dependencies. `RequireAdminApiKey` continues
 to check the separate admin flag. Combining these dependencies authenticates and

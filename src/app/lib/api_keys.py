@@ -6,14 +6,29 @@ Key format: gea_<8-char key_id><48-char secret>
   - total   : 60 chars including "gea_" prefix
 
 Storage: only the SHA-256 hash is written to Firestore.
+
+Authentication is on the request path of every slate API call (one per page
+BridgEU serves), so it avoids Firestore round trips there:
+
+- Active key documents are cached in process for
+  ``API_KEY_CACHE_TTL_SECONDS``. The secret is still checked against the
+  cached hash on every request; only the lookup is skipped. A revocation takes
+  effect within the TTL.
+- Usage (``monthly_call_count``, ``last_used_at``) is counted in process and
+  written in the background every ``USAGE_FLUSH_SECONDS``, one write per key.
+  The counts feed ``scripts/apikeys.py`` and duplicate-key cleanup
+  (``choose_retained_key``), which only need them approximately: an instance
+  that is killed loses at most one interval of counts.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import logging
 import os
+import time
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -35,6 +50,20 @@ FULL_KEY_LEN = len(KEY_PREFIX) + KEY_ID_LEN + SECRET_LEN  # 60
 
 API_KEYS_COLLECTION = "api_keys"
 API_KEY_OWNERS_COLLECTION = "api_key_owners"
+
+API_KEY_CACHE_TTL_SECONDS = 60.0
+USAGE_FLUSH_SECONDS = 30.0
+
+# Time to authenticate a request's key. It runs as a dependency, before the
+# feed's request timing starts, so feed.request.duration_ms does not include it.
+AUTH_METRIC = "auth.api_key.duration_ms"
+
+
+def get_metric_collector():
+    """Indirection point so tests can monkeypatch at module level."""
+    from .metrics import get_metric_collector as _get
+
+    return _get()
 
 
 def normalize_email(email: str) -> str:
@@ -233,11 +262,130 @@ async def rotate_api_key(db: AsyncClient, key_id: str) -> tuple[ApiKeyDocument, 
     return replacement, full_key
 
 
+class _KeyDocCache:
+    """Active key documents by key_id, each kept for ``API_KEY_CACHE_TTL_SECONDS``."""
+
+    def __init__(self) -> None:
+        self._entries: dict[str, tuple[float, ApiKeyDocument]] = {}
+
+    def get(self, key_id: str) -> ApiKeyDocument | None:
+        entry = self._entries.get(key_id)
+        if entry is None:
+            return None
+        fetched, doc = entry
+        if time.monotonic() - fetched >= API_KEY_CACHE_TTL_SECONDS:
+            del self._entries[key_id]
+            return None
+        return doc
+
+    def put(self, doc: ApiKeyDocument) -> None:
+        self._entries[doc.key_id] = (time.monotonic(), doc)
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+
+class UsageMeter:
+    """Counts successful authentications and writes them per key in the background.
+
+    The first use after a flush schedules the next one ``USAGE_FLUSH_SECONDS``
+    later, so an idle process does no work and a busy key costs one write per
+    interval instead of one per request.
+    """
+
+    def __init__(self, flush_seconds: float = USAGE_FLUSH_SECONDS) -> None:
+        self._flush_seconds = flush_seconds
+        # key_id -> (client, uses, last use)
+        self._pending: dict[str, tuple[AsyncClient, int, datetime]] = {}
+        self._timer: asyncio.Task | None = None
+
+    def note(self, db: AsyncClient, key_id: str) -> None:
+        _, uses, _ = self._pending.get(key_id, (db, 0, datetime.now(UTC)))
+        self._pending[key_id] = (db, uses + 1, datetime.now(UTC))
+        if self._timer is None or self._timer.done():
+            try:
+                self._timer = asyncio.get_running_loop().create_task(self._flush_later())
+            except RuntimeError:
+                # No running loop (synchronous callers); the next flush picks it up.
+                self._timer = None
+
+    def pending_uses(self, key_id: str) -> int:
+        """Uses of *key_id* counted since the last flush."""
+        entry = self._pending.get(key_id)
+        return entry[1] if entry is not None else 0
+
+    async def _flush_later(self) -> None:
+        await asyncio.sleep(self._flush_seconds)
+        await self.flush()
+
+    async def flush(self) -> None:
+        """Write every pending count now. Failures are logged; those counts are lost."""
+        pending, self._pending = self._pending, {}
+        for key_id, (db, uses, last_used) in pending.items():
+            try:
+                await _record_usage(db, key_id, uses, last_used)
+            except Exception:
+                logger.warning("Failed to record usage for API key %s", key_id, exc_info=True)
+
+    async def drain(self) -> None:
+        """Flush pending counts and stop the timer (shutdown and tests)."""
+        if self._timer is not None and not self._timer.done():
+            self._timer.cancel()
+        self._timer = None
+        await self.flush()
+
+    def reset(self) -> None:
+        """Drop pending counts without writing them (tests)."""
+        if self._timer is not None and not self._timer.done():
+            self._timer.cancel()
+        self._timer = None
+        self._pending.clear()
+
+
+async def _record_usage(db: AsyncClient, key_id: str, uses: int, last_used: datetime) -> None:
+    """Add *uses* to the key's monthly count, restarting it when the month changed."""
+    ref = db.collection(API_KEYS_COLLECTION).document(key_id)
+    period = last_used.strftime("%Y-%m")
+
+    @async_transactional
+    async def record(transaction) -> None:
+        snapshot = await ref.get(transaction=transaction)
+        if not snapshot.exists:
+            return
+        data = snapshot.to_dict() or {}
+        if data.get("monthly_period") != period:
+            transaction.update(
+                ref,
+                {"last_used_at": last_used, "monthly_call_count": uses, "monthly_period": period},
+            )
+        else:
+            transaction.update(
+                ref, {"last_used_at": last_used, "monthly_call_count": Increment(uses)}
+            )
+
+    await record(db.transaction())
+
+
+_key_doc_cache = _KeyDocCache()
+_usage_meter = UsageMeter()
+
+
+def get_usage_meter() -> UsageMeter:
+    return _usage_meter
+
+
+def reset_api_key_state() -> None:
+    """Forget cached key documents and pending usage (tests)."""
+    _key_doc_cache.clear()
+    _usage_meter.reset()
+
+
 async def authenticate_api_key(db: AsyncClient, full_key: str | None) -> ApiKeyDocument | None:
     """Validate a full API key string. Returns the document if valid, None otherwise.
 
-    On success, atomically increments monthly_call_count and updates last_used_at.
-    Resets the counter when the calendar month changes.
+    The key document comes from the in-process cache when it was read within
+    ``API_KEY_CACHE_TTL_SECONDS``. A successful use is counted toward
+    monthly_call_count and last_used_at in the background (see ``UsageMeter``).
     """
     if full_key is None:
         return None
@@ -245,34 +393,31 @@ async def authenticate_api_key(db: AsyncClient, full_key: str | None) -> ApiKeyD
     if key_id is None:
         return None
 
-    doc = await get_api_key_doc(db, key_id)
-    if doc is None or not doc.is_active:
-        return None
+    started = time.perf_counter()
+    source = "cached"
+    doc = _key_doc_cache.get(key_id)
+    if doc is None:
+        source = "fetched"
+        doc = await get_api_key_doc(db, key_id)
+        if doc is not None and doc.is_active:
+            _key_doc_cache.put(doc)
 
     expected_hash = _hash_key(full_key)
-    if not hmac.compare_digest(expected_hash, doc.key_hash):
+    valid = (
+        doc is not None
+        and doc.is_active
+        and hmac.compare_digest(expected_hash, doc.key_hash)
+    )
+    if (collector := get_metric_collector()) is not None:
+        collector.record(
+            AUTH_METRIC,
+            (time.perf_counter() - started) * 1000,
+            outcome=source if valid else "rejected",
+        )
+    if not valid:
         return None
-
-    now = datetime.now(UTC)
-    current_period = now.strftime("%Y-%m")
-    ref = db.collection(API_KEYS_COLLECTION).document(key_id)
-
-    if doc.monthly_period != current_period:
-        await ref.update(
-            {
-                "last_used_at": now,
-                "monthly_call_count": 1,
-                "monthly_period": current_period,
-            }
-        )
-    else:
-        await ref.update(
-            {
-                "last_used_at": now,
-                "monthly_call_count": Increment(1),
-            }
-        )
-
+    assert doc is not None
+    _usage_meter.note(db, key_id)
     return doc
 
 

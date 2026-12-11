@@ -154,7 +154,10 @@ async def run_ranking_pipeline(
                 es,
                 extra_generators=extra_generators,
                 feed_name=feed_name,
-                hydrate_per_generator=True,
+                # Hydration is a second ES query per generator; skip it when no
+                # stage reads what it loads (e.g. BridgEU's DA feed: external
+                # candidates, no rankers, no MMR).
+                hydrate_per_generator=slate.needs_post_features,
             )
         candidates = result.candidates
 
@@ -180,9 +183,10 @@ async def run_ranking_pipeline(
         if not candidates:
             return PipelineResult([], [])
 
-        # Embeddings and topic scores were filled in each generator's own task
-        # (run_generate's hydrate_per_generator), overlapping the slower
-        # generators instead of following them.
+        # When ranking or MMR needs them, embeddings and topic scores were
+        # filled in each generator's own task (run_generate's
+        # hydrate_per_generator), overlapping the slower generators instead of
+        # following them.
 
         discarded_uris: list[str] = []
         # True once model rank scores are on the candidates, not the fail-open ordering.

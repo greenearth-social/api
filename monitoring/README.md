@@ -208,7 +208,8 @@ labelled by `op`: `get_user`, `seen_posts_get`, `discarded_posts_get`,
 `slate_last_load_get`.
 `auth.jwt.duration_ms{outcome}` is the AT Protocol JWT check, including any
 DID-document fetch; it runs before the feed's request timing starts, so
-`feed.request.duration_ms` does not include it.
+`feed.request.duration_ms` does not include it. `auth.api_key.duration_ms`
+is the same for API keys (`outcome=cached|fetched|rejected`).
 `es.client.retry_count{op,error}` counts attempts the ES transport retried
 (e.g. `error=ConnectionError` for a reset keep-alive connection). A retried
 attempt that then succeeds never reaches `es.query.error_count`, so this is
