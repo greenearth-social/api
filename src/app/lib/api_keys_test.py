@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from google.cloud.firestore import Increment  # type: ignore[import-untyped]
 
 from ..documents import ApiKeyDocument
+from ..lib import api_keys as api_keys_module
 from ..lib.api_keys import (
     API_KEYS_COLLECTION,
     FULL_KEY_LEN,
@@ -18,6 +21,7 @@ from ..lib.api_keys import (
     create_api_key,
     generate_key,
     get_api_key_doc,
+    get_usage_meter,
     list_api_keys,
     parse_key_id,
     revoke_api_key,
@@ -331,8 +335,9 @@ class TestAuthenticateApiKey:
         assert result is not None
         assert result.key_id == key_id
         assert result.scopes == ["default", *(scopes or [])]
-        doc_ref.update.assert_called_once()
-        assert "scopes" not in doc_ref.update.call_args[0][0]
+        # Usage is written in the background, not on the request path.
+        doc_ref.update.assert_not_called()
+        db.transaction.return_value.update.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_increments_call_count_same_month(self):
@@ -340,25 +345,126 @@ class TestAuthenticateApiKey:
         now = datetime.now(UTC)
         data = _make_doc_data(key_id=key_id, monthly_period=now.strftime("%Y-%m"))
         data["key_hash"] = key_hash
-        db, doc_ref = _mock_firestore(data, exists=True)
+        db, _ = _mock_firestore(data, exists=True)
 
         await authenticate_api_key(db, full_key)
+        await get_usage_meter().flush()
 
-        update_args = doc_ref.update.call_args[0][0]
-        assert "monthly_call_count" in update_args
+        (_, update_args), _ = db.transaction.return_value.update.call_args
+        assert update_args["monthly_call_count"] == Increment(1)
+        assert "monthly_period" not in update_args
 
     @pytest.mark.asyncio
     async def test_resets_counters_on_new_month(self):
         key_id, full_key, key_hash = generate_key()
         data = _make_doc_data(key_id=key_id, monthly_period="2025-01", monthly_call_count=100)
         data["key_hash"] = key_hash
-        db, doc_ref = _mock_firestore(data, exists=True)
+        db, _ = _mock_firestore(data, exists=True)
 
         await authenticate_api_key(db, full_key)
+        await get_usage_meter().flush()
 
-        update_args = doc_ref.update.call_args[0][0]
+        (_, update_args), _ = db.transaction.return_value.update.call_args
         assert update_args["monthly_call_count"] == 1
-        assert "monthly_period" in update_args
+        assert update_args["monthly_period"] == datetime.now(UTC).strftime("%Y-%m")
+
+    @pytest.mark.asyncio
+    async def test_uses_are_coalesced_into_one_write_per_key(self):
+        key_id, full_key, key_hash = generate_key()
+        data = _make_doc_data(key_id=key_id, monthly_period=datetime.now(UTC).strftime("%Y-%m"))
+        data["key_hash"] = key_hash
+        db, _ = _mock_firestore(data, exists=True)
+
+        for _ in range(3):
+            assert await authenticate_api_key(db, full_key) is not None
+        await get_usage_meter().flush()
+
+        update = db.transaction.return_value.update
+        update.assert_called_once()
+        (_, update_args), _ = update.call_args
+        assert update_args["monthly_call_count"] == Increment(3)
+
+    @pytest.mark.asyncio
+    async def test_failed_authentication_is_not_counted(self):
+        key_id, full_key, key_hash = generate_key()
+        data = _make_doc_data(key_id=key_id)
+        data["key_hash"] = key_hash
+        db, _ = _mock_firestore(data, exists=True)
+
+        tampered_key = full_key[:-1] + ("x" if full_key[-1] != "x" else "y")
+        assert await authenticate_api_key(db, tampered_key) is None
+        await get_usage_meter().flush()
+
+        db.transaction.return_value.update.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_flushes_on_its_own_after_the_interval(self, monkeypatch):
+        key_id, full_key, key_hash = generate_key()
+        data = _make_doc_data(key_id=key_id, monthly_period=datetime.now(UTC).strftime("%Y-%m"))
+        data["key_hash"] = key_hash
+        db, _ = _mock_firestore(data, exists=True)
+        monkeypatch.setattr(get_usage_meter(), "_flush_seconds", 0.0)
+
+        await authenticate_api_key(db, full_key)
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+        db.transaction.return_value.update.assert_called_once()
+
+
+class TestApiKeyDocCache:
+    @pytest.mark.asyncio
+    async def test_repeat_requests_read_the_key_once(self):
+        key_id, full_key, key_hash = generate_key()
+        data = _make_doc_data(key_id=key_id)
+        data["key_hash"] = key_hash
+        db, doc_ref = _mock_firestore(data, exists=True)
+
+        assert await authenticate_api_key(db, full_key) is not None
+        assert await authenticate_api_key(db, full_key) is not None
+
+        doc_ref.get.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_cached_key_still_checks_the_secret(self):
+        key_id, full_key, key_hash = generate_key()
+        data = _make_doc_data(key_id=key_id)
+        data["key_hash"] = key_hash
+        db, _ = _mock_firestore(data, exists=True)
+        assert await authenticate_api_key(db, full_key) is not None
+
+        tampered_key = full_key[:-1] + ("x" if full_key[-1] != "x" else "y")
+        assert await authenticate_api_key(db, tampered_key) is None
+
+    @pytest.mark.asyncio
+    async def test_inactive_and_missing_keys_are_not_cached(self):
+        key_id, full_key, key_hash = generate_key()
+        data = _make_doc_data(key_id=key_id, is_active=False)
+        data["key_hash"] = key_hash
+        db, doc_ref = _mock_firestore(data, exists=True)
+
+        assert await authenticate_api_key(db, full_key) is None
+        assert await authenticate_api_key(db, full_key) is None
+
+        assert doc_ref.get.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_revocation_applies_once_the_entry_expires(self, monkeypatch):
+        key_id, full_key, key_hash = generate_key()
+        data = _make_doc_data(key_id=key_id)
+        data["key_hash"] = key_hash
+        db, doc_ref = _mock_firestore(data, exists=True)
+        assert await authenticate_api_key(db, full_key) is not None
+
+        revoked = MagicMock()
+        revoked.exists = True
+        revoked.to_dict.return_value = {**data, "is_active": False}
+        doc_ref.get.return_value = revoked
+        # Still served from the cache within the TTL...
+        assert await authenticate_api_key(db, full_key) is not None
+        # ...and refused once it has expired.
+        monkeypatch.setattr(api_keys_module, "API_KEY_CACHE_TTL_SECONDS", 0.0)
+        assert await authenticate_api_key(db, full_key) is None
 
 
 # ---------------------------------------------------------------------------
@@ -428,3 +534,31 @@ class TestRevokeApiKey:
         result = await revoke_api_key(db, "a1b2c3d4")
 
         assert result is False
+
+
+class _RecordingCollector:
+    def __init__(self):
+        self.records: list[tuple[str, float, dict]] = []
+
+    def record(self, name, value, **attrs):
+        self.records.append((name, value, attrs))
+
+
+@pytest.mark.asyncio
+async def test_authentication_is_timed_by_where_the_key_came_from(monkeypatch):
+    collector = _RecordingCollector()
+    monkeypatch.setattr(api_keys_module, "get_metric_collector", lambda: collector)
+    key_id, full_key, key_hash = generate_key()
+    data = _make_doc_data(key_id=key_id)
+    data["key_hash"] = key_hash
+    db, _ = _mock_firestore(data, exists=True)
+
+    await authenticate_api_key(db, full_key)
+    await authenticate_api_key(db, full_key)
+    await authenticate_api_key(db, full_key[:-1] + ("x" if full_key[-1] != "x" else "y"))
+
+    assert [(name, attrs["outcome"]) for name, _, attrs in collector.records] == [
+        ("auth.api_key.duration_ms", "fetched"),
+        ("auth.api_key.duration_ms", "cached"),
+        ("auth.api_key.duration_ms", "rejected"),
+    ]
