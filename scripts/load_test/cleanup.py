@@ -48,7 +48,7 @@ from rich.table import Table
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # scripts/
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "src"))  # src/
 
-from app.lib.feed_cache import FEED_CACHE_COLLECTION
+from app.lib.feed_cache import FEED_CACHE_COLLECTION, FEED_CACHE_META_COLLECTION
 from app.lib.firestore import (
     DISCARDED_POSTS_COLLECTION,
     INTERACTIONS_COLLECTION,
@@ -287,6 +287,7 @@ async def run(args: argparse.Namespace) -> None:
         cache_note = " (feed_cache skipped: --skip-cache)"
     else:
         cache = await _delete_flagged(db, FEED_CACHE_COLLECTION, args.execute)
+        cache += await _delete_flagged(db, FEED_CACHE_META_COLLECTION, args.execute)
 
     # Suffixed activity buckets on real users need the manifest hint to be found.
     buckets = 0

@@ -179,15 +179,42 @@ class UserDocument(BaseModel):
     )
 
 
+class ItemToken(BaseModel):
+    """What serving a cached item needs from its pipeline metadata.
+
+    The fields become the item's feedContext claims (``hrs``, ``adid``) and the
+    served-page similarity metric (``sim``). A feed session stores one per item
+    instead of the full ``PipelineItemMeta``, which lives in ``feed_cache_meta``.
+    """
+
+    hrs: float | None = Field(default=None, description="heavy_ranker raw prediction")
+    adid: str | None = Field(default=None, description="Author DID")
+    sim: float | None = Field(default=None, description="MMR similarity score")
+
+
 class FeedCacheDocument(BaseModel):
     """Cached feed result set used by cursor pagination.
 
     The document ID is an opaque cache key generated per feed request.
+
+    A served feed session (``mode="served"``) is stored compact: ``item_tokens``
+    holds what paging needs, aligned with ``items``, and ``items_meta`` is kept
+    in ``feed_cache_meta/{id}`` (``meta_detached``). Every other mode keeps
+    ``items_meta`` here, because its readers (settings previews, the slate API,
+    transparency) return it.
     """
 
     items: list[str] = Field(default_factory=list, description="Cached AT URI list")
     expires_at: datetime = Field(..., description="UTC expiration timestamp for this cache entry")
     items_meta: list[PipelineItemMeta] = Field(default_factory=list)
+    item_tokens: list[ItemToken] = Field(
+        default_factory=list,
+        description="Per-item serving fields aligned with items, set when meta_detached.",
+    )
+    meta_detached: bool = Field(
+        default=False,
+        description="items_meta is stored in feed_cache_meta/{id}, not in this document.",
+    )
     generator_diagnostics: list[GeneratorDiagnostic] = Field(default_factory=list)
     user_did: str | None = None
     feed_name: str | None = None
@@ -241,6 +268,18 @@ class FeedCacheDocument(BaseModel):
         "collection is keyed by request_id (not user), so this tag is how "
         "scripts/load_test/cleanup.py finds and removes test-created entries.",
     )
+
+
+class FeedCacheMetaDocument(BaseModel):
+    """A served feed session's per-item pipeline metadata (``feed_cache_meta/{id}``).
+
+    Written in the background beside the compact ``feed_cache/{id}`` session, and
+    read only to build transparency snapshots of later pages. Expires with it.
+    """
+
+    items_meta: list[PipelineItemMeta] = Field(default_factory=list)
+    expires_at: datetime
+    load_test: bool = False
 
 
 class StoredSlateDocument(BaseModel):
