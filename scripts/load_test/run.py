@@ -76,7 +76,7 @@ console = Console()
 # rate can't accidentally hammer prod.
 RATE_CONFIRM_THRESHOLD = 300
 
-# The feeds BridgEU's load-test secret allows; the servers enforce the same list.
+# The feeds BridgEU serves to load tests; the servers enforce the same list.
 BRIDGEU_FEEDS = ("bridgeu", "passthrough")
 
 
@@ -109,13 +109,10 @@ def _resolve_api_url(args: argparse.Namespace) -> str:
 def _resolve_secret(args: argparse.Namespace) -> str:
     if args.secret:
         return args.secret
-    is_bridgeu = args.target == "bridgeu"
-    variable = "BRIDGEU_LOAD_TEST_SECRET" if is_bridgeu else "GE_LOAD_TEST_SECRET"
-    env_secret = os.environ.get(variable)
+    env_secret = os.environ.get("GE_LOAD_TEST_SECRET")
     if env_secret:
         return env_secret
-    prefix = "bridgeu-load-test-secret" if is_bridgeu else "load-test-secret"
-    secret_name = f"{prefix}-{args.environment}"
+    secret_name = f"load-test-secret-{args.environment}"
     try:
         return subprocess.check_output(
             ["gcloud", "secrets", "versions", "access", "latest", "--secret", secret_name],
@@ -539,9 +536,7 @@ def main() -> None:
         "--interaction-share", type=float, default=0.5, help="Sessions that interact"
     )
     parser.add_argument("--timeout", type=float, default=15.0, help="Per-request timeout (s)")
-    parser.add_argument(
-        "--secret", help="Target-specific load-test secret (else env / Secret Manager)"
-    )
+    parser.add_argument("--secret", help="Load-test secret (else env / Secret Manager)")
     parser.add_argument("--out", default="results.jsonl")
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--no-progress", action="store_true", help="Hide the progress bar")

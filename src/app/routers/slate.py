@@ -22,9 +22,7 @@ instead of from ``feeds.py``, in one call (issue #542).
 from __future__ import annotations
 
 import asyncio
-import hmac
 import logging
-import os
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -73,12 +71,13 @@ from .xrpc import (
     _skeleton_items,
     _spawn_background,
     _write_feed_debug,
+    load_test_did,
     user_exclusions,
 )
 
 router = APIRouter(tags=["slate"])
 
-# The feeds BridgEU's load-test secret may generate, by the names it files them under.
+# The slates a load test may generate: BridgEU's feeds, by the names it files them under.
 LOAD_TEST_FEED_NAMES = frozenset({"beu-main-feed", "beu-passthrough"})
 
 # A slate is generated on behalf of a named user: it reads their seen and
@@ -361,14 +360,8 @@ async def slate_generate(
     # The API key was checked as a dependency: from here on is feed generation.
     is_load_test = "X-Load-Test-Secret" in request.headers or "X-Load-Test-DID" in request.headers
     if is_load_test:
-        secret = os.environ.get("BRIDGEU_LOAD_TEST_SECRET")
-        supplied = request.headers.get("X-Load-Test-Secret", "")
-        did = request.headers.get("X-Load-Test-DID", "")
         if (
-            not secret
-            or not hmac.compare_digest(supplied.encode(), secret.encode())
-            or not did.startswith("did:plc:")
-            or did != body.user_did
+            load_test_did(request) != body.user_did
             or body.feed_name not in LOAD_TEST_FEED_NAMES
             or body.preview
         ):

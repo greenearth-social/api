@@ -473,9 +473,6 @@ deploy_api_service() {
     deploy_cmd="$deploy_cmd --set-secrets=GE_FEED_CONTEXT_SECRET=$feed_context_secret:latest"
     deploy_cmd="$deploy_cmd --set-secrets=GE_PROBE_SECRET=$probe_secret:latest"
     deploy_cmd="$deploy_cmd --set-secrets=GE_LOAD_TEST_SECRET=$load_test_secret:latest"
-    if [ "${BRIDGEU_LOAD_TEST_ENABLED:-0}" = "1" ]; then
-        deploy_cmd="$deploy_cmd --set-secrets=BRIDGEU_LOAD_TEST_SECRET=bridgeu-load-test-secret-$ENVIRONMENT:latest"
-    fi
     deploy_cmd="$deploy_cmd --set-secrets=GE_PERSPECTIVE_API_KEY=$perspective_api_key_secret:latest"
     deploy_cmd="$deploy_cmd --set-secrets=GE_ANTHROPIC_API_KEY=$anthropic_api_key_secret:latest"
     deploy_cmd="$deploy_cmd --set-secrets=GE_POSTHOG_API_KEY=$posthog_api_key_secret:latest"

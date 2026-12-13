@@ -1300,16 +1300,15 @@ class TestReadsOverlapThePreviewClaim:
 def test_load_test_slate_tags_tokens_and_rejects_real_cursor_access(
     monkeypatch, stored_slates, feed_name
 ):
-    monkeypatch.setenv("GE_LOAD_TEST_SECRET", "mysky-test-secret")
-    monkeypatch.setenv("BRIDGEU_LOAD_TEST_SECRET", "bridgeu-test-secret")
-    headers = {"X-Load-Test-Secret": "bridgeu-test-secret", "X-Load-Test-DID": USER_DID}
+    monkeypatch.setenv("GE_LOAD_TEST_SECRET", "test-secret")
+    headers = {"X-Load-Test-Secret": "test-secret", "X-Load-Test-DID": USER_DID}
     for other_feed in (FEED_NAME, "beu-diverse-approval"):
         denied = client.post("/slate/generate", json=_body(feed_name=other_feed), headers=headers)
         assert denied.status_code == 403
     assert client.post(
         "/slate/generate",
         json=_body(feed_name=feed_name),
-        headers={**headers, "X-Load-Test-Secret": "mysky-test-secret"},
+        headers={**headers, "X-Load-Test-Secret": "wrong"},
     ).status_code == 403
 
     gen_patch, lookup_patch, _ = _fake_generators(

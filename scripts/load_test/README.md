@@ -229,23 +229,17 @@ Inspect emulator state before/after in the Firestore emulator UI
 
 ## Testing BridgEU
 
-Provision a separate BridgEU secret for each environment. Configure the
-same `BRIDGEU_LOAD_TEST_SECRET` on BridgEU and its upstream MySky instance
-within that environment. Keep MySky's existing `GE_LOAD_TEST_SECRET` for
-direct MySky tests. BridgEU still uses its scoped MySky API key for
-upstream calls.
+BridgEU uses the same secret as MySky: set `BRIDGEU_LOAD_TEST_SECRET` there to
+the `GE_LOAD_TEST_SECRET` of the MySky instance it calls. BridgEU checks the
+secret and passes it on, so MySky can tag the traffic. Its upstream calls still
+need its own MySky API key.
 
-The runner uses `BRIDGEU_LOAD_TEST_SECRET` or the Secret Manager entry
-`bridgeu-load-test-secret-stage` / `bridgeu-load-test-secret-prod` when
-`--target bridgeu` is selected. MySky's deployment script binds the matching
-entry when run with `BRIDGEU_LOAD_TEST_ENABLED=1`. Provision the entry and
-grant the API runtime service account access before opting in. Set
-`--environment` to match the MySky instance that the BridgEU host calls,
-since it controls secret lookup and Firestore cleanup.
+Set `--environment` to match that MySky instance, since it controls secret
+lookup and Firestore cleanup.
 
-The BridgEU key allows the `bridgeu` and `passthrough` feeds, which MySky
-knows as `beu-main-feed` and `beu-passthrough`. Both servers refuse it for any
-other feed, `da` included.
+Load tests may request BridgEU's `bridgeu` and `passthrough` feeds, which MySky
+knows as `beu-main-feed` and `beu-passthrough`. Both servers refuse any other
+feed, `da` included.
 
 ```bash
 pipenv run python scripts/load_test/run.py \
