@@ -301,8 +301,8 @@ async def test_delete_suffixed_buckets_skips_flagged_user():
 
 
 @pytest.mark.asyncio
-async def test_delete_suffixed_buckets_skips_absent_user():
-    # Already recursive-deleted (or never created): nothing to do.
+async def test_delete_suffixed_buckets_cleans_subcollection_without_parent_user():
+    # Slate loads can write a subcollection without creating its parent user.
     from app.lib.firestore import LOAD_TEST_BUCKET_SUFFIX, SEEN_POSTS_COLLECTION
 
     lt = _bucket_doc("2026-06-02" + LOAD_TEST_BUCKET_SUFFIX)
@@ -310,8 +310,8 @@ async def test_delete_suffixed_buckets_skips_absent_user():
 
     count = await cleanup._delete_suffixed_buckets(db, {"did:plc:a"}, execute=True)
 
-    assert count == 0
-    lt.reference.delete.assert_not_called()
+    assert count == 1
+    lt.reference.delete.assert_awaited_once()
 
 
 @pytest.mark.asyncio

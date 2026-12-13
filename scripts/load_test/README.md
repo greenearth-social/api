@@ -222,3 +222,58 @@ The bypass is off in dev by default. To smoke-test the whole flow locally:
 
 Inspect emulator state before/after in the Firestore emulator UI
 (http://localhost:4000/firestore) to confirm cleanup restored the baseline.
+
+## Testing BridgEU
+
+Provision a separate BridgEU secret for each environment. Configure the
+same `BRIDGEU_LOAD_TEST_SECRET` on BridgEU and its upstream MySky instance
+within that environment. Keep MySky's existing `GE_LOAD_TEST_SECRET` for
+direct MySky tests. BridgEU still uses its scoped MySky API key for
+upstream calls.
+
+The runner uses `BRIDGEU_LOAD_TEST_SECRET` or the Secret Manager entry
+`bridgeu-load-test-secret-stage` / `bridgeu-load-test-secret-prod` when
+`--target bridgeu` is selected. MySky's deployment script binds the matching
+entry when run with `BRIDGEU_LOAD_TEST_ENABLED=1`. Provision the entry and
+grant the API runtime service account access before opting in. Set
+`--environment` to match the MySky instance that the BridgEU host calls,
+since it controls secret lookup and Firestore cleanup.
+
+The BridgEU key allows only the `bridgeu` feed. MySky accepts it only for
+load-test requests to the internal `beu-main-feed` slate. Neither
+`passthrough` nor `da` is available with this key.
+
+```bash
+pipenv run python scripts/load_test/run.py \
+    --target bridgeu --api-url https://your-bridgeu-host \
+    --environment stage --users load_test_users.json \
+    --feed bridgeu --rate 10 --duration 2 --out bridgeu.jsonl
+pipenv run python scripts/load_test/analyze.py \
+    --results bridgeu.jsonl --environment stage \
+    --prometheus-url http://127.0.0.1:9090
+```
+
+Omit `--prometheus-url` for the existing client and MySky report. The
+BridgEU latency series filters to test traffic. DA, source attribution,
+degradation, and interaction totals cover all traffic in the query window.
+Use a dedicated test environment to attribute those totals to a run.
+
+For a direct MySky baseline, reuse the same user manifest with
+`--target mysky` and a MySky feed. The report distinguishes initial
+generation from cached and freshly generated continuation pages. Session timing records
+also capture semaphore queue time and achieved throughput. Latency
+percentiles include successful HTTP responses. Empty and short initial
+pages are reported separately.
+
+BridgEU stores DA exclusions under a run-specific key. On normal completion,
+the runner deletes those rows by run ID and invokes the existing MySky
+Firestore cleanup for test records. With `--skip-cleanup`, or after an
+interrupted run, the printed run ID can be used to delete the BridgEU rows
+via `POST /load-test/cleanup` with the matching `X-Load-Test-Run` and
+`X-Load-Test-Secret` headers. The existing Firestore cleanup command handles
+MySky separately.
+
+MySky waits for test discard and interaction writes before acknowledging
+those requests so cleanup cannot race the writes. The corresponding test
+request latencies include that write time. Load tests can read the shared
+user-history cache but skip populating it.

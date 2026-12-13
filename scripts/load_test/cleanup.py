@@ -237,16 +237,14 @@ async def _delete_suffixed_buckets(db, dids: set[str], execute: bool) -> int:
 
     ``dids`` is the run manifest — a hint of who to check. Test-created users
     are removed whole by ``_delete_test_users``/``recursive_delete``, so we skip
-    any manifest DID whose user doc is missing (already deleted) or still flagged
-    (would be). That leaves exactly the real users, whose suffixed activity
-    buckets tags can't reach — and keeps the dry-run count honest, since it never
-    counts buckets that ``recursive_delete`` already owns.
+    any manifest DID whose user is still flagged. Slate usage can write
+    an activity bucket without creating a parent user document.
     """
     count = 0
     for did in dids:
         user_ref = db.collection(USERS_COLLECTION).document(user_doc_id(did))
         snap = await user_ref.get()
-        if not snap.exists or (snap.to_dict() or {}).get("created_by_load_test"):
+        if (snap.to_dict() or {}).get("created_by_load_test"):
             continue
         for collection in (SEEN_POSTS_COLLECTION, DISCARDED_POSTS_COLLECTION):
             async for doc in user_ref.collection(collection).stream():

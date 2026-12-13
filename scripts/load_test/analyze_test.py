@@ -112,3 +112,19 @@ def test_each_percentile_maps_to_its_reducer():
         for p in (50, 95, 99)
     }
     assert set(aligners.values()) == {monitoring_v3.Aggregation.Aligner.ALIGN_DELTA}
+
+
+def test_latency_summary_excludes_failed_requests(monkeypatch):
+    output = io.StringIO()
+    monkeypatch.setattr(analyze, "console", Console(file=output, width=200))
+    records = [
+        {"phase": "initial", "status": 200, "latency_ms": 500},
+        {"phase": "initial", "status": 401, "latency_ms": 1},
+        {"phase": "initial", "status": 0, "latency_ms": 15000, "error": "ReadTimeout"},
+    ]
+
+    analyze._client_summary(records)
+
+    row = next(line for line in output.getvalue().splitlines() if "initial" in line)
+    assert row.split()[-3:] == ["500", "500", "500"]
+    assert "timeouts 1" in output.getvalue()

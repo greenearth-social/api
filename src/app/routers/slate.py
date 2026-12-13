@@ -22,7 +22,9 @@ instead of from ``feeds.py``, in one call (issue #542).
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
+import os
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -119,8 +121,9 @@ class SlateGenerateResponse(BaseModel):
     """One page of a generated slate."""
 
     request_id: str = Field(
-        ..., description="Identifies the generation run; the cursor session and feed_context "
-        "tokens are keyed on it."
+        ...,
+        description="Identifies the generation run; the cursor session and feed_context "
+        "tokens are keyed on it.",
     )
     feed_name: str
     served_from: ServedFrom = Field(
@@ -170,6 +173,7 @@ def _page_items(
     user_did: str,
     feed_name: str,
     request_id: str,
+    load_test: bool = False,
 ) -> list[SlateItem]:
     meta_by_uri = {meta.at_uri: meta for meta in items_meta}
     return [
@@ -185,6 +189,7 @@ def _page_items(
             user_did=user_did,
             feed_name=feed_name,
             request_id=request_id,
+            load_test=load_test,
         )
     ]
 
@@ -197,9 +202,7 @@ def _page_diagnostics(
         diagnostic.model_copy(
             update={
                 "contributed_count": sum(
-                    1
-                    for item in items
-                    if any(g.name == diagnostic.name for g in item.generators)
+                    1 for item in items if any(g.name == diagnostic.name for g in item.generators)
                 )
             }
         )
@@ -265,6 +268,7 @@ def _session_page(
         user_did=body.user_did,
         feed_name=body.feed_name,
         request_id=request_id,
+        load_test=cache_doc.load_test,
     )
     return SlateGenerateResponse(
         request_id=request_id,
@@ -352,8 +356,22 @@ async def slate_generate(
     analytics and is bound into the cursor session and `feed_context` tokens.
     """
     # The API key was checked as a dependency: from here on is feed generation.
+    is_load_test = "X-Load-Test-Secret" in request.headers or "X-Load-Test-DID" in request.headers
+    if is_load_test:
+        secret = os.environ.get("BRIDGEU_LOAD_TEST_SECRET")
+        supplied = request.headers.get("X-Load-Test-Secret", "")
+        did = request.headers.get("X-Load-Test-DID", "")
+        if (
+            not secret
+            or not hmac.compare_digest(supplied.encode(), secret.encode())
+            or not did.startswith("did:plc:")
+            or did != body.user_did
+            or body.feed_name != "beu-main-feed"
+            or body.preview
+        ):
+            raise HTTPException(status_code=403, detail="Invalid slate load-test request")
     start_feed_timing()
-    set_traffic("preview" if body.preview else "real")
+    set_traffic("load_test" if is_load_test else "preview" if body.preview else "real")
     set_request_shape(page="cursor" if body.cursor is not None else "first", surface="slate")
 
     db = getattr(request.app.state, "firestore", None)
@@ -369,11 +387,26 @@ async def slate_generate(
         metric_attrs={"feed_name": body.feed_name},
     ):
         if body.cursor is not None:
-            response = await _serve_cursor_page(body, key_id, feed_cache)
+            response = await _serve_cursor_page(body, key_id, feed_cache, load_test=is_load_test)
         elif body.preview:
             response = await _preview(request, body, key_id, db, feed_cache)
+        elif is_load_test:
+            _validate_component_names(body)
+            response, _ = await _generate_and_store(
+                request,
+                body,
+                key_id,
+                db,
+                feed_cache,
+                body.settings_fingerprint(),
+                preview=False,
+                load_test=True,
+            )
         else:
             response = await _feed_load(request, body, key_id, db, feed_cache)
+
+    if is_load_test:
+        return response
 
     try:
         track_slate_generated(
@@ -398,7 +431,7 @@ async def slate_generate(
 
 
 async def _serve_cursor_page(
-    body: SlateGenerateRequest, key_id: str, feed_cache
+    body: SlateGenerateRequest, key_id: str, feed_cache, *, load_test: bool = False
 ) -> SlateGenerateResponse:
     assert body.cursor is not None
     try:
@@ -410,7 +443,9 @@ async def _serve_cursor_page(
         cache_doc = await feed_cache.retrieve_document(parsed.id)
     if cache_doc is None:
         raise _gone(CURSOR_EXPIRED, "This slate session has expired; request a new slate")
-    if not _owned_session(cache_doc, key_id, body.user_did, body.feed_name):
+    if cache_doc.load_test != load_test or not _owned_session(
+        cache_doc, key_id, body.user_did, body.feed_name
+    ):
         # Don't say which check failed: the cursor was minted for someone else.
         logger.warning(
             "Rejected slate cursor outside its originating key/user/feed context",
@@ -597,6 +632,7 @@ async def _generate_and_store(
     *,
     preview: bool,
     reads: _GenerationReads | None = None,
+    load_test: bool = False,
 ) -> tuple[SlateGenerateResponse, FeedCacheDocument]:
     """Run the pipeline and store the result as a paging session.
 
@@ -661,9 +697,14 @@ async def _generate_and_store(
         extra_generators=extra_generators,
     )
     if capture.discarded_uris and not preview:
-        _spawn_background(_record_discarded(db, body.user_did, capture.discarded_uris))
+        discard = _record_discarded(db, body.user_did, capture.discarded_uris, load_test=load_test)
+        if load_test:
+            # The runner cleans up right after its last response, so finish first.
+            await discard
+        else:
+            _spawn_background(discard)
 
-    if reads.debug_enabled is not None:
+    if reads.debug_enabled is not None and not load_test:
         # Use the same opt-in record and background writer as MySky's feeds,
         # so feed_debug.py can inspect partner feeds by user DID too.
         if await reads.debug_enabled:
@@ -689,6 +730,7 @@ async def _generate_and_store(
         api_release_sha=snapshot.api_release_sha,
         expires_at=datetime.now(UTC) + timedelta(seconds=DEFAULT_TTL_SECONDS),
         mode="preview" if preview else "api",
+        load_test=load_test,
         api_key_id=key_id,
         served_from="generated",
         preference_fingerprint=fingerprint,
@@ -785,11 +827,12 @@ async def slate_interactions(
         logger.error("Firestore client not initialized")
         raise HTTPException(status_code=500, detail="Firestore unavailable")
 
-    accepted = sum(
-        1 for ix in body.interactions if decode_feed_context(ix.feed_context or "") is not None
-    )
-    _spawn_background(_record_interactions(db, body.interactions))
+    contexts = [decode_feed_context(ix.feed_context or "") for ix in body.interactions]
+    accepted = sum(context is not None for context in contexts)
+    if any(context is not None and context.lt for context in contexts):
+        # The runner can safely clean up after the final interaction response.
+        await _record_interactions(db, body.interactions)
+    else:
+        _spawn_background(_record_interactions(db, body.interactions))
 
-    return SlateInteractionsResponse(
-        accepted=accepted, dropped=len(body.interactions) - accepted
-    )
+    return SlateInteractionsResponse(accepted=accepted, dropped=len(body.interactions) - accepted)

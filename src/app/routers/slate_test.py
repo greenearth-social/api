@@ -1195,7 +1195,7 @@ class TestInteractions:
 
     def test_counts_accepted_and_dropped_and_records_in_background(self):
         with patch("app.routers.slate.decode_feed_context") as decode:
-            decode.side_effect = lambda token: object() if token == "good" else None
+            decode.side_effect = lambda token: SimpleNamespace(lt=False) if token == "good" else None
             with patch("app.routers.slate._record_interactions", new_callable=AsyncMock) as rec:
                 resp = self._post([
                     {"item": "at://p/1", "event": SEEN, "feedContext": "good"},
@@ -1207,6 +1207,17 @@ class TestInteractions:
         assert resp.json() == {"accepted": 1, "dropped": 2}
         rec.assert_called_once()
         assert [ix.item for ix in rec.call_args[0][1]] == ["at://p/1", "at://p/2", "at://p/3"]
+
+    def test_load_test_interactions_finish_before_response(self):
+        with (
+            patch("app.routers.slate.decode_feed_context", return_value=SimpleNamespace(lt=True)),
+            patch("app.routers.slate._record_interactions", new_callable=AsyncMock) as record,
+            patch("app.routers.slate._spawn_background") as spawn,
+        ):
+            response = self._post([{"item": "at://p/1", "event": SEEN, "feedContext": "test"}])
+        assert response.json() == {"accepted": 1, "dropped": 0}
+        record.assert_awaited_once()
+        spawn.assert_not_called()
 
     def test_seen_slate_items_are_excluded_from_later_slates(self):
         gen_patch, lookup_patch, _ = _fake_generators(popularity=_candidates("pop", [0.9, 0.5]))
@@ -1283,3 +1294,35 @@ class TestReadsOverlapThePreviewClaim:
 
         assert load.status_code == 200, load.text
         assert load.json()["served_from"] == "preview"
+
+
+def test_load_test_slate_tags_tokens_and_rejects_real_cursor_access(monkeypatch, stored_slates):
+    monkeypatch.setenv("GE_LOAD_TEST_SECRET", "mysky-test-secret")
+    monkeypatch.setenv("BRIDGEU_LOAD_TEST_SECRET", "bridgeu-test-secret")
+    feed_name = "beu-main-feed"
+    headers = {"X-Load-Test-Secret": "bridgeu-test-secret", "X-Load-Test-DID": USER_DID}
+    assert client.post("/slate/generate", json=_body(), headers=headers).status_code == 403
+    assert client.post(
+        "/slate/generate",
+        json=_body(feed_name=feed_name),
+        headers={**headers, "X-Load-Test-Secret": "mysky-test-secret"},
+    ).status_code == 403
+
+    gen_patch, lookup_patch, _ = _fake_generators(
+        popularity=_candidates("pop", [1.0, 0.9, 0.8])
+    )
+    with gen_patch, lookup_patch:
+        result = client.post("/slate/generate", json=_body(limit=1, feed_name=feed_name), headers=headers)
+    assert result.status_code == 200, result.text
+    initial = result.json()
+    assert decode_feed_context(initial["items"][0]["feed_context"]).lt
+    assert not stored_slates.store
+
+    cursor = _cursor_body(initial["cursor"], feed_name=feed_name)
+    assert _post(cursor).status_code == 400
+    next_page = client.post("/slate/generate", json=cursor, headers=headers)
+    assert next_page.status_code == 200, next_page.text
+    assert decode_feed_context(next_page.json()["items"][0]["feed_context"]).lt
+    assert client.post(
+        "/slate/generate", json=_body(feed_name=feed_name), headers={**headers, "X-Load-Test-DID": "did:plc:other"}
+    ).status_code == 403

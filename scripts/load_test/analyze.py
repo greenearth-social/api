@@ -21,12 +21,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
+import httpx
 from rich.console import Console
 from rich.table import Table
 
@@ -77,30 +79,66 @@ def _client_summary(records: list[dict]) -> None:
 
     groups: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
     for r in records:
-        groups[(r.get("feed", "?"), r.get("phase", "?"), r.get("cohort", "?"))].append(r)
+        phase = r.get("phase", "?")
+        operation = r.get("operation")
+        if phase == "page" and operation in {"cached", "generate"}:
+            phase = f"page/{operation}"
+        groups[(r.get("feed", "?"), phase, r.get("cohort", "?"))].append(r)
 
     for feed, phase, cohort in sorted(groups):
         rows = groups[(feed, phase, cohort)]
         errors = sum(1 for r in rows if r.get("status") != 200 or r.get("error"))
-        lat = percentiles([r["latency_ms"] for r in rows])
+        successful = [
+            r["latency_ms"] for r in rows if r.get("status") == 200 and not r.get("error")
+        ]
+        lat = percentiles(successful) if successful else {}
         table.add_row(
             feed,
             phase,
             cohort,
             str(len(rows)),
             str(errors),
-            f"{lat[50]:.0f}",
-            f"{lat[95]:.0f}",
-            f"{lat[99]:.0f}",
+            f"{lat[50]:.0f}" if lat else "—",
+            f"{lat[95]:.0f}" if lat else "—",
+            f"{lat[99]:.0f}" if lat else "—",
         )
     console.print(table)
 
+    first_pages = [
+        r
+        for r in records
+        if r.get("phase") == "initial" and r.get("status") == 200 and not r.get("error")
+    ]
+    if first_pages and all("num_items" in r for r in first_pages):
+        empty = sum(r["num_items"] == 0 for r in first_pages)
+        short = sum(0 < r["num_items"] <= 5 for r in first_pages)
+        fill = [
+            r["num_items"] / r["requested_items"]
+            for r in first_pages
+            if r.get("requested_items", 0) > 0
+        ]
+        if fill:
+            console.print(f"Mean first-page fill {sum(fill) / len(fill):.1%}")
+        console.print(
+            f"First pages: empty {empty}/{len(first_pages)}, 1–5 items {short}/{len(first_pages)}"
+        )
+
+    interactions = [r for r in records if r.get("accepted_items") is not None]
+    if interactions:
+        sent = sum(r["num_items"] for r in interactions)
+        accepted = sum(r["accepted_items"] for r in interactions)
+        console.print(f"Interactions in responses with counts: sent {sent}, accepted {accepted}")
+
     total = len(records)
     errors = sum(1 for r in records if r.get("status") != 200 or r.get("error"))
-    timeouts = sum(1 for r in records if r.get("status") == 0)
+    timeouts = sum(str(r.get("error", "")).endswith("Timeout") for r in records)
+    client_errors = sum(r.get("status") == 0 for r in records) - timeouts
+    bad_requests = sum(400 <= (r.get("status") or 0) < 500 for r in records)
+    server_errors = sum(500 <= (r.get("status") or 0) < 600 for r in records)
     console.print(
         f"[dim]total requests {total}, errors {errors} "
-        f"({errors / total:.1%}), client timeouts/network errors {timeouts}[/dim]"
+        f"({errors / total:.1%}), 4xx {bad_requests}, 5xx {server_errors}, "
+        f"timeouts {timeouts}, other client errors {client_errors}[/dim]"
     )
 
 
@@ -179,8 +217,7 @@ def _server_metrics(project: str, env: str, start: datetime, end: datetime) -> N
     metric = f"{METRIC_PREFIX}/feed.render.duration_ms"
 
     console.print(
-        f"\n[bold]Server-side feed.render.duration_ms by traffic class[/bold] "
-        f"[dim]({env})[/dim]"
+        f"\n[bold]Server-side feed.render.duration_ms by traffic class[/bold] [dim]({env})[/dim]"
     )
 
     # traffic -> {percentile -> value}
@@ -257,19 +294,84 @@ def _server_logs(service: str, project: str, start: datetime, end: datetime) -> 
             console.print(f"  {label}: [yellow]query failed ({exc})[/yellow]")
 
 
+def _bridgeu_metrics(url: str, start: datetime, end: datetime) -> None:
+    seconds = max(1, math.ceil((end - start).total_seconds()))
+    window = f"[{seconds}s]"
+    phases = 'bridgeu_feed_phase_duration_seconds_bucket{traffic="load_test"}'
+    queries = {
+        "Test feed p95 (seconds)": (
+            f"histogram_quantile(0.95, sum by (le, feed, page, operation) "
+            f"(increase({phases}{window})))"
+        ),
+        "DA lookup p95 (seconds)": (
+            f"histogram_quantile(0.95, sum by (le, feed) "
+            f"(increase(bridgeu_da_query_duration_seconds_bucket{window})))"
+        ),
+        "MySky call p95 (seconds)": (
+            f"histogram_quantile(0.95, sum by (le, operation) "
+            f"(increase(bridgeu_mysky_request_duration_seconds_bucket{window})))"
+        ),
+        "DA fallbacks": f"sum by (feed, reason) (increase(bridgeu_da_fallbacks_total{window}))",
+        "Posts by source": (
+            f"sum by (feed, generator) (increase(bridgeu_feed_posts_by_generator_total{window}))"
+        ),
+        "MySky degraded slates": (
+            f"sum by (stage, component) (increase(bridgeu_mysky_degraded_total{window}))"
+        ),
+        "Interactions": f"sum by (outcome) (increase(bridgeu_interactions_total{window}))",
+    }
+    console.print(
+        "\n[bold]BridgEU Prometheus[/bold] "
+        "(only test feed p95 is filtered to load-test traffic)"
+    )
+    with httpx.Client(timeout=10) as client:
+        for label, query in queries.items():
+            try:
+                response = client.get(
+                    f"{url.rstrip('/')}/api/v1/query",
+                    params={"query": query, "time": end.timestamp()},
+                )
+                response.raise_for_status()
+                results = response.json()["data"]["result"]
+                for result in results:
+                    labels = ", ".join(f"{k}={v}" for k, v in result["metric"].items())
+                    console.print(f"{label} {labels}: {result['value'][1]}")
+                if not results:
+                    console.print(f"{label}: no samples")
+            except (httpx.HTTPError, ValueError, KeyError):
+                console.print(f"[yellow]{label}: Prometheus query failed[/yellow]")
+
+
 def run(args: argparse.Namespace) -> None:
-    records = _read_records(args.results)
+    entries = _read_records(args.results)
+    sessions = [r for r in entries if r.get("type") == "session"]
+    starts = [r for r in entries if r.get("type") == "session_start"]
+    records = [r for r in entries if r.get("type") not in {"session", "session_start"}]
+    if not records:
+        raise SystemExit("No HTTP requests in results")
     start, end = _window(records, args.pad_min)
     if args.start:
         start = datetime.fromisoformat(args.start)
     if args.end:
         end = datetime.fromisoformat(args.end)
     console.print(
-        f"[dim]Window: {start.astimezone(timezone.utc).isoformat()} → "
-        f"{end.astimezone(timezone.utc).isoformat()}[/dim]"
+        f"[dim]Window: {start.astimezone(UTC).isoformat()} → "
+        f"{end.astimezone(UTC).isoformat()}[/dim]"
     )
 
     _client_summary(records)
+    if starts and sessions:
+        first = min(datetime.fromisoformat(row["ts"]) for row in starts)
+        end_of_sessions = max(datetime.fromisoformat(row["ts"]) for row in sessions)
+        seconds = (end_of_sessions - first).total_seconds()
+        queue = percentiles([row["queue_ms"] for row in starts])
+        if seconds > 0:
+            console.print(
+                f"Over {seconds:.1f}s: {len(starts) * 60 / seconds:.1f} started and "
+                f"{len(sessions) * 60 / seconds:.1f} completed sessions/min, "
+                f"{len(records) / seconds:.1f} HTTP requests/s, "
+                f"session queue p95 {queue[95]:.1f} ms"
+            )
 
     url = dashboard_url(args.environment, start, end)
     if url:
@@ -282,6 +384,8 @@ def run(args: argparse.Namespace) -> None:
 
     if args.no_server:
         return
+    if prometheus_url := getattr(args, "prometheus_url", None):
+        _bridgeu_metrics(prometheus_url, start, end)
     _server_metrics(args.project, args.environment, start, end)
     _server_logs(CLOUD_RUN_SERVICES[args.environment], args.project, start, end)
 
@@ -296,6 +400,7 @@ def main() -> None:
         choices=["stage", "prod"],
         default="stage",
     )
+    parser.add_argument("--prometheus-url", help="BridgEU Prometheus base URL")
     parser.add_argument("--project", default=GCP_PROJECT)
     parser.add_argument("--start", help="ISO override for window start")
     parser.add_argument("--end", help="ISO override for window end")
