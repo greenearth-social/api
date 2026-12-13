@@ -1296,12 +1296,16 @@ class TestReadsOverlapThePreviewClaim:
         assert load.json()["served_from"] == "preview"
 
 
-def test_load_test_slate_tags_tokens_and_rejects_real_cursor_access(monkeypatch, stored_slates):
+@pytest.mark.parametrize("feed_name", ["beu-main-feed", "beu-passthrough"])
+def test_load_test_slate_tags_tokens_and_rejects_real_cursor_access(
+    monkeypatch, stored_slates, feed_name
+):
     monkeypatch.setenv("GE_LOAD_TEST_SECRET", "mysky-test-secret")
     monkeypatch.setenv("BRIDGEU_LOAD_TEST_SECRET", "bridgeu-test-secret")
-    feed_name = "beu-main-feed"
     headers = {"X-Load-Test-Secret": "bridgeu-test-secret", "X-Load-Test-DID": USER_DID}
-    assert client.post("/slate/generate", json=_body(), headers=headers).status_code == 403
+    for other_feed in (FEED_NAME, "beu-diverse-approval"):
+        denied = client.post("/slate/generate", json=_body(feed_name=other_feed), headers=headers)
+        assert denied.status_code == 403
     assert client.post(
         "/slate/generate",
         json=_body(feed_name=feed_name),

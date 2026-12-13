@@ -76,6 +76,9 @@ console = Console()
 # rate can't accidentally hammer prod.
 RATE_CONFIRM_THRESHOLD = 300
 
+# The feeds BridgEU's load-test secret allows; the servers enforce the same list.
+BRIDGEU_FEEDS = ("bridgeu", "passthrough")
+
 
 def _resolve_api_url(args: argparse.Namespace) -> str:
     if args.api_url:
@@ -288,8 +291,8 @@ async def run(args: argparse.Namespace) -> None:
     except ValueError as exc:
         raise SystemExit(f"Invalid --feed spec: {exc}") from exc
 
-    if args.target == "bridgeu" and any(rkey != "bridgeu" for rkey, _ in feed_weights):
-        raise SystemExit("--target bridgeu requires --feed bridgeu")
+    if args.target == "bridgeu" and any(rkey not in BRIDGEU_FEEDS for rkey, _ in feed_weights):
+        raise SystemExit(f"--target bridgeu allows only these feeds: {', '.join(BRIDGEU_FEEDS)}")
 
     rng = random.Random(args.seed)
     # Pin each user to one feed (weighted buckets) before scheduling, so a user's

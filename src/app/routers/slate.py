@@ -78,6 +78,9 @@ from .xrpc import (
 
 router = APIRouter(tags=["slate"])
 
+# The feeds BridgEU's load-test secret may generate, by the names it files them under.
+LOAD_TEST_FEED_NAMES = frozenset({"beu-main-feed", "beu-passthrough"})
+
 # A slate is generated on behalf of a named user: it reads their seen and
 # discarded history and writes discards and their last load and preview. That
 # is the same access as the user-preferences service endpoints, so it needs the
@@ -366,7 +369,7 @@ async def slate_generate(
             or not hmac.compare_digest(supplied.encode(), secret.encode())
             or not did.startswith("did:plc:")
             or did != body.user_did
-            or body.feed_name != "beu-main-feed"
+            or body.feed_name not in LOAD_TEST_FEED_NAMES
             or body.preview
         ):
             raise HTTPException(status_code=403, detail="Invalid slate load-test request")

@@ -243,9 +243,9 @@ grant the API runtime service account access before opting in. Set
 `--environment` to match the MySky instance that the BridgEU host calls,
 since it controls secret lookup and Firestore cleanup.
 
-The BridgEU key allows only the `bridgeu` feed. MySky accepts it only for
-load-test requests to the internal `beu-main-feed` slate. Neither
-`passthrough` nor `da` is available with this key.
+The BridgEU key allows the `bridgeu` and `passthrough` feeds, which MySky
+knows as `beu-main-feed` and `beu-passthrough`. Both servers refuse it for any
+other feed, `da` included.
 
 ```bash
 pipenv run python scripts/load_test/run.py \
@@ -262,7 +262,10 @@ BridgEU latency series filters to test traffic. DA, source attribution,
 degradation, and interaction totals cover all traffic in the query window.
 Use a dedicated test environment to attribute those totals to a run.
 
-For a direct MySky baseline, reuse the same user manifest with
+`passthrough` uses the same rankers without BridgEU's Diverse Approval
+candidates, so running both feeds with the same manifest shows what those
+candidates cost. Run them separately: a weighted `--feed` splits the users, so
+each feed would get different people. For a direct MySky baseline, reuse the same user manifest with
 `--target mysky` and a MySky feed. The report distinguishes initial
 generation from cached and freshly generated continuation pages. Session timing records
 also capture semaphore queue time and achieved throughput. Latency
