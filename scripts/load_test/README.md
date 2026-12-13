@@ -163,18 +163,22 @@ What it removes, all in one pass:
   user who became real in the meantime is skipped.
 - **Interactions** tagged `load_test`.
 - **feed_cache** tagged `load_test` (unless `--skip-cache`).
+- **Cached follow lists** (`followed_users_cache`, unless `--skip-cache`) of
+  manifest users with no real user document, so a repeat run starts cold. Real
+  users keep theirs.
 - **Suffixed activity buckets** (`…-load-test`) belonging to *real* users named
   in the manifest — the case `recursive_delete` doesn't cover.
 
 **`--users` is a hint, not a scope.** Everything tagged is cleaned globally
-regardless. The manifest exists only because one thing can't be found by tag: a
+regardless. The manifest exists mainly because one thing can't be found by tag: a
 load-test activity bucket that accumulated under a *real* user (its suffixed doc
 ID sits in the same subcollection as that user's real buckets). The manifest
-tells cleanup which real users to check for those.
+tells cleanup which real users to check for those, and whose untagged cached
+follow lists to consider.
 
 **Without `--users`, cleanup can't be complete**, so it refuses unless you pass
-`--force` — which cleans everything else and leaves those real-user buckets to
-native TTL (14d/3d). In practice you always have the manifest from
+`--force` — which cleans everything else and leaves those real-user buckets
+(14d/3d) and cached follow lists (30d) to native TTL. In practice you always have the manifest from
 `select_users.py`, so pass it and let cleanup be exhaustive.
 
 ## Running against the local devenv

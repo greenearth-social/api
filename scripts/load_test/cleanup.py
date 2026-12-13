@@ -9,7 +9,10 @@ for the same DID), plus load-test interactions and feed-cache entries
 by the API (they "became ours"); this script re-checks it immediately before
 deleting to avoid a race, and leaves such users alone.
 
-The one thing tags can't find is a load-test seen/discarded **activity bucket**
+Cached follow lists (``followed_users_cache``) aren't tagged either: ``--users``
+names whose to delete, and those of real users are kept.
+
+The other thing tags can't find is a load-test seen/discarded **activity bucket**
 that accumulated under a *real* user (its suffixed doc ID lives in the same
 subcollection as the user's real buckets). To reach those, pass ``--users``
 with the run's manifest from select_users.py — it's used only as a **hint** for
@@ -58,6 +61,7 @@ from app.lib.firestore import (
     init_firestore_client,
     user_doc_id,
 )
+from app.lib.followed_users_cache import FOLLOWED_USERS_CACHE_COLLECTION
 from load_test.lib import GCP_PROJECT
 
 console = Console()
@@ -255,6 +259,26 @@ async def _delete_suffixed_buckets(db, dids: set[str], execute: bool) -> int:
     return count
 
 
+async def _delete_follow_caches(db, dids: set[str], execute: bool) -> int:
+    """Delete cached follow lists of manifest users who aren't ours.
+
+    These entries carry no load-test tag. A user with a real user document may
+    have had theirs before the run, so it is kept. Anyone else's is at worst
+    fetched again from Bluesky, and leaving it would make a repeat run warm.
+    """
+    count = 0
+    for did in dids:
+        user = await db.collection(USERS_COLLECTION).document(user_doc_id(did)).get()
+        if user.exists and not (user.to_dict() or {}).get("created_by_load_test"):
+            continue
+        ref = db.collection(FOLLOWED_USERS_CACHE_COLLECTION).document(user_doc_id(did))
+        if (await ref.get()).exists:
+            count += 1
+            if execute:
+                await ref.delete()
+    return count
+
+
 async def run(args: argparse.Namespace) -> None:
     manifest_dids = _restrict_dids(args.users)
 
@@ -286,21 +310,23 @@ async def run(args: argparse.Namespace) -> None:
     else:
         cache = await _delete_flagged(db, FEED_CACHE_COLLECTION, args.execute)
 
-    # Suffixed activity buckets on real users need the manifest hint to be found.
-    buckets = 0
+    # Follow lists and suffixed activity buckets on real users need the manifest hint to be found.
+    buckets = follows = 0
     if manifest_dids is not None:
+        if not args.skip_cache:
+            follows = await _delete_follow_caches(db, manifest_dids, args.execute)
         buckets = await _delete_suffixed_buckets(db, manifest_dids, args.execute)
     else:
         console.print(
             "[yellow]--force without --users: real users' load-test seen/discarded "
-            "buckets are left to native TTL (14d/3d).[/yellow]"
+            "buckets (14d/3d) and cached follow lists (30d) are left to native TTL.[/yellow]"
         )
 
     verb = "Deleted" if args.execute else "Would delete"
     console.print(
         f"[bold]{verb}:[/bold] {deleted} users (skipped {skipped} now-real), "
         f"{interactions} interactions, {cache} feed-cache entries{cache_note}, "
-        f"{buckets} load-test activity buckets"
+        f"{follows} cached follow lists, {buckets} load-test activity buckets"
     )
 
 
@@ -327,7 +353,9 @@ def main() -> None:
         help="Proceed without --users, leaving real users' load-test activity "
         "buckets to native TTL (cleanup is otherwise incomplete).",
     )
-    parser.add_argument("--skip-cache", action="store_true", help="Leave feed_cache entries alone")
+    parser.add_argument(
+        "--skip-cache", action="store_true", help="Leave feed_cache and cached follow lists alone"
+    )
     args = parser.parse_args()
 
     _configure_environment(args.environment)

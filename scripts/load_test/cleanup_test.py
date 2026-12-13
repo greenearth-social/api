@@ -323,3 +323,37 @@ async def test_run_refuses_without_users_or_force():
     )
     with pytest.raises(SystemExit):
         await cleanup.run(args)
+
+
+def _make_follows_db(users: dict[str, dict], cached: set[str]):
+    """Mock ``users`` and ``followed_users_cache`` documents, recording cache deletes."""
+    deleted: list[str] = []
+
+    def _collection(name):
+        def _document(doc_id):
+            present = doc_id in (users if name == cleanup.USERS_COLLECTION else cached)
+            snap = MagicMock(exists=present)
+            snap.to_dict.return_value = users.get(doc_id) if present else None
+            ref = MagicMock(get=AsyncMock(return_value=snap))
+            ref.delete = AsyncMock(side_effect=lambda: deleted.append(f"{name}/{doc_id}"))
+            return ref
+
+        return MagicMock(document=MagicMock(side_effect=_document))
+
+    return MagicMock(collection=MagicMock(side_effect=_collection)), deleted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("execute", [True, False])
+async def test_delete_follow_caches_spares_real_users(execute):
+    db, deleted = _make_follows_db(
+        users={"real": {"created_by_load_test": False}, "made": {"created_by_load_test": True}},
+        cached={"real", "made", "stranger"},
+    )
+    dids = {f"did:plc:{name}" for name in ("real", "made", "stranger", "uncached")}
+
+    count = await cleanup._delete_follow_caches(db, dids, execute)
+
+    assert count == 2
+    expected = ["followed_users_cache/made", "followed_users_cache/stranger"]
+    assert sorted(deleted) == (expected if execute else [])
