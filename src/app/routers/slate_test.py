@@ -1315,14 +1315,16 @@ def test_load_test_slate_tags_tokens_and_rejects_real_cursor_access(monkeypatch,
         result = client.post("/slate/generate", json=_body(limit=1, feed_name=feed_name), headers=headers)
     assert result.status_code == 200, result.text
     initial = result.json()
-    assert decode_feed_context(initial["items"][0]["feed_context"]).lt
+    context = decode_feed_context(initial["items"][0]["feed_context"])
+    assert context is not None and context.lt
     assert not stored_slates.store
 
     cursor = _cursor_body(initial["cursor"], feed_name=feed_name)
     assert _post(cursor).status_code == 400
     next_page = client.post("/slate/generate", json=cursor, headers=headers)
     assert next_page.status_code == 200, next_page.text
-    assert decode_feed_context(next_page.json()["items"][0]["feed_context"]).lt
+    context = decode_feed_context(next_page.json()["items"][0]["feed_context"])
+    assert context is not None and context.lt
     assert client.post(
         "/slate/generate", json=_body(feed_name=feed_name), headers={**headers, "X-Load-Test-DID": "did:plc:other"}
     ).status_code == 403
