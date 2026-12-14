@@ -1018,6 +1018,7 @@ with an API key explicitly granted the `user-config` scope:
 | --- | --- | --- |
 | Read all configurable public feeds | `GET /api/feeds/preferences` | `GET /users/{user_did}/feeds/preferences` |
 | Update controls for one public feed | `PATCH /api/feeds/preferences/{feed_name}` | `PATCH /users/{user_did}/feeds/preferences/{feed_name}` |
+| Read preset definitions | `GET /api/feeds/presets` | — |
 
 The user endpoints derive the target from the Firebase ID token. The service
 endpoints accept a full DID, such as `did:plc:abc123`, and can access any user's
@@ -1049,6 +1050,36 @@ defaults. Reading preferences for a user without a local user document returns
 defaults without creating that document. PATCH returns the complete resolved
 controls for the selected feed; the example above returns `{"freshness": 3}`.
 Control names use snake_case, and unconfigured controls are omitted.
+
+#### Presets
+
+A preset is a named bundle of controls. The definitions live in
+`src/app/feed_presets.py`, so the team can retune them without a frontend
+release. Only `your-feed` has presets: `calmer`, `people`, `ideas` and
+`balanced`. `balanced` is always MySky's defaults.
+
+`GET /api/feeds/presets` (signed-in users only, `Cache-Control: private,
+no-store`) returns the current definitions in display order:
+
+```json
+{"feeds": {"your-feed": [{"key": "calmer", "preferences": {"source_weights": {...}, "freshness": 2, ...}}, ...]}}
+```
+
+Preferences requests and responses carry an optional `preset` field, which is
+not a control:
+
+- PATCH stores the key as sent, with the controls. A PATCH with `"preset": null`
+  or without the field clears a stored key, since any manual change ends a
+  preset. A body with only `preset` still needs a control (HTTP 422).
+- An unknown key, or a key on a feed without presets, returns HTTP 422.
+- Preview and accept accept the field but ignore it: it never affects
+  generation, the preview cache or the accept conflict checks.
+- GET, the PATCH response and the accept response report the stored key only
+  while the saved controls still match that preset's current definition
+  (within 1e-6 per value; freshness exactly). Otherwise the field is omitted.
+  The stored key is kept, so changing a definition stops reporting it for
+  earlier pickers instead of leaving people on the same preset with different
+  settings. Saved source weights with a prompt share never match a preset.
 
 PATCH requires at least one non-null control supported by the selected feed.
 Control ranges and nested source-weight validation match the user endpoints;

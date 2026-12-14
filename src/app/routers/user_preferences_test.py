@@ -418,3 +418,109 @@ def test_preview_validation_matches_firebase_endpoint(
     assert firebase_response.status_code == status_code
     assert response.json() == firebase_response.json()
     generate.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# Presets (frontend#144): service routes behave exactly like the Firebase routes
+# ---------------------------------------------------------------------------
+
+
+def _calmer(**changes) -> FeedPreferencesDocument:
+    from ..feed_presets import preset_definition
+
+    definition = preset_definition("your-feed", "calmer")
+    assert definition is not None
+    return definition.model_copy(update=changes)
+
+
+@pytest.mark.parametrize(
+    ("saved", "expected"),
+    [(_calmer(preset="calmer"), "calmer"), (_calmer(freshness=5, preset="calmer"), None)],
+    ids=["matching", "changed"],
+)
+def test_read_reports_preset_like_firebase_endpoint(
+    client, scoped_headers, preferences_io, saved, expected
+):
+    preferences_io.read.return_value = UserDocument(
+        user_did=USER_DID, feed_preferences={"your-feed": saved}
+    )
+
+    response = client.get(PREFERENCES_URL, headers=scoped_headers)
+    app.dependency_overrides[verify_firebase_auth] = lambda: "target-user"
+    firebase_response = client.get("/api/feeds/preferences")
+
+    assert response.status_code == 200
+    assert response.json()["feeds"]["your-feed"].get("preset") == expected
+    assert response.json() == firebase_response.json()
+    preferences_io.save.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("feed_name", "body", "status_code"),
+    [
+        ("your-feed", {"preset": "calmer"}, 422),
+        ("your-feed", {"preset": None}, 422),
+        ("your-feed", {"freshness": 2, "preset": "nope"}, 422),
+        ("random", {"freshness": 2, "preset": "calmer"}, 422),
+        ("your-feed", {"freshness": 2, "preset": "calmer"}, 200),
+        ("your-feed", {"freshness": 2, "preset": None}, 200),
+        ("your-feed", {"freshness": 2}, 200),
+    ],
+)
+def test_patch_preset_matches_firebase_endpoint(
+    client, scoped_headers, preferences_io, feed_name, body, status_code
+):
+    response = client.patch(f"{PREFERENCES_URL}/{feed_name}", headers=scoped_headers, json=body)
+    app.dependency_overrides[verify_firebase_auth] = lambda: "target-user"
+    firebase_response = client.patch(f"/api/feeds/preferences/{feed_name}", json=body)
+
+    assert response.status_code == status_code
+    assert firebase_response.status_code == status_code
+    assert response.json() == firebase_response.json()
+    if status_code == 422:
+        preferences_io.save.assert_not_awaited()
+    else:
+        expected = FeedPreferencesDocument.model_validate(
+            {key: value for key, value in body.items() if value is not None}
+        )
+        assert [call.args[1:] for call in preferences_io.save.await_args_list] == [
+            (USER_DID, feed_name, expected),
+            (USER_DID, feed_name, expected),
+        ]
+
+
+def test_patch_response_reports_preset_like_firebase_endpoint(
+    client, scoped_headers, preferences_io
+):
+    preferences_io.save.return_value = _calmer(preset="calmer")
+    body = {**_calmer().model_dump(mode="json", exclude_none=True), "preset": "calmer"}
+
+    response = client.patch(f"{PREFERENCES_URL}/your-feed", headers=scoped_headers, json=body)
+    app.dependency_overrides[verify_firebase_auth] = lambda: "target-user"
+    firebase_response = client.patch("/api/feeds/preferences/your-feed", json=body)
+
+    assert response.status_code == 200
+    assert response.json() == body
+    assert response.json() == firebase_response.json()
+
+
+@pytest.mark.parametrize(
+    ("feed_name", "body"),
+    [("your-feed", {"freshness": 2, "preset": "nope"}), ("random", {"preset": "calmer"})],
+)
+def test_preview_preset_validation_matches_firebase_endpoint(
+    client, scoped_headers, monkeypatch, feed_name, body
+):
+    generate = AsyncMock()
+    monkeypatch.setattr("app.routers.feed_transparency.generate_feed_preview", generate)
+
+    response = client.post(
+        f"/users/{USER_DID}/feeds/{feed_name}/preview", headers=scoped_headers, json=body
+    )
+    app.dependency_overrides[verify_firebase_auth] = lambda: "target-user"
+    firebase_response = client.post(f"/api/feeds/{feed_name}/preview", json=body)
+
+    assert response.status_code == 422
+    assert firebase_response.status_code == 422
+    assert response.json() == firebase_response.json()
+    generate.assert_not_awaited()

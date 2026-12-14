@@ -66,6 +66,10 @@ class FeedPreferencesDocument(BaseModel):
     # No longer a control (always on for the feed, see feeds.NORMALIZE_RANK_BY_GENERATOR).
     # Kept so documents saved while it was a team-only toggle still load.
     normalize_rank_by_generator: bool | None = None
+    # Preset key last picked in Settings, stored as sent. Not a control: it never
+    # affects generation, and responses report it only while the saved controls
+    # still match that preset's current definition (see feed_presets).
+    preset: str | None = None
 
 
 class LlmPromptStateDocument(BaseModel):

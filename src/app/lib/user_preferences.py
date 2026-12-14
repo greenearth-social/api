@@ -6,6 +6,7 @@ from fastapi import HTTPException, status
 from google.cloud.firestore import AsyncClient
 
 from ..documents import FeedPreferencesDocument
+from ..feed_presets import preset_definition, with_reported_preset
 from ..feeds import FEEDS
 from ..models_feed_transparency import FeedPreferences, PreferencesResponse
 from .feed_preferences import resolve_feed_preferences
@@ -21,7 +22,9 @@ async def get_preferences_for_user(db: AsyncClient, user_did: str) -> Preference
     return PreferencesResponse(
         feeds={
             feed_name: FeedPreferences.model_validate(
-                resolve_feed_preferences(user_doc, feed_name).model_dump(exclude_none=True)
+                with_reported_preset(
+                    resolve_feed_preferences(user_doc, feed_name), user_doc, feed_name
+                ).model_dump(exclude_none=True)
             )
             for feed_name, feed in FEEDS.items()
             if feed.public and feed.controls
@@ -47,7 +50,8 @@ async def patch_preferences_for_user(
     if feed is None or not feed.public or not feed.controls:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown feed")
 
-    supplied = body.model_fields_set
+    # The preset is not a control: null is allowed, and it alone is not a change.
+    supplied = body.model_fields_set - {"preset"}
     if not supplied:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -63,6 +67,11 @@ async def patch_preferences_for_user(
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"Unsupported controls for {feed_name}: {', '.join(sorted(unsupported))}",
+        )
+    if body.preset is not None and preset_definition(feed_name, body.preset) is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Unsupported preset for {feed_name}: {body.preset}",
         )
 
     patch = FeedPreferencesDocument.model_validate(body.model_dump(exclude_none=True))

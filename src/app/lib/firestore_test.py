@@ -2176,3 +2176,176 @@ async def test_claim_api_preview_with_no_preview():
 
     transaction.set.assert_not_called()
     transaction.delete.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Presets (frontend#144): the key is stored as sent, reported only while it matches
+# ---------------------------------------------------------------------------
+
+
+def _preset_bundle(key: str = "calmer", **changes) -> FeedPreferencesDocument:
+    from ..feed_presets import preset_definition
+
+    definition = preset_definition("your-feed", key)
+    assert definition is not None
+    return definition.model_copy(update=changes)
+
+
+def _preset_patch_db(stored_user: dict | None) -> tuple[MagicMock, MagicMock]:
+    db, _, doc_ref = _mock_firestore_client()
+    transaction = MagicMock()
+    db.transaction.return_value = transaction
+    doc_ref.collection = MagicMock()
+    doc_ref.get.return_value = _mock_doc_snapshot(stored_user is not None, stored_user)
+    return db, transaction
+
+
+async def _patch_your_feed(db: MagicMock, patch_doc: FeedPreferencesDocument):
+    with patch("app.lib.firestore.async_transactional", side_effect=lambda fn: fn):
+        return await patch_user_feed_preferences(db, USER_DID, "your-feed", patch_doc)
+
+
+def _written_your_feed(transaction: MagicMock) -> dict:
+    transaction.set.assert_called_once()
+    assert transaction.set.call_args.kwargs == {"merge": True}
+    return transaction.set.call_args.args[1]["feed_preferences"]["your-feed"]
+
+
+@pytest.mark.asyncio
+async def test_patch_user_feed_preferences_stores_and_reports_a_matching_preset():
+    db, transaction = _preset_patch_db({"user_did": USER_DID})
+
+    updated = await _patch_your_feed(db, _preset_bundle(preset="calmer"))
+
+    assert updated.preset == "calmer"
+    assert _written_your_feed(transaction) == {
+        **_preset_bundle().model_dump(exclude_none=True),
+        "preset": "calmer",
+    }
+
+
+@pytest.mark.asyncio
+async def test_patch_user_feed_preferences_stores_a_non_matching_preset_as_sent():
+    db, transaction = _preset_patch_db({"user_did": USER_DID})
+
+    updated = await _patch_your_feed(db, FeedPreferencesDocument(freshness=2, preset="calmer"))
+
+    assert updated.preset is None
+    assert _written_your_feed(transaction)["preset"] == "calmer"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "patch_doc",
+    [FeedPreferencesDocument(freshness=3), FeedPreferencesDocument(freshness=3, preset=None)],
+    ids=["missing", "null"],
+)
+async def test_patch_user_feed_preferences_clears_a_stored_preset_with_explicit_null(patch_doc):
+    stored = {**_preset_bundle().model_dump(exclude_none=True), "preset": "calmer"}
+    db, transaction = _preset_patch_db(
+        {"user_did": USER_DID, "feed_preferences": {"your-feed": stored}}
+    )
+
+    updated = await _patch_your_feed(db, patch_doc)
+
+    assert updated.preset is None
+    written = _written_your_feed(transaction)
+    assert "preset" in written and written["preset"] is None
+    assert written["freshness"] == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored_user",
+    [
+        None,
+        {"user_did": USER_DID},
+        {"user_did": USER_DID, "feed_preferences": {"your-feed": {"freshness": 2}}},
+        {"user_did": USER_DID, "feed_preferences": {"your-feed": {"preset": None}}},
+    ],
+    ids=["missing-user", "no-saved-feed", "never-picked", "already-cleared"],
+)
+async def test_patch_user_feed_preferences_writes_no_preset_field_without_a_stored_key(
+    stored_user,
+):
+    db, transaction = _preset_patch_db(stored_user)
+
+    updated = await _patch_your_feed(db, FeedPreferencesDocument(freshness=4))
+
+    assert updated.preset is None
+    assert "preset" not in _written_your_feed(transaction)
+
+
+def _preset_accept_db(
+    stored: FeedPreferencesDocument, effective: FeedPreferencesDocument
+) -> tuple[MagicMock, MagicMock, MagicMock]:
+    now = datetime.now(UTC)
+    db = MagicMock()
+    transaction = MagicMock()
+    db.transaction.return_value = transaction
+    users_collection = MagicMock()
+    cache_collection = MagicMock()
+    db.collection.side_effect = lambda name: (
+        users_collection if name == USERS_COLLECTION else cache_collection
+    )
+    user_ref = MagicMock()
+    cache_ref = MagicMock()
+    users_collection.document.return_value = user_ref
+    cache_collection.document.return_value = cache_ref
+    user_ref.collection.return_value.document.return_value = MagicMock()
+    cache_ref.get = AsyncMock(
+        return_value=_mock_doc_snapshot(
+            True,
+            FeedCacheDocument(
+                items=[],
+                user_did=USER_DID,
+                feed_name="your-feed",
+                generated_at=now,
+                expires_at=now + timedelta(minutes=5),
+                mode="preview",
+                preference_patch=FeedPreferencesDocument(freshness=2),
+                effective_preferences=effective,
+            ).model_dump(),
+        )
+    )
+    user_ref.get = AsyncMock(
+        return_value=_mock_doc_snapshot(
+            True,
+            {
+                "user_did": USER_DID,
+                "feed_preferences": {"your-feed": stored.model_dump(exclude_none=True)},
+            },
+        )
+    )
+    return db, transaction, user_ref
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("saved", "expected"),
+    [(_preset_bundle(), "calmer"), (_preset_bundle(freshness=5), None)],
+    ids=["still-matches", "changed-since"],
+)
+async def test_accept_feed_preview_reports_the_stored_preset_without_writing_it(saved, expected):
+    db, transaction, user_ref = _preset_accept_db(
+        saved.model_copy(update={"preset": "calmer"}), saved
+    )
+
+    with patch("app.lib.firestore.async_transactional", side_effect=lambda fn: fn):
+        result = await accept_feed_preview(
+            db,
+            USER_DID,
+            "your-feed",
+            "preview-id",
+            FeedPreferencesDocument(freshness=2),
+            [],
+            ttl_seconds=600,
+        )
+
+    assert result is not None
+    preferences, _ = result
+    assert preferences.preset == expected
+    assert preferences.model_dump(exclude={"preset"}) == saved.model_dump(exclude={"preset"})
+    assert transaction.set.call_count == 2
+    assert all(call.args[0] is not user_ref for call in transaction.set.call_args_list)
+    transaction.delete.assert_not_called()
