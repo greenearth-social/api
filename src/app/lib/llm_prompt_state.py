@@ -11,6 +11,7 @@ from ..documents import (
     SourceWeightsDocument,
     UserDocument,
 )
+from ..feed_presets import with_reported_preset
 from .feed_preferences import DEFAULT_SOURCE_WEIGHTS, resolve_feed_preferences
 from .firestore import (
     ACCEPTED_FEED_SLATES_COLLECTION,
@@ -171,6 +172,8 @@ async def remove_llm_prompt(
         transaction.delete(
             user_ref.collection(ACCEPTED_FEED_SLATES_COLLECTION).document("your-feed")
         )
-        return updated
+        # The merge above leaves any stored preset key as it was; report it only
+        # if the controls match that preset again now the prompt share is gone.
+        return with_reported_preset(updated, user, "your-feed")
 
     return await _remove(db.transaction())

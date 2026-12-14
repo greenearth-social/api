@@ -5,6 +5,7 @@ GET   /api/feeds/{request_id}        — one load's pipeline detail + hydrated p
 POST  /api/feeds/settings-visit      — record the user's first Settings visit
 GET   /api/feeds/preferences         — the user's feed preferences
 PATCH /api/feeds/preferences/{feed}  — update one feed's controls
+GET   /api/feeds/presets             — preset definitions per feed
 POST  /api/feeds/{feed}/preview      — preview a feed with unsaved settings
 GET   /api/feeds/previews/{id}       — one preview's detail
 POST  /api/feeds/{feed}/previews/{id}/accept
@@ -21,6 +22,7 @@ from fastapi import APIRouter, HTTPException, Request, Response, status
 from google.cloud.firestore import AsyncClient
 
 from ..documents import FeedPreferencesDocument, FeedSnapshotDocument, PipelineItemMeta
+from ..feed_presets import feed_presets, preset_definition
 from ..feeds import FEEDS, canonical_feed_name
 from ..lib.feed_cache import DEFAULT_TTL_SECONDS
 from ..lib.feed_settings_analytics import record_feed_settings_state
@@ -47,6 +49,7 @@ from ..models_feed_transparency import (
     FeedItemView,
     FeedListResponse,
     FeedPreferences,
+    FeedPresetView,
     FeedPreviewResponse,
     FeedSummary,
     GeneratorDiagnosticView,
@@ -55,6 +58,7 @@ from ..models_feed_transparency import (
     ModelScoreView,
     PoliticsAdjustmentView,
     PreferencesResponse,
+    PresetsResponse,
 )
 from .xrpc import generate_feed_preview
 
@@ -283,7 +287,8 @@ def _validate_controls(feed_name: str, preferences: FeedPreferences, *, require_
     if feed is None or not feed.public or not feed.controls:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown feed")
 
-    supplied = preferences.model_fields_set
+    # The preset is not a control: null is allowed, and it alone is not a change.
+    supplied = preferences.model_fields_set - {"preset"}
     if require_one and not supplied:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -300,6 +305,18 @@ def _validate_controls(feed_name: str, preferences: FeedPreferences, *, require_
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"Unsupported controls for {feed_name}: {', '.join(sorted(unsupported))}",
         )
+    if preferences.preset is not None and preset_definition(feed_name, preferences.preset) is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Unsupported preset for {feed_name}: {preferences.preset}",
+        )
+
+
+def _generation_patch(preferences: FeedPreferences) -> FeedPreferencesDocument:
+    """The controls only: the preset never reaches generation, caches or fingerprints."""
+    return FeedPreferencesDocument.model_validate(
+        preferences.model_dump(exclude_none=True, exclude={"preset"})
+    )
 
 
 async def list_feeds_for_user(db: AsyncClient, user_did: str) -> FeedListResponse:
@@ -360,7 +377,7 @@ async def create_preview_for_user(
     """Generate a hypothetical feed from unsaved settings and cache it briefly."""
     _validate_controls(feed_name, body, require_one=False)
     set_traffic("preview")
-    patch = FeedPreferencesDocument.model_validate(body.model_dump(exclude_none=True))
+    patch = _generation_patch(body)
     snapshot = await generate_feed_preview(request, user_did, feed_name, patch)
     return FeedPreviewResponse(
         request_id=snapshot.request_id,
@@ -471,7 +488,7 @@ async def accept_preview_for_user(
     ):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Feed preview not found")
 
-    patch = FeedPreferencesDocument.model_validate(body.preferences.model_dump(exclude_none=True))
+    patch = _generation_patch(body.preferences)
     cached_patch = (
         cache_doc.preference_patch.model_dump(exclude_none=True)
         if cache_doc.preference_patch is not None
@@ -581,6 +598,35 @@ async def patch_preferences(
     """Update one feed's controls using the shared save behavior and side effects."""
     db: AsyncClient = request.app.state.firestore
     return await patch_preferences_for_user(db, f"did:plc:{user_doc_id}", feed_name, body)
+
+
+@router.get(
+    "/presets",
+    response_model=PresetsResponse,
+    response_model_exclude_none=True,
+)
+async def get_presets(response: Response, user_doc_id: FirebaseUser) -> PresetsResponse:
+    """Return the current preset definitions for every public feed that has presets.
+
+    Definitions live in backend config and may be retuned at any time, so the
+    response is not cached.
+    """
+    response.headers["Cache-Control"] = "private, no-store"
+    return PresetsResponse(
+        feeds={
+            feed_name: [
+                FeedPresetView(
+                    key=key,
+                    preferences=FeedPreferences.model_validate(
+                        definition.model_dump(exclude_none=True)
+                    ),
+                )
+                for key, definition in feed_presets(feed_name)
+            ]
+            for feed_name, feed in FEEDS.items()
+            if feed.public and feed.controls and feed_presets(feed_name)
+        }
+    )
 
 
 @router.post("/{feed_name}/preview", response_model=FeedPreviewResponse)

@@ -36,6 +36,7 @@ from ..documents import (
     StoredSlateDocument,
     UserDocument,
 )
+from ..feed_presets import reported_preset
 from .feed_cache import FEED_CACHE_COLLECTION
 from .feed_preferences import preference_source, resolve_feed_preferences
 from .telemetry import firestore_op
@@ -502,6 +503,10 @@ async def patch_user_feed_preferences(
     User and service saves both upsert a missing user and clear the load-test
     deletion flag. These writes and preview invalidation also happen when the
     supplied values already match the stored preferences.
+
+    The preset key is stored as sent; a patch without one clears a stored key.
+    The returned document carries the preset only while the saved controls
+    still match its current definition.
     """
     ref = db.collection(USERS_COLLECTION).document(user_doc_id(user_did))
     accepted_ref = ref.collection(ACCEPTED_FEED_SLATES_COLLECTION).document(feed_name)
@@ -512,16 +517,23 @@ async def patch_user_feed_preferences(
         snapshot = await ref.get(transaction=transaction)
         data = snapshot.to_dict() if snapshot.exists else None
         user = UserDocument.model_validate(data) if data is not None else None
+        source = preference_source(feed_name)
         resolved = resolve_feed_preferences(user, feed_name)
         values = resolved.model_dump(exclude_none=True)
         values.update(patch.model_dump(exclude_none=True))
         updated = FeedPreferencesDocument.model_validate(values)
+        stored_values = updated.model_dump(exclude_none=True)
+        stored = user.feed_preferences.get(source) if user is not None else None
+        if updated.preset is None and stored is not None and stored.preset is not None:
+            # The merge keeps any field left out, so clearing needs an explicit
+            # null. Users who never picked a preset get no preset field at all.
+            stored_values["preset"] = None
         transaction.set(
             ref,
             {
                 "user_did": user_did,
                 "feed_preferences": {
-                    preference_source(feed_name): updated.model_dump(exclude_none=True),
+                    source: stored_values,
                 },
                 "created_by_load_test": False,
                 "updated_at": datetime.now(UTC),
@@ -532,7 +544,7 @@ async def patch_user_feed_preferences(
         # this write. Removing it in the same transaction closes the race where
         # an older Preview finishes accepting while a newer save is in flight.
         transaction.delete(accepted_ref)
-        return updated
+        return updated.model_copy(update={"preset": reported_preset(feed_name, updated)})
 
     return await _patch(transaction)
 
@@ -661,7 +673,18 @@ async def accept_feed_preview(
                 slate=accepted_cache,
             ).model_dump(exclude_none=True),
         )
-        return current, None
+        # Controls only were compared above; the stored preset is reported,
+        # never written, here.
+        stored = (
+            user.feed_preferences.get(preference_source(feed_name)) if user is not None else None
+        )
+        with_preset = current.model_copy(
+            update={"preset": stored.preset if stored is not None else None}
+        )
+        return (
+            current.model_copy(update={"preset": reported_preset(feed_name, with_preset)}),
+            None,
+        )
 
     return await _accept(transaction)
 

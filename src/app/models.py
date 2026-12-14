@@ -15,6 +15,9 @@ FeedControlName = Literal[
     "topic_penalty",
 ]
 
+# Settings presets: named bundles of controls, defined in feed_presets.py.
+PresetKey = Literal["calmer", "people", "ideas", "balanced"]
+
 # What a feed does when the AppView calls getFeedSkeleton with no (or an
 # unverifiable) AT Protocol JWT — i.e. someone viewing the feed logged out.
 #
