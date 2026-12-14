@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
+from elastic_transport import ConnectionTimeout
 from google.cloud.firestore import (  # type: ignore[import-untyped]
     AsyncClient,
     async_transactional,
@@ -198,10 +199,13 @@ class _UserHistoryFetchResult:
 
     Missing documents or embeddings do not make a successful search incomplete.
     Only complete results may replace the shared cached history.
+    Partial results retain their failure so required readers can propagate its
+    original type even after another caller has used the available history.
     """
 
     history: UserHistory
     complete: bool
+    error: Exception | None = None
 
 
 @dataclass(frozen=True)
@@ -695,6 +699,7 @@ async def _fetch_user_history_from_es(
 
     hydrated_by_uri: dict[str, tuple[list[float], str, int]] = {}
     errors: list[Exception] = []
+    error: Exception | None = None
     if liked_uris:
         if loop.time() >= deadline:
             raise TimeoutError("User-history fetch deadline expired")
@@ -727,8 +732,15 @@ async def _fetch_user_history_from_es(
                 continue
             for at_uri, embedding, author_did, like_count in result:
                 hydrated_by_uri[at_uri] = (embedding, author_did, like_count)
-        if len(errors) == len(results):
-            raise errors[0]
+        if errors:
+            # Preserve the original failure for required readers of a shared
+            # partial result. A sibling error must not hide a timeout.
+            error = next(
+                (exc for exc in errors if isinstance(exc, (TimeoutError, ConnectionTimeout))),
+                errors[0],
+            )
+            if len(errors) == len(results):
+                raise error
 
     items: list[UserHistoryItem] = []
     for at_uri, liked_at in zip(liked_uris, liked_at_times, strict=True):
@@ -753,24 +765,29 @@ async def _fetch_user_history_from_es(
             items=items, raw_like_count=len(liked_uris), fetched_at=started_at
         ),
         complete=not errors,
+        error=error,
     )
 
 
-async def fetch_user_history_features(es, user_did: str) -> UserHistory:
+async def fetch_user_history_features(
+    es, user_did: str, *, require_complete: bool = False
+) -> UserHistory:
     """Return history using the request's normal or Explore cache-age policy.
 
     Both policies await Elasticsearch when no usable cached history exists;
     stale-but-servable history uses the shared background refresh path.
+    Required ranking reads reject a failed hydration search rather than using
+    only the history available from its successful sibling.
     """
     policy = _effective_policy()
 
-    async def _fetch() -> UserHistory:
+    async def _fetch() -> _UserHistoryFetchResult:
         cache = get_user_history_cache()
         if cache is not None:
             pending_history = _pending_user_history(cache, user_did)
             if pending_history is not None:
                 _record_cache_count("user_history.cache.lookup_count", "pending_hit", policy=policy)
-                return pending_history
+                return _UserHistoryFetchResult(history=pending_history, complete=True)
 
             try:
                 async with timed(
@@ -797,7 +814,7 @@ async def fetch_user_history_features(es, user_did: str) -> UserHistory:
                         _record_cache_count(
                             "user_history.cache.lookup_count", "hit", policy=policy
                         )
-                        return cached_entry.history
+                        return _UserHistoryFetchResult(history=cached_entry.history, complete=True)
                     if history_age_seconds < _max_serving_age_for_policy(policy):
                         _record_cache_count(
                             "user_history.cache.lookup_count",
@@ -809,7 +826,7 @@ async def fetch_user_history_features(es, user_did: str) -> UserHistory:
                         _schedule_user_history_refresh(
                             cache, es, user_did, policy=policy
                         )
-                        return cached_entry.history
+                        return _UserHistoryFetchResult(history=cached_entry.history, complete=True)
                 _record_cache_count("user_history.cache.lookup_count", "miss", policy=policy)
 
         result = await _fetch_user_history_from_es(
@@ -821,17 +838,24 @@ async def fetch_user_history_features(es, user_did: str) -> UserHistory:
         if cache is not None and result.complete:
             _schedule_user_history_write(cache, user_did, result.history)
 
-        return result.history
+        return result
 
     request_cache = get_request_cache()
     if request_cache is None:
-        return await _fetch()
-    key = (
-        "fetch_user_history_features",
-        user_did,
-        USER_HISTORY_CACHE_VERSION,
-        DEFAULT_LIKED_POSTS_LIMIT,
-        USER_HISTORY_MODEL_LIMIT,
-        policy,
-    )
-    return await request_cache.get_or_compute(key, _fetch)
+        result = await _fetch()
+    else:
+        key = (
+            "fetch_user_history_features",
+            user_did,
+            USER_HISTORY_CACHE_VERSION,
+            DEFAULT_LIKED_POSTS_LIMIT,
+            USER_HISTORY_MODEL_LIMIT,
+            policy,
+        )
+        result = await request_cache.get_or_compute(key, _fetch)
+    # Share the fetch and its completeness across consumers; each caller decides
+    # whether partial history is acceptable without repeating the source reads.
+    if require_complete and not result.complete:
+        assert result.error is not None
+        raise result.error
+    return result.history

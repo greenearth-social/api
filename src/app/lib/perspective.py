@@ -361,8 +361,9 @@ async def score_candidates(candidates: list[CandidatePost]) -> dict[str, float |
     Scores computed at ingest are read straight off the candidate; only posts
     without one are sent to the Perspective API. Posts with content=None,
     where the minute quota is exhausted, or where the API call fails receive a
-    missing score of None. Every candidate with an ``at_uri`` is returned —
-    none are dropped.
+    missing score of None. Timeouts that exhaust the client's retries propagate
+    so the ranking request fails. Every candidate with an ``at_uri`` is returned
+    on success — none are dropped.
     """
     if not candidates:
         return {}
@@ -403,6 +404,9 @@ async def score_candidates(candidates: list[CandidatePost]) -> dict[str, float |
                     cause=exc,
                 ))
             return None
+        except TimeoutError as exc:
+            _count_failure("perspective.score.failure_count", exc)
+            raise
         except Exception as exc:
             _count_failure("perspective.score.failure_count", exc)
             logger.exception("Perspective API scoring failed for post %s", c.at_uri)
@@ -437,7 +441,16 @@ async def score_candidates(candidates: list[CandidatePost]) -> dict[str, float |
     if not needs_call:
         return resolved
 
-    scores = await asyncio.gather(*(_score_one(c) for c in needs_call))
+    tasks = [asyncio.create_task(_score_one(c)) for c in needs_call]
+    try:
+        scores = await asyncio.gather(*tasks)
+    finally:
+        # A failed score or a cancelled ranker must not leave sibling API calls
+        # running after this invocation has ended.
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
     for c, score in zip(needs_call, scores, strict=True):
         if c.at_uri is not None:
             resolved[c.at_uri] = score

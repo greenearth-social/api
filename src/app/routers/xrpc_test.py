@@ -575,6 +575,7 @@ async def test_feed_pipeline_shares_history_between_two_tower_and_heavy_ranker(
     from ..lib import user_history_cache as user_history_module
     from ..lib.candidates import two_tower as candidate_two_tower_module
     from ..lib.rankers import heavy_ranker as heavy_ranker_module
+    from ..lib.rankers.base import RankerExecutionError, RankerTimeoutError
     from ..lib.slate_pipeline import run_ranking_pipeline
     from ..lib.user_history_cache import (
         UserHistory,
@@ -769,7 +770,7 @@ async def test_feed_pipeline_shares_history_between_two_tower_and_heavy_ranker(
 
     es = object()
     try:
-        result = await asyncio.wait_for(
+        pipeline = asyncio.wait_for(
             run_ranking_pipeline(
                 feed_cfg,
                 gen_request,
@@ -778,11 +779,22 @@ async def test_feed_pipeline_shares_history_between_two_tower_and_heavy_ranker(
             ),
             timeout=1,
         )
+        if failed_index is None:
+            result = await pipeline
+            assert result.uris == [candidate_uri]
+        else:
+            with pytest.raises(RankerExecutionError) as exc_info:
+                await pipeline
+            assert exc_info.value.name == "heavy_ranker"
+            if failure_mode == "timeout":
+                assert isinstance(exc_info.value, RankerTimeoutError)
+                assert isinstance(exc_info.value.__cause__, TimeoutError)
+            else:
+                assert str(exc_info.value.__cause__) == f"{failed_index} unavailable"
     finally:
         await history_cache.drain()
         set_user_history_cache(previous_cache)
 
-    assert result.uris == [candidate_uri]
     assert history_cache.retrieve_calls == 1
     assert history_cache.store_calls == (1 if failed_index is None else 0)
     assert cancelled_indexes == ([failed_index] if failure_mode == "timeout" else [])
@@ -803,15 +815,18 @@ async def test_feed_pipeline_shares_history_between_two_tower_and_heavy_ranker(
         [item.embedding for item in expected_embedded],
         [item.author_did for item in expected_embedded],
     )
-    predict_heavy_ranker.assert_awaited_once()
-    heavy_ranker_call = predict_heavy_ranker.await_args
-    assert heavy_ranker_call is not None
-    assert heavy_ranker_call.args[:4] == (
-        [item.embedding for item in expected_embedded],
-        [item.author_did for item in expected_embedded],
-        [item.liked_at for item in expected_embedded],
-        [item.like_count for item in expected_embedded],
-    )
+    if failed_index is None:
+        predict_heavy_ranker.assert_awaited_once()
+        heavy_ranker_call = predict_heavy_ranker.await_args
+        assert heavy_ranker_call is not None
+        assert heavy_ranker_call.args[:4] == (
+            [item.embedding for item in expected_embedded],
+            [item.author_did for item in expected_embedded],
+            [item.liked_at for item in expected_embedded],
+            [item.like_count for item in expected_embedded],
+        )
+    else:
+        predict_heavy_ranker.assert_not_awaited()
 
 
 @pytest.mark.asyncio
