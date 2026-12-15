@@ -38,7 +38,8 @@ import random
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+import uuid
+from datetime import UTC, datetime
 
 import httpx
 from rich.console import Console
@@ -75,10 +76,15 @@ console = Console()
 # rate can't accidentally hammer prod.
 RATE_CONFIRM_THRESHOLD = 300
 
+# The feeds BridgEU serves to load tests; the servers enforce the same list.
+BRIDGEU_FEEDS = ("bridgeu", "passthrough")
+
 
 def _resolve_api_url(args: argparse.Namespace) -> str:
     if args.api_url:
         return args.api_url.rstrip("/")
+    if args.target == "bridgeu":
+        raise SystemExit("--target bridgeu requires --api-url")
     service = CLOUD_RUN_SERVICES[args.environment]
     out = subprocess.check_output(
         [
@@ -146,16 +152,18 @@ class ResultWriter:
 
 async def _timed_get(
     client: httpx.AsyncClient, url: str, params: dict, headers: dict
-) -> tuple[int, float, dict | None, str | None]:
+) -> tuple[int, float, dict | None, str | None, str | None]:
     start = time.monotonic()
+    status = 0
     try:
         resp = await client.get(url, params=params, headers=headers)
         latency_ms = (time.monotonic() - start) * 1000
+        status = resp.status_code
         body = resp.json() if resp.status_code == 200 else None
-        return resp.status_code, latency_ms, body, None
+        return status, latency_ms, body, None, resp.headers.get("X-Load-Test-Operation")
     except Exception as exc:  # network error / timeout
         latency_ms = (time.monotonic() - start) * 1000
-        return 0, latency_ms, None, type(exc).__name__
+        return status, latency_ms, None, type(exc).__name__, None
 
 
 async def run_session(
@@ -188,20 +196,24 @@ async def run_session(
         params: dict = {"feed": feed_uri, "limit": limit}
         if cursor is not None:
             params["cursor"] = cursor
-        status, latency_ms, body, error = await _timed_get(client, skeleton_url, params, headers)
+        status, latency_ms, body, error, operation = await _timed_get(
+            client, skeleton_url, params, headers
+        )
         num_items = len(body.get("feed", [])) if body else 0
         cursor = body.get("cursor") if body else None
         if body:
             collected_items.extend(body.get("feed", []))
         await writer.write(
             {
-                "ts": datetime.now(timezone.utc).isoformat(),
+                "ts": datetime.now(UTC).isoformat(),
                 "did": did,
                 "cohort": cohort,
                 "feed": feed_rkey,
                 "session_id": session_id,
                 "phase": "initial" if page_index == 0 else "page",
                 "page_index": page_index,
+                "operation": operation,
+                "requested_items": limit,
                 "status": status,
                 "latency_ms": round(latency_ms, 1),
                 "num_items": num_items,
@@ -220,16 +232,20 @@ async def run_session(
         if specs:
             body_json = interactions_request_body(specs)
             start = time.monotonic()
+            accepted = None
             try:
                 resp = await client.post(interactions_url, json=body_json, headers=headers)
                 latency_ms = (time.monotonic() - start) * 1000
                 status, error = resp.status_code, None
+                accepted_header = resp.headers.get("X-Load-Test-Interactions-Accepted", "")
+                if status == 200 and accepted_header.isdecimal():
+                    accepted = int(accepted_header)
             except Exception as exc:
                 latency_ms = (time.monotonic() - start) * 1000
                 status, error = 0, type(exc).__name__
             await writer.write(
                 {
-                    "ts": datetime.now(timezone.utc).isoformat(),
+                    "ts": datetime.now(UTC).isoformat(),
                     "did": did,
                     "cohort": cohort,
                     "feed": feed_rkey,
@@ -239,6 +255,7 @@ async def run_session(
                     "status": status,
                     "latency_ms": round(latency_ms, 1),
                     "num_items": len(specs),
+                    "accepted_items": accepted,
                     "has_cursor": False,
                     "error": error,
                 }
@@ -271,6 +288,9 @@ async def run(args: argparse.Namespace) -> None:
     except ValueError as exc:
         raise SystemExit(f"Invalid --feed spec: {exc}") from exc
 
+    if args.target == "bridgeu" and any(rkey not in BRIDGEU_FEEDS for rkey, _ in feed_weights):
+        raise SystemExit(f"--target bridgeu allows only these feeds: {', '.join(BRIDGEU_FEEDS)}")
+
     rng = random.Random(args.seed)
     # Pin each user to one feed (weighted buckets) before scheduling, so a user's
     # sessions all hit the same feed the way a real user mostly sticks to one.
@@ -302,6 +322,9 @@ async def run(args: argparse.Namespace) -> None:
     api_url = _resolve_api_url(args)
     secret = _resolve_secret(args)
     headers_for = {"X-Load-Test-Secret": secret}
+    if args.target == "bridgeu":
+        headers_for["X-Load-Test-Run"] = uuid.uuid4().hex
+        console.print(f"BridgEU run ID {headers_for['X-Load-Test-Run']}")
     console.print(f"[dim]API: {api_url}[/dim]")
 
     writer = ResultWriter(args.out)
@@ -349,6 +372,15 @@ async def run(args: argparse.Namespace) -> None:
                 if delay > now:
                     await asyncio.sleep(delay - now)
                 async with semaphore:
+                    actual_start = time.monotonic() - start_wall
+                    await writer.write(
+                        {
+                            "type": "session_start",
+                            "ts": datetime.now(UTC).isoformat(),
+                            "session_id": session_id,
+                            "queue_ms": max(0, actual_start - delay) * 1000,
+                        }
+                    )
                     user = weighted_cohort_choice(rng, users)
                     await run_session(
                         session_id,
@@ -363,13 +395,30 @@ async def run(args: argparse.Namespace) -> None:
                         think_time_ms=args.think_time_ms,
                         writer=writer,
                     )
+                    await writer.write(
+                        {
+                            "type": "session",
+                            "ts": datetime.now(UTC).isoformat(),
+                            "session_id": session_id,
+                        }
+                    )
                 progress.advance(task_id)
 
             tasks = [asyncio.create_task(_launch(i, off)) for i, off in enumerate(offsets)]
             await asyncio.gather(*tasks)
 
+        if args.target == "bridgeu" and not args.skip_cleanup:
+            try:
+                response = await client.post(f"{api_url}/load-test/cleanup", headers=headers_for)
+                response.raise_for_status()
+                console.print(f"Deleted BridgEU test exclusion rows {response.json()['deleted']}")
+            except (httpx.HTTPError, ValueError, KeyError):
+                console.print(
+                    f"[red]BridgEU cleanup failed for run {headers_for['X-Load-Test-Run']}[/red]"
+                )
+
     writer.close()
-    _print_summary(writer.records)
+    _print_summary([r for r in writer.records if r.get("type") not in {"session", "session_start"}])
     console.print(f"[green]Wrote {args.out} ({len(writer.records)} records)[/green]")
 
     _run_cleanup(args)
@@ -444,14 +493,17 @@ def _print_summary(records: list[dict]) -> None:
         if not rows:
             continue
         errors = sum(1 for r in rows if r["status"] != 200 or r["error"])
-        lat = percentiles([r["latency_ms"] for r in rows])
+        successful = [
+            r["latency_ms"] for r in rows if r.get("status") == 200 and not r.get("error")
+        ]
+        lat = percentiles(successful) if successful else {}
         table.add_row(
             phase,
             str(len(rows)),
             str(errors),
-            f"{lat[50]:.0f}",
-            f"{lat[95]:.0f}",
-            f"{lat[99]:.0f}",
+            f"{lat[50]:.0f}" if lat else "—",
+            f"{lat[95]:.0f}" if lat else "—",
+            f"{lat[99]:.0f}" if lat else "—",
         )
     console.print(table)
 
@@ -466,6 +518,7 @@ def main() -> None:
         choices=["stage", "prod"],
         default="stage",
     )
+    parser.add_argument("--target", choices=["mysky", "bridgeu"], default="mysky")
     parser.add_argument("--api-url", help="Override API base URL (else resolved via gcloud)")
     parser.add_argument(
         "--feed",

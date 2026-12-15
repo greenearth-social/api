@@ -163,18 +163,22 @@ What it removes, all in one pass:
   user who became real in the meantime is skipped.
 - **Interactions** tagged `load_test`.
 - **feed_cache** tagged `load_test` (unless `--skip-cache`).
+- **Cached follow lists** (`followed_users_cache`, unless `--skip-cache`) of
+  manifest users with no real user document, so a repeat run starts cold. Real
+  users keep theirs.
 - **Suffixed activity buckets** (`…-load-test`) belonging to *real* users named
   in the manifest — the case `recursive_delete` doesn't cover.
 
 **`--users` is a hint, not a scope.** Everything tagged is cleaned globally
-regardless. The manifest exists only because one thing can't be found by tag: a
+regardless. The manifest exists mainly because one thing can't be found by tag: a
 load-test activity bucket that accumulated under a *real* user (its suffixed doc
 ID sits in the same subcollection as that user's real buckets). The manifest
-tells cleanup which real users to check for those.
+tells cleanup which real users to check for those, and whose untagged cached
+follow lists to consider.
 
 **Without `--users`, cleanup can't be complete**, so it refuses unless you pass
-`--force` — which cleans everything else and leaves those real-user buckets to
-native TTL (14d/3d). In practice you always have the manifest from
+`--force` — which cleans everything else and leaves those real-user buckets
+(14d/3d) and cached follow lists (30d) to native TTL. In practice you always have the manifest from
 `select_users.py`, so pass it and let cleanup be exhaustive.
 
 ## Running against the local devenv
@@ -222,3 +226,55 @@ The bypass is off in dev by default. To smoke-test the whole flow locally:
 
 Inspect emulator state before/after in the Firestore emulator UI
 (http://localhost:4000/firestore) to confirm cleanup restored the baseline.
+
+## Testing BridgEU
+
+BridgEU uses the same secret as MySky: set `BRIDGEU_LOAD_TEST_SECRET` there to
+the `GE_LOAD_TEST_SECRET` of the MySky instance it calls. BridgEU checks the
+secret and passes it on, so MySky can tag the traffic. Its upstream calls still
+need its own MySky API key.
+
+Set `--environment` to match that MySky instance, since it controls secret
+lookup and Firestore cleanup.
+
+Load tests may request BridgEU's `bridgeu` and `passthrough` feeds, which MySky
+knows as `beu-main-feed` and `beu-passthrough`. Both servers refuse any other
+feed, `da` included.
+
+```bash
+pipenv run python scripts/load_test/run.py \
+    --target bridgeu --api-url https://your-bridgeu-host \
+    --environment stage --users load_test_users.json \
+    --feed bridgeu --rate 10 --duration 2 --out bridgeu.jsonl
+pipenv run python scripts/load_test/analyze.py \
+    --results bridgeu.jsonl --environment stage \
+    --prometheus-url http://127.0.0.1:9090
+```
+
+Omit `--prometheus-url` for the existing client and MySky report. The
+BridgEU latency series filters to test traffic. DA, source attribution,
+degradation, and interaction totals cover all traffic in the query window.
+Use a dedicated test environment to attribute those totals to a run.
+
+`passthrough` uses the same rankers without BridgEU's Diverse Approval
+candidates, so running both feeds with the same manifest shows what those
+candidates cost. Run them separately: a weighted `--feed` splits the users, so
+each feed would get different people. For a direct MySky baseline, reuse the same user manifest with
+`--target mysky` and a MySky feed. The report distinguishes initial
+generation from cached and freshly generated continuation pages. Session timing records
+also capture semaphore queue time and achieved throughput. Latency
+percentiles include successful HTTP responses. Empty and short initial
+pages are reported separately.
+
+BridgEU stores DA exclusions under a run-specific key. On normal completion,
+the runner deletes those rows by run ID and invokes the existing MySky
+Firestore cleanup for test records. With `--skip-cleanup`, or after an
+interrupted run, the printed run ID can be used to delete the BridgEU rows
+via `POST /load-test/cleanup` with the matching `X-Load-Test-Run` and
+`X-Load-Test-Secret` headers. The existing Firestore cleanup command handles
+MySky separately.
+
+MySky waits for test discard and interaction writes before acknowledging
+those requests so cleanup cannot race the writes. The corresponding test
+request latencies include that write time. Load tests can read the shared
+user-history cache but skip populating it.
