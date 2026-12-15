@@ -266,13 +266,13 @@ also capture semaphore queue time and achieved throughput. Latency
 percentiles include successful HTTP responses. Empty and short initial
 pages are reported separately.
 
-BridgEU stores DA exclusions under a run-specific key. On normal completion,
-the runner deletes those rows by run ID and invokes the existing MySky
-Firestore cleanup for test records. With `--skip-cleanup`, or after an
-interrupted run, the printed run ID can be used to delete the BridgEU rows
-via `POST /load-test/cleanup` with the matching `X-Load-Test-Run` and
-`X-Load-Test-Secret` headers. The existing Firestore cleanup command handles
-MySky separately.
+BridgEU stores DA exclusions under a run-specific key. The runner prints the
+run ID at the start and the cleanup command at the end, but doesn't delete
+those rows itself: BridgEU's database isn't reachable from outside its
+deployment, so an operator with access to the BridgEU host or cluster runs
+`scripts/cleanup_load_test.py --run <run id>` there (see BridgEU's
+`api/README.md`, Load-test cleanup). The runner's automatic cleanup covers
+MySky's Firestore only.
 
 MySky waits for test discard and interaction writes before acknowledging
 those requests so cleanup cannot race the writes. The corresponding test
