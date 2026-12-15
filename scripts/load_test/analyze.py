@@ -294,11 +294,25 @@ def _server_logs(service: str, project: str, start: datetime, end: datetime) -> 
             console.print(f"  {label}: [yellow]query failed ({exc})[/yellow]")
 
 
-def _bridgeu_metrics(url: str, start: datetime, end: datetime) -> None:
-    seconds = max(1, math.ceil((end - start).total_seconds()))
-    window = f"[{seconds}s]"
+# Labels of the BridgEU metrics queried below, copied from bridg-eu's
+# api/src/app/lib/metrics.py. Names differ between metrics there (``op`` vs
+# ``operation``, ``result`` vs ``outcome``), so check that file before editing a
+# query. analyze_test.py fails if a query uses a label not listed here.
+BRIDGEU_METRIC_LABELS: dict[str, frozenset[str]] = {
+    "bridgeu_feed_phase_duration_seconds": frozenset({"feed", "page", "operation", "traffic"}),
+    "bridgeu_da_query_duration_seconds": frozenset({"feed"}),
+    "bridgeu_mysky_request_duration_seconds": frozenset({"op"}),
+    "bridgeu_da_fallbacks_total": frozenset({"feed", "kind", "reason"}),
+    "bridgeu_feed_posts_by_generator_total": frozenset({"feed", "page", "generator"}),
+    "bridgeu_mysky_degraded_total": frozenset({"stage", "component"}),
+    "bridgeu_interactions_total": frozenset({"result"}),
+}
+
+
+def bridgeu_queries(window: str) -> dict[str, str]:
+    """PromQL for the BridgEU summary, keyed by the label printed for each."""
     phases = 'bridgeu_feed_phase_duration_seconds_bucket{traffic="load_test"}'
-    queries = {
+    return {
         "Test feed p95 (seconds)": (
             f"histogram_quantile(0.95, sum by (le, feed, page, operation) "
             f"(increase({phases}{window})))"
@@ -308,7 +322,7 @@ def _bridgeu_metrics(url: str, start: datetime, end: datetime) -> None:
             f"(increase(bridgeu_da_query_duration_seconds_bucket{window})))"
         ),
         "MySky call p95 (seconds)": (
-            f"histogram_quantile(0.95, sum by (le, operation) "
+            f"histogram_quantile(0.95, sum by (le, op) "
             f"(increase(bridgeu_mysky_request_duration_seconds_bucket{window})))"
         ),
         "DA fallbacks": f"sum by (feed, reason) (increase(bridgeu_da_fallbacks_total{window}))",
@@ -318,8 +332,13 @@ def _bridgeu_metrics(url: str, start: datetime, end: datetime) -> None:
         "MySky degraded slates": (
             f"sum by (stage, component) (increase(bridgeu_mysky_degraded_total{window}))"
         ),
-        "Interactions": f"sum by (outcome) (increase(bridgeu_interactions_total{window}))",
+        "Interactions": f"sum by (result) (increase(bridgeu_interactions_total{window}))",
     }
+
+
+def _bridgeu_metrics(url: str, start: datetime, end: datetime) -> None:
+    seconds = max(1, math.ceil((end - start).total_seconds()))
+    queries = bridgeu_queries(f"[{seconds}s]")
     console.print(
         "\n[bold]BridgEU Prometheus[/bold] "
         "(only test feed p95 is filtered to load-test traffic)"
