@@ -407,21 +407,23 @@ async def run(args: argparse.Namespace) -> None:
             tasks = [asyncio.create_task(_launch(i, off)) for i, off in enumerate(offsets)]
             await asyncio.gather(*tasks)
 
-        if args.target == "bridgeu" and not args.skip_cleanup:
-            try:
-                response = await client.post(f"{api_url}/load-test/cleanup", headers=headers_for)
-                response.raise_for_status()
-                console.print(f"Deleted BridgEU test exclusion rows {response.json()['deleted']}")
-            except (httpx.HTTPError, ValueError, KeyError):
-                console.print(
-                    f"[red]BridgEU cleanup failed for run {headers_for['X-Load-Test-Run']}[/red]"
-                )
-
     writer.close()
     _print_summary([r for r in writer.records if r.get("type") not in {"session", "session_start"}])
     console.print(f"[green]Wrote {args.out} ({len(writer.records)} records)[/green]")
 
     _run_cleanup(args)
+    if args.target == "bridgeu":
+        _print_bridgeu_cleanup(headers_for["X-Load-Test-Run"])
+
+
+def _print_bridgeu_cleanup(run_id: str) -> None:
+    """BridgEU's rows need an operator with access to its host or cluster."""
+    console.print(
+        "\n[yellow]BridgEU keeps this run's Diverse Approval exclusions until an operator "
+        "deletes them, from inside the BridgEU deployment:[/yellow]\n"
+        f"  [bold]python scripts/cleanup_load_test.py --run {run_id}[/bold]\n"
+        "  (see BridgEU's api/README.md, Load-test cleanup)"
+    )
 
 
 def _cleanup_command(args: argparse.Namespace) -> list[str]:
