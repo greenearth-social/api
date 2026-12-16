@@ -30,10 +30,13 @@ import re
 import ssl
 import time
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import certifi  # transitive via requests/httpx; adding it to Pipfile relocks 20 packages
 import numpy as np
-from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
+
+if TYPE_CHECKING:
+    from anthropic import AsyncAnthropic
 
 from .elasticsearch import (
     POSTS_KNN_INDEX,
@@ -128,6 +131,11 @@ def _get_anthropic_client() -> AsyncAnthropic:
         # heap on Cloud Run (SIGABRT, "realloc(): invalid next size"; stage,
         # 2026-09-06). A plain stdlib context with certifi's bundle avoids it.
         ssl_context = ssl.create_default_context(cafile=certifi.where())
+        # Imported here, not at module load: the SDK takes ~9 s to import on a
+        # 1-vCPU Cloud Run instance, which every cold start would otherwise pay
+        # (greenearth-social/api#689).
+        from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
+
         _client = AsyncAnthropic(
             api_key=key,
             max_retries=_ANTHROPIC_MAX_RETRIES,
