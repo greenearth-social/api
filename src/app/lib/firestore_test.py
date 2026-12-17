@@ -16,10 +16,13 @@ from ..documents import (
     FeedSnapshotDocument,
     GeneratorDiagnostic,
     InteractionDocument,
+    PendingFeedChangeDocument,
     PipelineItemMeta,
     SourceWeightsDocument,
     StoredSlateDocument,
+    UserDocument,
 )
+from ..lib.feed_preferences import resolve_feed_preferences
 from ..lib.firestore import (
     DISCARDED_POSTS_COLLECTION,
     FEED_SNAPSHOTS_COLLECTION,
@@ -33,6 +36,7 @@ from ..lib.firestore import (
     USERS_COLLECTION,
     StaleFeedPreviewError,
     _accepted_preview_diagnostics,
+    _last_delivered_items,
     _merge_feed_snapshots,
     _post_seen_classification_update,
     accept_feed_preview,
@@ -40,8 +44,8 @@ from ..lib.firestore import (
     backfill_user_post_seen,
     claim_accepted_feed_slate,
     claim_api_preview,
+    claim_seen_exemption,
     delete_feed_snapshot,
-    delete_most_recent_seen_bucket,
     get_api_slate,
     get_feed_activity,
     get_feed_debug,
@@ -494,6 +498,97 @@ class TestUpsertUser:
         update_fields = doc_ref.update.call_args[0][0]
         assert "created_by_load_test" not in update_fields
         assert "created_at" not in update_fields
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expired", [False, True])
+async def test_settings_comparison_uses_latest_nonempty_delivered_session_for_feed(expired):
+    now = datetime.now(UTC)
+    db = MagicMock()
+    snapshots = db.collection.return_value.document.return_value.collection.return_value
+    query = snapshots.order_by.return_value.select.return_value
+    docs = [
+        _feed_snapshot("empty", now, []),
+        _feed_snapshot("other", now, ["at://unrelated"]).model_copy(
+            update={"feed_name": "best-of-friends"}
+        ),
+        _feed_snapshot(
+            "last",
+            now - timedelta(minutes=2),
+            ["at://page-one", "at://page-two"],
+            expires_at=now + timedelta(minutes=-1 if expired else 10),
+        ),
+        _feed_snapshot("earlier", now - timedelta(minutes=3), ["at://older"]),
+    ]
+    query.stream.return_value = _async_iter(
+        [_mock_doc_snapshot(True, doc.model_dump()) for doc in docs]
+    )
+    items = await _last_delivered_items(db, USER_DID, "your-feed")
+    assert items == ([] if expired else ["at://page-one", "at://page-two"])
+
+
+@pytest.mark.asyncio
+async def test_snapshot_lookup_failure_still_saves_controls_without_exempting_posts():
+    db, _, ref = _mock_firestore_client()
+    ref.get.return_value = _mock_doc_snapshot(True, {"user_did": USER_DID})
+    ref.collection = MagicMock()
+    snapshots = ref.collection.return_value
+    query = snapshots.order_by.return_value.select.return_value
+    query.stream.side_effect = RuntimeError("snapshots unavailable")
+
+    with patch("app.lib.firestore.async_transactional", side_effect=lambda fn: fn):
+        saved = await patch_user_feed_preferences(
+            db, USER_DID, "your-feed", FeedPreferencesDocument(freshness=2)
+        )
+
+    assert saved.freshness == 2
+    query.stream.assert_called_once()
+    assert "pending_feed_changes" not in db.transaction.return_value.set.call_args.args[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("age", "eligible"),
+    [
+        (timedelta(minutes=29, seconds=59), True),
+        (timedelta(minutes=30), False),
+        (timedelta(hours=13), False),
+    ],
+)
+async def test_only_one_load_can_claim_an_unexpired_settings_change(age, eligible):
+    db, _, ref = _mock_firestore_client()
+    now = datetime(2026, 12, 17, 12, tzinfo=UTC)
+    pending = PendingFeedChangeDocument(
+        changed_at=now - age,
+        previous_preferences=FeedPreferencesDocument(freshness=2),
+        items=["at://previous"],
+    )
+    user = UserDocument(
+        user_did=USER_DID,
+        pending_feed_changes={"your-feed": pending, "best-of-friends": pending},
+    )
+    current = resolve_feed_preferences(user, "your-feed")
+    ref.get.side_effect = lambda **_: _mock_doc_snapshot(True, user.model_dump())
+    transaction = db.transaction.return_value
+
+    def apply_claim(target, updates, *, merge):
+        assert target is ref and merge
+        user.pending_feed_changes.update(updates["pending_feed_changes"])
+
+    transaction.set.side_effect = apply_claim
+    with (
+        patch("app.lib.firestore.async_transactional", side_effect=lambda fn: fn),
+        patch("app.lib.firestore.datetime", wraps=datetime) as clock,
+    ):
+        clock.now.return_value = now
+        stale = current.model_copy(update={"freshness": 1})
+        assert not await claim_seen_exemption(db, USER_DID, "your-feed", pending, stale)
+        assert await claim_seen_exemption(db, USER_DID, "your-feed", pending, current) is eligible
+        assert not await claim_seen_exemption(db, USER_DID, "your-feed", pending, current)
+
+    transaction.set.assert_called_once()
+    assert user.pending_feed_changes["your-feed"] is None
+    assert user.pending_feed_changes["best-of-friends"] == pending
 
 
 @pytest.mark.asyncio
@@ -1311,24 +1406,6 @@ class TestSettingsVisit:
 # ---------------------------------------------------------------------------
 # record_seen_posts
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_delete_seen_bucket_targets_only_current_utc_day():
-    db, doc_ref = _mock_seen_posts_write_client()
-    now = datetime(2026, 10, 15, 1, 0, tzinfo=UTC)
-
-    with patch("app.lib.firestore.datetime") as clock:
-        clock.now.return_value = now
-        await delete_most_recent_seen_bucket(db, USER_DID)
-
-    clock.now.assert_called_once_with(UTC)
-    db.collection.assert_called_once_with("users")
-    db.collection.return_value.document.assert_called_once_with(user_doc_id(USER_DID))
-    subcollection = db.collection.return_value.document.return_value.collection
-    subcollection.assert_called_once_with("seen_posts")
-    subcollection.return_value.document.assert_called_once_with("2026-10-15")
-    doc_ref.delete.assert_awaited_once_with()
 
 
 class TestRecordSeenPosts:

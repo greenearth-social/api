@@ -17,6 +17,7 @@ from ..documents import (
     FeedPreferencesDocument,
     FeedSnapshotDocument,
     ModelScoreMeta,
+    PendingFeedChangeDocument,
     PipelineItemMeta,
     SourceWeightsDocument,
     UserDocument,
@@ -232,7 +233,7 @@ async def test_preview_exclusions_ignore_seen_and_retain_discarded():
             include_seen=False,
         )
 
-    assert exclusions == [*sorted(_pinned_post_uris(feed_cfg)), "at://discarded"]
+    assert exclusions.uris() == [*sorted(_pinned_post_uris(feed_cfg)), "at://discarded"]
     seen.assert_not_awaited()
     discarded.assert_awaited_once()
 
@@ -269,7 +270,10 @@ async def test_feed_generation_knows_whether_the_job_owns_follows_refresh(
     with (
         patch("app.routers.xrpc.get_user", new_callable=AsyncMock, return_value=user),
         patch("app.routers.xrpc.get_posthog_client", return_value=None),
-        patch("app.routers.xrpc._generation_exclusions", AsyncMock(return_value=[])),
+        patch(
+            "app.routers.xrpc._generation_exclusions",
+            AsyncMock(return_value=xrpc._GenerationExclusions([], [], [])),
+        ),
         patch(
             "app.routers.xrpc._run_pipeline_capturing_with_timeout",
             AsyncMock(side_effect=pipeline_result),
@@ -349,7 +353,9 @@ async def test_generate_feed_preview_applies_draft_and_only_writes_preview_cache
         )
 
     pipeline = AsyncMock(side_effect=pipeline_result)
-    exclusions = AsyncMock(return_value=["at://already-discarded"])
+    exclusions = AsyncMock(
+        return_value=xrpc._GenerationExclusions([], [], ["at://already-discarded"])
+    )
     flags = _feature_flags(flag_value)
 
     with (
@@ -1277,7 +1283,7 @@ class TestGetFeedSkeleton:
 
         async def exclusions(*_args, **_kwargs):
             exclusions_started.set()
-            return []
+            return xrpc._GenerationExclusions([], [], [])
 
         with (
             self._patch_generators(_make_candidates("p", 3)),
@@ -2101,7 +2107,7 @@ class TestFeedSkeletonCursor:
             patch(
                 "app.routers.xrpc._generation_exclusions",
                 new_callable=AsyncMock,
-                return_value=["at://seen/one"],
+                return_value=xrpc._GenerationExclusions([], ["at://seen/one"], []),
             ),
             patch(
                 "app.routers.xrpc._run_pipeline_capturing_with_timeout",
@@ -7352,6 +7358,54 @@ async def test_explore_skips_feed_state_but_keeps_personalization_and_analytics(
     assert context.feed == "your-feed"
     assert context.rid == pipeline_call.kwargs["request_id"]
     _assert_session_contexts(response, POST_URIS, pipeline_call.kwargs["request_id"])
+
+
+@pytest.mark.asyncio
+async def test_settings_change_exempts_only_previous_seen_posts_for_one_full_load(
+    feed_session, monkeypatch
+):
+    state = feed_session
+    state.user.pending_feed_changes["your-feed"] = PendingFeedChangeDocument(
+        changed_at=datetime.now(UTC),
+        previous_preferences=FeedPreferencesDocument(freshness=5),
+        items=["at://previous", "at://discarded", PIN_URI],
+    )
+    state.get_recent_seen_uris.return_value = ["at://previous", "at://older", "at://discarded"]
+    # A second process may have read the same pending marker before the first claim.
+    claim = AsyncMock(side_effect=[True, False])
+    monkeypatch.setattr(xrpc, "claim_seen_exemption", claim)
+    monkeypatch.setattr(xrpc, "stamp_feed_activity", AsyncMock())
+
+    await state.load(1)
+    await state.load(8)
+    await state.load(30, FeedCursor(id="expired-session", offset=30).encode())
+    claim.assert_not_awaited()
+    cursor_request = state._run_pipeline_capturing_with_timeout.await_args.args[3]
+    assert "at://previous" in cursor_request.exclude_uris
+
+    await state.load(30)
+    first = state._run_pipeline_capturing_with_timeout.await_args.args[3]
+    assert "at://previous" not in first.exclude_uris
+    assert {"at://older", "at://discarded", PIN_URI}.issubset(first.exclude_uris)
+    assert first.max_age_hours == 6
+
+    await state.load(30)
+    second = state._run_pipeline_capturing_with_timeout.await_args.args[3]
+    assert {"at://previous", "at://older", "at://discarded"}.issubset(second.exclude_uris)
+
+
+@pytest.mark.asyncio
+async def test_unavailable_seen_exemption_uses_normal_exclusions(feed_session, monkeypatch):
+    state = feed_session
+    state.user.pending_feed_changes["your-feed"] = PendingFeedChangeDocument(
+        changed_at=datetime.now(UTC),
+        previous_preferences=FeedPreferencesDocument(freshness=5),
+        items=["at://seen"],
+    )
+    monkeypatch.setattr(xrpc, "claim_seen_exemption", AsyncMock(side_effect=RuntimeError("busy")))
+    await state.load(30)
+    generation = state._run_pipeline_capturing_with_timeout.await_args.args[3]
+    assert "at://seen" in generation.exclude_uris
 
 
 @pytest.mark.asyncio
