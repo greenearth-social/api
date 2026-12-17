@@ -13,6 +13,7 @@ import asyncio
 import json
 import logging
 import math
+import threading
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, patch
@@ -699,3 +700,41 @@ def test_score_call_cost_bound_is_the_worst_case_of_one_call():
     # trips on a misconfiguration.
     assert fit.N_KEYWORD_POSTS * fit._SCORE_CALL_COST_BOUND_USD < fit.MAX_COST_USD
     assert math.ceil(fit.MIN_SCORED_FRACTION * fit.N_KEYWORD_POSTS) == 64
+
+
+# --------------------------------------------------------------------------- #
+# Loading the SDK                                                               #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_fit_waits_for_slow_sdk_import_without_blocking_the_event_loop():
+    release = threading.Event()
+    imported: list[str] = []
+
+    def slow_import(name):
+        assert release.wait(timeout=5), "the event loop was blocked by the import"
+        imported.append(name)
+
+    def get_client():
+        assert imported == ["anthropic"], "client built before the SDK was loaded"
+        raise RuntimeError("stop here")
+
+    with (
+        patch.object(fit.importlib, "import_module", slow_import),
+        patch.object(fit, "_get_anthropic_client", get_client),
+    ):
+        task = asyncio.create_task(fit_query_vector(None, "solar"))
+        # Only a free event loop gets past this sleep and releases the import.
+        await asyncio.sleep(0.01)
+        assert not task.done()
+        release.set()
+        with pytest.raises(RuntimeError, match="stop here"):
+            await task
+
+
+@pytest.mark.asyncio
+async def test_preload_failure_is_logged_not_raised(caplog):
+    with patch.object(fit.importlib, "import_module", side_effect=ImportError("broken")):
+        await fit.preload_anthropic_sdk()
+    assert "anthropic SDK preload failed" in caplog.text
