@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
+from fastapi.middleware.gzip import GZipMiddleware
 
 def _is_deployed_environment() -> bool:
     """True when running in a deployed environment (stage/prod) rather than local dev or tests."""
@@ -466,6 +467,14 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+
+# Compress JSON for callers that accept gzip. A first slate page from
+# POST /slate/generate is about 70 KB, which BridgEU fetches across the
+# Atlantic; uncompressed, it takes several more round trips to arrive.
+# Registered before every other middleware so it is the innermost, and the
+# timing and in-flight middlewares enclose the compression too. Level 6 is
+# zlib's default: Starlette's 9 costs more CPU for little smaller output.
+app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=6)
 
 # Register profiling middleware first so that when both are stacked it ends up
 # *inside* request_id_mw. Starlette runs the last-registered middleware first

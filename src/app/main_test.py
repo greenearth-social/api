@@ -380,3 +380,26 @@ def test_lifespan_preloads_anthropic_in_background_when_configured(monkeypatch, 
         assert client.get("/health").status_code == 200
         assert events == ([] if api_key is None else ["started"])
     assert events == ([] if api_key is None else ["started", "cancelled"])
+
+
+@pytest.mark.parametrize(
+    ("accept_encoding", "size", "compressed"),
+    [("gzip", 50_000, True), ("gzip", 100, False), ("identity", 50_000, False)],
+)
+def test_responses_are_gzipped_for_callers_that_accept_it(accept_encoding, size, compressed):
+    @app.get("/_gzip_probe")
+    async def _probe():
+        return {"text": "x" * size}
+
+    try:
+        response = TestClient(app).get("/_gzip_probe", headers={"Accept-Encoding": accept_encoding})
+    finally:
+        app.router.routes = [
+            r for r in app.router.routes if getattr(r, "path", None) != "/_gzip_probe"
+        ]
+
+    assert response.status_code == 200
+    assert response.json() == {"text": "x" * size}
+    assert (response.headers.get("content-encoding") == "gzip") is compressed
+    # Middleware outside the compression still stamps its headers.
+    assert "x-request-id" in response.headers
