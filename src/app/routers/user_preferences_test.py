@@ -69,10 +69,8 @@ def preferences_io(monkeypatch):
     io = MagicMock()
     io.read = AsyncMock(return_value=None)
     io.save = AsyncMock(return_value=FeedPreferencesDocument(freshness=4, purpose=0.65))
-    io.clear_seen = AsyncMock()
     monkeypatch.setattr("app.lib.user_preferences.get_user", io.read)
     monkeypatch.setattr("app.lib.user_preferences.patch_user_feed_preferences", io.save)
-    monkeypatch.setattr("app.lib.user_preferences.delete_most_recent_seen_bucket", io.clear_seen)
     # The preview and history routes share their implementation with the
     # Firebase routes; here only that they're reached, and for whom, matters.
     io.list_feeds = AsyncMock(return_value=FeedListResponse(feeds=[]))
@@ -205,7 +203,6 @@ def test_read_matches_firebase_preferences_for_target_user(
     assert response.json()["feeds"]["random"] == {"freshness": 2 if stored_user else 5}
     assert set(response.json()["feeds"]) == {"your-feed", "best-of-friends", "random"}
     preferences_io.save.assert_not_awaited()
-    preferences_io.clear_seen.assert_not_awaited()
 
     app.dependency_overrides[verify_firebase_auth] = lambda: "target-user"
     firebase_response = client.get("/api/feeds/preferences")
@@ -214,18 +211,11 @@ def test_read_matches_firebase_preferences_for_target_user(
 
 
 @pytest.mark.parametrize("is_admin", [False, True])
-def test_patch_saves_target_user_then_clears_seen_history(
+def test_patch_saves_target_user(
     client, scoped_headers, key_doc, key_lookup, preferences_io, is_admin
 ):
     key_doc.is_admin = is_admin
 
-    async def clear_seen(db, user_did):
-        # Cleanup must follow the committed save, for the same explicit user.
-        preferences_io.save.assert_awaited_once_with(
-            db, user_did, "best-of-friends", FeedPreferencesDocument(freshness=4)
-        )
-
-    preferences_io.clear_seen.side_effect = clear_seen
     response = client.patch(
         f"{PREFERENCES_URL}/best-of-friends", headers=scoped_headers, json={"freshness": 4}
     )
@@ -235,33 +225,17 @@ def test_patch_saves_target_user_then_clears_seen_history(
     preferences_io.save.assert_awaited_once_with(
         app.state.firestore, USER_DID, "best-of-friends", FeedPreferencesDocument(freshness=4)
     )
-    preferences_io.clear_seen.assert_awaited_once_with(app.state.firestore, USER_DID)
     key_lookup.assert_awaited_once_with(app.state.firestore, key_doc.key_id)
     # The key's use is counted, and written later in the background.
     assert get_usage_meter().pending_uses(key_doc.key_id) == 1
     app.state.firestore.collection.return_value.document.return_value.update.assert_not_awaited()
 
 
-def test_patch_succeeds_when_seen_cleanup_fails(client, scoped_headers, preferences_io):
-    preferences_io.clear_seen.side_effect = RuntimeError("cleanup unavailable")
-
-    response = client.patch(
-        f"{PREFERENCES_URL}/best-of-friends", headers=scoped_headers, json={"freshness": 4}
-    )
-
-    assert response.status_code == 200
-    assert response.json() == {"freshness": 4, "purpose": 0.65}
-    preferences_io.save.assert_awaited_once()
-    preferences_io.clear_seen.assert_awaited_once_with(app.state.firestore, USER_DID)
-
-
-def test_failed_save_does_not_clear_seen_history(client, scoped_headers, preferences_io):
+def test_patch_propagates_save_failure(client, scoped_headers, preferences_io):
     preferences_io.save.side_effect = RuntimeError("save unavailable")
 
     with pytest.raises(RuntimeError, match="save unavailable"):
         client.patch(f"{PREFERENCES_URL}/your-feed", headers=scoped_headers, json={"freshness": 4})
-
-    preferences_io.clear_seen.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

@@ -7,7 +7,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from google.api_core.exceptions import Aborted
 
-from ..documents import SourceWeightsDocument
+from ..documents import FeedPreferencesDocument, SourceWeightsDocument
+from .firestore import patch_user_feed_preferences
 from .llm_prompt_state import (
     PromptChangedError,
     get_current_llm_query_vector,
@@ -22,6 +23,7 @@ USER_PATH = "users/prompt-user"
 VECTORS = f"{USER_PATH}/llm_query_vectors"
 ACCEPTED = f"{USER_PATH}/accepted_feed_slates/your-feed"
 NOW = datetime(2026, 10, 25, tzinfo=UTC)
+DELIVERED = ["at://post/first", "at://post/second"]
 DEFAULTS = {
     "following": 0.3,
     "network_likes": 0.2,
@@ -29,6 +31,21 @@ DEFAULTS = {
     "popular": 0.25,
     "llm": 0,
 }
+
+
+@pytest.fixture(autouse=True)
+def last_delivered_items(monkeypatch):
+    lookup = AsyncMock(return_value=DELIVERED)
+    monkeypatch.setattr("app.lib.firestore._last_delivered_items", lookup)
+    return lookup
+
+
+@pytest.fixture
+def feed_change_clock(monkeypatch):
+    clock = MagicMock(wraps=datetime)
+    clock.now.return_value = NOW
+    monkeypatch.setattr("app.lib.firestore.datetime", clock)
+    return clock
 
 
 def merge(target, patch):
@@ -208,7 +225,9 @@ async def test_no_active_prompt_remains_absent_for_serving(removed):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("explicit", [False, True])
-async def test_remove_is_atomic_persistent_and_idempotent(explicit):
+async def test_remove_is_atomic_persistent_and_idempotent(
+    explicit, last_delivered_items, feed_change_clock
+):
     store = PromptStore()
     store.seed(explicit=explicit)
     updated = await remove_llm_prompt(store.db, USER, "latest")
@@ -224,9 +243,122 @@ async def test_remove_is_atomic_persistent_and_idempotent(explicit):
     assert ACCEPTED not in store.documents
     assert len([key for key in store.documents if key.startswith(f"{VECTORS}/")]) == 2
     assert await get_current_llm_query_vector(store.db, USER) is None
+    pending = deepcopy(saved["pending_feed_changes"]["your-feed"])
+    assert pending["items"] == DELIVERED
+    assert pending["previous_prompt_revision"] == (1 if explicit else 0)
+    assert pending["changed_at"] == NOW
+    feed_change_clock.now.return_value = NOW + timedelta(minutes=20)
     again = await remove_llm_prompt(store.db, USER, "latest")
     assert again == updated
     assert saved["llm_prompt_state"]["revision"] == (2 if explicit else 1)
+    assert saved["pending_feed_changes"]["your-feed"] == pending
+    last_delivered_items.assert_awaited_once_with(store.db, USER, "your-feed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_active_prompt_fit_preserves_the_previous_slate(explicit, last_delivered_items):
+    store = PromptStore()
+    store.seed(explicit=explicit)
+    previous_weights = deepcopy(
+        store.documents[USER_PATH]["feed_preferences"]["your-feed"]["source_weights"]
+    )
+
+    async def lookup(db, user_did, feed_name):
+        assert not store.pending, "The slate must be read before transaction writes"
+        return DELIVERED
+
+    last_delivered_items.side_effect = lookup
+    await save_fitted_llm_prompt(
+        store.db, USER, [0.3], "new prompt", expected_revision=1 if explicit else 0
+    )
+
+    pending = store.documents[USER_PATH]["pending_feed_changes"]["your-feed"]
+    assert pending["items"] == DELIVERED
+    assert pending["previous_preferences"]["source_weights"] == previous_weights
+    assert pending["previous_prompt_revision"] == (1 if explicit else 0)
+    assert ACCEPTED not in store.documents
+    last_delivered_items.assert_awaited_once_with(store.db, USER, "your-feed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["fit", "remove"])
+@pytest.mark.parametrize("pending_change", [False, True])
+async def test_zero_weight_prompt_edits_do_not_reconsider_seen_posts(
+    operation, pending_change, last_delivered_items, feed_change_clock
+):
+    store = PromptStore()
+    store.seed(explicit=True, llm=0)
+    if pending_change:
+        await patch_user_feed_preferences(
+            store.db, USER, "your-feed", FeedPreferencesDocument(freshness=4)
+        )
+    pending = deepcopy(store.documents[USER_PATH].get("pending_feed_changes"))
+    last_delivered_items.reset_mock()
+    feed_change_clock.now.return_value = NOW + timedelta(minutes=20)
+    if operation == "fit":
+        await save_fitted_llm_prompt(
+            store.db, USER, [0.3], "dormant prompt", expected_revision=1
+        )
+    else:
+        await remove_llm_prompt(store.db, USER, "latest")
+
+    assert store.documents[USER_PATH].get("pending_feed_changes") == pending
+    last_delivered_items.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_control_undo_preserves_an_active_prompt_change(
+    last_delivered_items, feed_change_clock
+):
+    store = PromptStore()
+    store.seed(explicit=True)
+    await patch_user_feed_preferences(
+        store.db, USER, "your-feed", FeedPreferencesDocument(freshness=4)
+    )
+    pending = deepcopy(store.documents[USER_PATH]["pending_feed_changes"]["your-feed"])
+    assert pending["changed_at"] == NOW
+    fit_at = NOW + timedelta(minutes=20)
+    feed_change_clock.now.return_value = fit_at
+    await save_fitted_llm_prompt(
+        store.db, USER, [0.3], "new prompt", expected_revision=1
+    )
+    assert store.documents[USER_PATH]["pending_feed_changes"]["your-feed"] == {
+        **pending,
+        "changed_at": fit_at,
+    }
+    undo_at = NOW + timedelta(minutes=40)
+    feed_change_clock.now.return_value = undo_at
+    await patch_user_feed_preferences(
+        store.db, USER, "your-feed", FeedPreferencesDocument(freshness=3)
+    )
+
+    assert store.documents[USER_PATH]["pending_feed_changes"]["your-feed"] == {
+        **pending,
+        "changed_at": undo_at,
+    }
+    last_delivered_items.assert_awaited_once_with(store.db, USER, "your-feed")
+
+
+@pytest.mark.asyncio
+async def test_removing_a_new_prompt_share_can_undo_all_feed_changes(last_delivered_items):
+    store = PromptStore()
+    store.seed(explicit=True, llm=0)
+    weights = {key: value * 0.8 for key, value in DEFAULTS.items()}
+    weights["llm"] = 0.2
+    await patch_user_feed_preferences(
+        store.db,
+        USER,
+        "your-feed",
+        FeedPreferencesDocument(source_weights=SourceWeightsDocument.model_validate(weights)),
+    )
+    created = await save_fitted_llm_prompt(
+        store.db, USER, [0.3], "new prompt", expected_revision=1
+    )
+    await remove_llm_prompt(store.db, USER, created.prompt_key)
+
+    assert store.documents[USER_PATH]["pending_feed_changes"]["your-feed"] is None
+    last_delivered_items.assert_awaited_once_with(store.db, USER, "your-feed")
 
 
 @pytest.mark.asyncio

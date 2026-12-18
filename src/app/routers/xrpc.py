@@ -58,6 +58,7 @@ from ..lib.feed_settings_analytics import record_feed_settings_state
 from ..lib.firestore import (
     FEED_DEBUG_RETENTION_DAYS,
     claim_accepted_feed_slate,
+    claim_seen_exemption,
     delete_feed_snapshot,
     get_feed_activity,
     get_recent_discarded_uris,
@@ -942,13 +943,13 @@ async def drain_background_tasks(timeout: float) -> None:
         logger.warning("Abandoning %d background tasks at shutdown", len(still_pending))
 
 
-async def user_exclusions(
+async def _user_exclusion_sources(
     db,
     user_did: str,
     *,
     include_seen: bool,
     include_discarded: bool,
-) -> list[str]:
+) -> tuple[list[str], list[str]]:
     """The user's recently-seen posts and discarded unusable or low-scoring posts.
 
     Fail-soft on each source: a Firestore hiccup should degrade the feature
@@ -977,7 +978,32 @@ async def user_exclusions(
             return []
 
     seen_uris, discarded_uris = await asyncio.gather(_seen(), _discarded())
+    return seen_uris, discarded_uris
+
+
+async def user_exclusions(
+    db,
+    user_did: str,
+    *,
+    include_seen: bool,
+    include_discarded: bool,
+) -> list[str]:
+    seen_uris, discarded_uris = await _user_exclusion_sources(
+        db, user_did, include_seen=include_seen, include_discarded=include_discarded
+    )
     return [*seen_uris, *discarded_uris]
+
+
+@dataclass(frozen=True)
+class _GenerationExclusions:
+    pins: list[str]
+    seen: list[str]
+    discarded: list[str]
+
+    def uris(self, exempt_seen: set[str] | None = None) -> list[str]:
+        # A post can be both seen and discarded. Only its seen status is waived.
+        seen = [uri for uri in self.seen if uri not in exempt_seen] if exempt_seen else self.seen
+        return list(dict.fromkeys([*self.pins, *seen, *self.discarded]))
 
 
 async def _generation_exclusions(
@@ -986,20 +1012,15 @@ async def _generation_exclusions(
     feed_cfg: FeedConfig,
     *,
     include_seen: bool = True,
-) -> list[str]:
-    """Fetch post URIs to exclude from candidate generation, de-duped.
-
-    Combines every contextual top-post URI, the user's recently-seen posts (for feeds with
-    ``exclude_seen_posts``) and previously discarded unusable or low-scoring posts
-    (for feeds with a ``min_rank_score`` floor).
-    """
-    user_uris = await user_exclusions(
+) -> _GenerationExclusions:
+    """Keep exclusion sources separate until the first-page handoff is resolved."""
+    seen, discarded = await _user_exclusion_sources(
         db,
         user_did,
         include_seen=include_seen and feed_cfg.exclude_seen_posts,
         include_discarded=feed_cfg.min_rank_score is not None,
     )
-    return list(dict.fromkeys([*sorted(_pinned_post_uris(feed_cfg)), *user_uris]))
+    return _GenerationExclusions(sorted(_pinned_post_uris(feed_cfg)), seen, discarded)
 
 
 async def generate_feed_preview(
@@ -1047,7 +1068,7 @@ async def generate_feed_preview(
         user_doc,
         preference_patch=preference_patch,
     )
-    exclude_uris = await _generation_exclusions(
+    exclusions = await _generation_exclusions(
         db,
         user_did,
         configured.feed_cfg,
@@ -1060,7 +1081,7 @@ async def generate_feed_preview(
             # initial ranked batch instead of sizing generation around only
             # the first visible page.
             "num_candidates": MAX_BATCH_SIZE,
-            "exclude_uris": exclude_uris,
+            "exclude_uris": exclusions.uris(),
             "max_age_hours": configured.max_age_hours,
             **configured.generators_override,
         }
@@ -2010,7 +2031,7 @@ async def get_feed_skeleton(
     # A first page needs the user's seen and discarded posts. Which of them to
     # read depends only on the feed's static config, never on the user's
     # settings, so start reading them now rather than after the user document.
-    exclusions_task: asyncio.Task[list[str]] | None = None
+    exclusions_task: asyncio.Task[_GenerationExclusions] | None = None
     if cursor is None and not is_anonymous and not is_explore_preview:
         exclusions_task = asyncio.create_task(
             _generation_exclusions(db, user_did, FEEDS[feed_name])
@@ -2043,13 +2064,15 @@ async def get_feed_skeleton(
     feed_cache = _get_feed_cache(request)
     context_user_did = None if is_anonymous else user_did
 
-    async def generation_exclusions() -> list[str]:
+    async def generation_exclusions(exempt_seen: set[str] | None = None) -> list[str]:
         """Post URIs to exclude, including static pins for anonymous callers."""
         if is_anonymous or is_explore_preview:
             return list(_pinned_post_uris(feed_cfg))
         if exclusions_task is not None:
-            return list(await exclusions_task)
-        return await _generation_exclusions(db, user_did, feed_cfg)
+            exclusions = await exclusions_task
+        else:
+            exclusions = await _generation_exclusions(db, user_did, feed_cfg)
+        return exclusions.uris(exempt_seen)
 
     async with timed(
         logger,
@@ -2455,6 +2478,7 @@ async def get_feed_skeleton(
                 return reused.model_copy(deep=True)
 
         try:
+            exempt_seen = None
             if (
                 cursor is None
                 and not is_probe
@@ -2562,8 +2586,20 @@ async def get_feed_skeleton(
                             )
                         return response
 
+                # Only a real fresh load can use the comparison. Checks, pagination
+                # and prefetch must neither claim it nor change their exclusions.
+                pending = user_doc.pending_feed_changes.get(feed_name) if user_doc else None
+                if pending:
+                    try:
+                        if await claim_seen_exemption(
+                            db, user_did, feed_name, pending, configured.effective_preferences
+                        ):
+                            exempt_seen = set(pending.items)
+                    except Exception:
+                        logger.exception("Failed to claim seen exemption for '%s'", user_did)
+
             batch = _batch_size(limit)
-            exclude_uris = await generation_exclusions()
+            exclude_uris = await generation_exclusions(exempt_seen)
             gen_request = feed_cfg.gen_request_template.model_copy(
                 update={
                     "user_did": user_did,
