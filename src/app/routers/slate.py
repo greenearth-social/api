@@ -78,7 +78,7 @@ from .xrpc import (
 router = APIRouter(tags=["slate"])
 
 # The slates a load test may generate: BridgEU's feeds, by the names it files them under.
-LOAD_TEST_FEED_NAMES = frozenset({"beu-main-feed", "beu-passthrough"})
+LOAD_TEST_FEED_NAMES = frozenset({"beu-main-feed", "beu-passthrough", "beu-diverse-approval"})
 
 # A slate is generated on behalf of a named user: it reads their seen and
 # discarded history and writes discards and their last load and preview. That

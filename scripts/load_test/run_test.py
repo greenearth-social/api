@@ -26,13 +26,15 @@ def _args(tmp_path, feed: str) -> argparse.Namespace:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("feed", ["bridgeu", "passthrough", "bridgeu:50,passthrough:50"])
+@pytest.mark.parametrize(
+    "feed", ["bridgeu", "passthrough", "da", "bridgeu:50,passthrough:50", "bridgeu:50,da:50"]
+)
 async def test_bridgeu_target_accepts_its_load_test_feeds(tmp_path, feed):
     await run.run(_args(tmp_path, feed))
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("feed", ["da", "your-feed", "bridgeu:50,da:50"])
+@pytest.mark.parametrize("feed", ["unknown", "your-feed", "da:50,your-feed:50"])
 async def test_bridgeu_target_rejects_other_feeds(tmp_path, feed):
     with pytest.raises(SystemExit, match="--target bridgeu"):
         await run.run(_args(tmp_path, feed))

@@ -237,9 +237,9 @@ need its own MySky API key.
 Set `--environment` to match that MySky instance, since it controls secret
 lookup and Firestore cleanup.
 
-Load tests may request BridgEU's `bridgeu` and `passthrough` feeds, which MySky
-knows as `beu-main-feed` and `beu-passthrough`. Both servers refuse any other
-feed, `da` included.
+Load tests may request BridgEU's `bridgeu`, `passthrough`, and `da` feeds, which
+MySky knows as `beu-main-feed`, `beu-passthrough`, and `beu-diverse-approval`.
+Both servers refuse any other feed.
 
 ```bash
 pipenv run python scripts/load_test/run.py \
@@ -265,6 +265,9 @@ generation from cached and freshly generated continuation pages. Session timing 
 also capture semaphore queue time and achieved throughput. Latency
 percentiles include successful HTTP responses. Empty and short initial
 pages are reported separately.
+
+Use `--feed da` for the DA-only feed. It still calls MySky for post filtering
+and paging, so the same secret, environment, and cleanup requirements apply.
 
 BridgEU stores DA exclusions under a run-specific key. The runner prints the
 run ID at the start and the cleanup command at the end, but doesn't delete
