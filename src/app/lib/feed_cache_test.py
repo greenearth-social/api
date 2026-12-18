@@ -7,12 +7,20 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from ..documents import FeedCacheDocument, ModelScoreMeta, PipelineItemMeta
+from ..documents import (
+    DiversificationMeta,
+    FeedCacheDocument,
+    ItemToken,
+    ModelScoreMeta,
+    PipelineItemMeta,
+)
 from ..lib.feed_cache import (
     DEFAULT_TTL_SECONDS,
     FEED_CACHE_COLLECTION,
     FirestoreFeedCache,
     InMemoryFeedCache,
+    serving_tokens,
+    _merge_batch,
 )
 from ..models import FeedCursor
 
@@ -76,24 +84,15 @@ class TestFirestoreFeedCacheStore:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("raw_score", [0.0, 0.6, None])
     async def test_prediction_provenance_survives_store_and_retrieve(self, raw_score):
-        db, _col, doc_ref = _mock_firestore_client()
+        db, docs = _routed_firestore_client()
         cache = FirestoreFeedCache(db)
-        document = FeedCacheDocument(
-            items=["at://a/1"],
-            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
-            items_meta=[PipelineItemMeta(
-                at_uri="at://a/1",
-                model_scores=[ModelScoreMeta(
-                    name="heavy_ranker", weight=1.0, score=0.6, raw_score=raw_score,
-                )],
-            )],
+        document = _session(
+            mode="preview",
+            items_meta=[_meta("at://a/1", raw_score=raw_score)],
         )
 
         await cache.store_document("key1", document)
-        snap = MagicMock()
-        snap.exists = True
-        snap.to_dict.return_value = doc_ref.set.call_args[0][0]
-        doc_ref.get.return_value = snap
+        _serve_written(docs["feed_cache"])
 
         result = await cache.retrieve_document("key1")
 
@@ -102,6 +101,180 @@ class TestFirestoreFeedCacheStore:
         assert model_score.score == 0.6
         assert model_score.raw_score == raw_score
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("raw_score", [0.0, 0.6, None])
+    async def test_served_session_keeps_only_actual_predictions_as_tokens(self, raw_score):
+        db, docs = _routed_firestore_client()
+        cache = FirestoreFeedCache(db)
+
+        await cache.store_document(
+            "key1", _session(items_meta=[_meta("at://a/1", raw_score=raw_score)])
+        )
+        _serve_written(docs["feed_cache"])
+
+        result = await cache.retrieve_document("key1")
+
+        assert result is not None
+        assert serving_tokens(result)["at://a/1"].hrs == raw_score
+
+
+def _routed_firestore_client() -> tuple[MagicMock, dict[str, AsyncMock]]:
+    """A client whose collections each hand out one document mock."""
+    docs = {"feed_cache": AsyncMock(), "feed_cache_meta": AsyncMock()}
+    db = MagicMock()
+    db.collection.side_effect = lambda name: MagicMock(
+        document=MagicMock(return_value=docs[name])
+    )
+    return db, docs
+
+
+def _serve_written(doc_ref: AsyncMock) -> None:
+    """Make *doc_ref* read back what was last written to it."""
+    snap = MagicMock()
+    snap.exists = True
+    snap.to_dict.return_value = doc_ref.set.call_args[0][0]
+    doc_ref.get.return_value = snap
+
+
+def _meta(uri: str, *, raw_score: float | None = 0.6, sim: float | None = None):
+    return PipelineItemMeta(
+        at_uri=uri,
+        author_did=f"did:plc:{uri[-1]}",
+        model_scores=[
+            ModelScoreMeta(name="heavy_ranker", weight=1.0, score=0.6, raw_score=raw_score)
+        ],
+        diversification=(
+            DiversificationMeta(relevance=0.5, score=0.5, similarity_score=sim)
+            if sim is not None
+            else None
+        ),
+    )
+
+
+def _session(**update) -> FeedCacheDocument:
+    fields: dict = {
+        "items": ["at://a/1"],
+        "expires_at": datetime.now(timezone.utc) + timedelta(minutes=5),
+        "user_did": "did:plc:user",
+        "feed_name": "your-feed",
+    }
+    fields.update(update)
+    return FeedCacheDocument(**fields)
+
+
+class TestServedSessionSplit:
+    """A served session is stored compact, its metadata in feed_cache_meta."""
+
+    @pytest.mark.asyncio
+    async def test_metadata_is_written_beside_a_compact_session(self):
+        db, docs = _routed_firestore_client()
+        cache = FirestoreFeedCache(db)
+        metas = [_meta("at://a/1", sim=0.25), _meta("at://a/2", raw_score=None)]
+
+        await cache.store_document(
+            "key1", _session(items=["at://a/1", "at://a/2"], items_meta=metas)
+        )
+        await cache.drain()
+
+        stored = docs["feed_cache"].set.call_args[0][0]
+        assert stored["items_meta"] == []
+        assert stored["meta_detached"] is True
+        assert stored["item_tokens"] == [
+            {"hrs": 0.6, "adid": "did:plc:1", "sim": 0.25},
+            {"hrs": None, "adid": "did:plc:2", "sim": None},
+        ]
+        meta_written = docs["feed_cache_meta"].set.call_args[0][0]
+        assert [m["at_uri"] for m in meta_written["items_meta"]] == ["at://a/1", "at://a/2"]
+        assert meta_written["expires_at"] == stored["expires_at"]
+
+    @pytest.mark.asyncio
+    async def test_metadata_reads_back(self):
+        db, docs = _routed_firestore_client()
+        cache = FirestoreFeedCache(db)
+        await cache.store_document("key1", _session(items_meta=[_meta("at://a/1")]))
+        await cache.drain()
+        _serve_written(docs["feed_cache_meta"])
+
+        metas = await cache.retrieve_meta("key1")
+
+        assert metas is not None
+        assert [m.at_uri for m in metas] == ["at://a/1"]
+
+    @pytest.mark.asyncio
+    async def test_expired_metadata_is_not_returned(self):
+        db, docs = _routed_firestore_client()
+        cache = FirestoreFeedCache(db)
+        expired = datetime.now(timezone.utc) - timedelta(seconds=1)
+        await cache.store_document(
+            "key1", _session(items_meta=[_meta("at://a/1")], expires_at=expired)
+        )
+        await cache.drain()
+        _serve_written(docs["feed_cache_meta"])
+
+        assert await cache.retrieve_meta("key1") is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["preview", "accepted", "api"])
+    async def test_other_modes_keep_metadata_inline(self, mode):
+        db, docs = _routed_firestore_client()
+        cache = FirestoreFeedCache(db)
+
+        await cache.store_document("key1", _session(mode=mode, items_meta=[_meta("at://a/1")]))
+        await cache.drain()
+
+        stored = docs["feed_cache"].set.call_args[0][0]
+        assert [m["at_uri"] for m in stored["items_meta"]] == ["at://a/1"]
+        assert stored["meta_detached"] is False
+        docs["feed_cache_meta"].set.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_failed_metadata_write_does_not_fail_the_session(self):
+        db, docs = _routed_firestore_client()
+        docs["feed_cache_meta"].set.side_effect = RuntimeError("unavailable")
+        cache = FirestoreFeedCache(db)
+
+        await cache.store_document("key1", _session(items_meta=[_meta("at://a/1")]))
+        await cache.drain()
+
+        docs["feed_cache"].set.assert_awaited_once()
+
+    def test_appending_a_batch_extends_the_tokens_in_item_order(self):
+        compact = _session(
+            items=["at://a/1"],
+            item_tokens=[ItemToken(hrs=0.1, adid="did:plc:1")],
+            meta_detached=True,
+        )
+
+        merged = _merge_batch(
+            compact, ["at://a/1", "at://a/2"], [_meta("at://a/2", sim=0.5)], None
+        )
+
+        assert merged.items == ["at://a/1", "at://a/2"]
+        assert merged.items_meta == []
+        assert merged.item_tokens == [
+            ItemToken(hrs=0.1, adid="did:plc:1"),
+            ItemToken(hrs=0.6, adid="did:plc:2", sim=0.5),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_in_memory_cache_splits_the_same_way(self):
+        cache = InMemoryFeedCache()
+
+        await cache.store_document("key1", _session(items_meta=[_meta("at://a/1")]))
+        await cache.append_document("key1", ["at://a/2"], [_meta("at://a/2")])
+
+        stored = await cache.retrieve_document("key1")
+        assert stored is not None
+        assert stored.meta_detached
+        assert stored.items_meta == []
+        assert set(serving_tokens(stored)) == {"at://a/1", "at://a/2"}
+        assert [m.at_uri for m in await cache.retrieve_meta("key1") or []] == [
+            "at://a/1",
+            "at://a/2",
+        ]
+
+
+class TestFirestoreFeedCacheStoreItems:
     @pytest.mark.asyncio
     async def test_stores_items_and_expiry(self):
         db, col_ref, doc_ref = _mock_firestore_client()

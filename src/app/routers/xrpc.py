@@ -22,6 +22,7 @@ import os
 import random
 import time
 import uuid
+from collections.abc import Mapping
 from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -38,6 +39,7 @@ from ..documents import (
     FeedPreferencesDocument,
     FeedSnapshotDocument,
     InteractionDocument,
+    ItemToken,
     PipelineItemMeta,
     SourceWeightsDocument,
     UserDocument,
@@ -50,7 +52,13 @@ from ..feeds import (
 )
 from ..lib.atproto_auth import verify_auth_header
 from ..lib.config import set_fail_fast_for_request
-from ..lib.feed_cache import DEFAULT_TTL_SECONDS, FeedCache, prefetch_lease_held
+from ..lib.feed_cache import (
+    DEFAULT_TTL_SECONDS,
+    FeedCache,
+    prefetch_lease_held,
+    serving_tokens,
+    tokens_from_meta,
+)
 from ..lib.feed_context import FeedContextPayload, decode_feed_context, encode_feed_context
 from ..lib.feed_debug import FeedDebugRecorder
 from ..lib.feed_preferences import configured_controls, resolve_feed_preferences
@@ -706,41 +714,18 @@ def _get_feed_cache(request: Request) -> FeedCache:
     return cache
 
 
-def _similarity_scores_from_items_meta(items_meta: list[PipelineItemMeta]) -> dict[str, float]:
-    """Build an ``{at_uri: similarity_score}`` lookup from pipeline metadata.
+def _similarity_scores(tokens: Mapping[str, ItemToken]) -> dict[str, float]:
+    """Build an ``{at_uri: similarity_score}`` lookup from item tokens.
 
     Items without diversification info (diversify disabled, or not yet
     joined) are simply absent from the result.
     """
-    return {
-        meta.at_uri: meta.diversification.similarity_score
-        for meta in items_meta
-        if meta.diversification is not None
-    }
+    return {uri: token.sim for uri, token in tokens.items() if token.sim is not None}
 
 
-def _heavy_ranker_scores_from_items_meta(
-    items_meta: list[PipelineItemMeta]
-) -> dict[str, float]:
-    """Build an ``{at_uri: heavy_ranker_score}`` lookup from pipeline metadata.
-
-    Only actual predictions belong in interaction analytics. Never fall back to
-    ``score``: imputed scores and older metadata lack prediction provenance.
-    """
-    uri_score_map: dict[str, float] = {}
-    for meta in items_meta:
-        for model_score in meta.model_scores:
-            if model_score.name == 'heavy_ranker' and model_score.raw_score is not None:
-                uri_score_map[meta.at_uri] = model_score.raw_score
-    return uri_score_map
-
-
-def _author_dids_from_items_meta(items_meta: list[PipelineItemMeta]) -> dict[str, str | None]:
-    """Build an ``{at_uri: author_did}`` lookup from pipeline metadata.
-
-    Items without an author DID are absent from the result.
-    """
-    return {meta.at_uri: meta.author_did for meta in items_meta if meta.author_did is not None}
+def _similarity_scores_from_items_meta(items_meta: list[PipelineItemMeta]) -> dict[str, float]:
+    """``_similarity_scores`` for pipeline metadata."""
+    return _similarity_scores(tokens_from_meta(items_meta))
 
 
 def _record_similarity_metric(
@@ -880,7 +865,7 @@ def _make_feed_context(
 
 def _skeleton_items(
     uris: list[str],
-    items_meta: list[PipelineItemMeta],
+    tokens: Mapping[str, ItemToken],
     *,
     user_did: str | None,
     feed_name: str,
@@ -889,15 +874,17 @@ def _skeleton_items(
 ) -> list[SkeletonItem]:
     """Attach each post's metadata to its signed interaction token.
 
-    Metadata is joined by URI because pages can reorder or omit cached items.
-    Injected posts and older cache entries may have no metadata. Anonymous
+    *tokens* holds each item's serving fields by URI (``tokens_from_meta`` for
+    pipeline metadata, ``serving_tokens`` for a stored session). They are joined
+    by URI because pages can reorder or omit cached items. Injected posts and
+    older cache entries may have none. Only actual heavy_ranker predictions
+    become ``hrs``: imputed scores lack prediction provenance. Anonymous
     responses omit tokens because there is no user to attribute interactions to.
     """
     if user_did is None:
         return [SkeletonItem(post=uri) for uri in uris]
 
-    heavy_ranker_score_by_uri = _heavy_ranker_scores_from_items_meta(items_meta)
-    author_did_by_uri = _author_dids_from_items_meta(items_meta)
+    empty = ItemToken()
     return [
         SkeletonItem(
             post=uri,
@@ -907,8 +894,8 @@ def _skeleton_items(
                 request_id,
                 post_uri=uri,
                 load_test=load_test,
-                heavy_ranker_score=heavy_ranker_score_by_uri.get(uri),
-                author_did=author_did_by_uri.get(uri),
+                heavy_ranker_score=tokens.get(uri, empty).hrs,
+                author_did=tokens.get(uri, empty).adid,
             ),
         )
         for uri in uris
@@ -1517,6 +1504,62 @@ async def _resolve_handles(request: Request, dids: set[str]) -> dict[str, str]:
 
     handles = await asyncio.gather(*(_one(did) for did in did_list))
     return {did: handle for did, handle in zip(did_list, handles, strict=True) if handle}
+
+
+# A compact session's metadata is written alongside it; a cursor page that
+# arrives before that write lands waits this long once before going without.
+CACHED_PAGE_META_RETRY_SECONDS = 1.0
+
+
+async def _write_cached_page_snapshot(
+    db,
+    feed_cache: FeedCache,
+    cache_doc: FeedCacheDocument,
+    request_id: str,
+    cached_uris: list[str],
+    page: list[str],
+    *,
+    offset: int,
+    feed_name: str,
+    user_did: str,
+    limit: int,
+    load_test: bool,
+) -> None:
+    """Background: the transparency snapshot of a page served from the session.
+
+    A compact session's per-item metadata is in ``feed_cache_meta``; it is read
+    here rather than on the request path. Missing metadata leaves bare URIs in
+    the snapshot (``_snapshot_page``), as for injected posts.
+    """
+    items_meta = cache_doc.items_meta
+    if cache_doc.meta_detached:
+        try:
+            meta = await feed_cache.retrieve_meta(request_id)
+            if meta is None:
+                await asyncio.sleep(CACHED_PAGE_META_RETRY_SECONDS)
+                meta = await feed_cache.retrieve_meta(request_id)
+        except Exception:
+            logger.warning("Failed to read session metadata for '%s'", request_id, exc_info=True)
+            meta = None
+        items_meta = meta or []
+    snapshot = FeedSnapshotDocument(
+        request_id=request_id,
+        items=cached_uris,
+        feed_name=cache_doc.feed_name or feed_name,
+        generated_at=cache_doc.generated_at or datetime.now(UTC),
+        api_release_sha=cache_doc.api_release_sha,
+        expires_at=cache_doc.expires_at,
+        generator_diagnostics=cache_doc.generator_diagnostics,
+        items_meta=items_meta,
+    )
+    await _write_feed_snapshot_background(
+        db,
+        user_did,
+        request_id,
+        _snapshot_page(snapshot, page, offset=offset),
+        limit=limit,
+        load_test=load_test,
+    )
 
 
 async def _write_feed_snapshot_background(
@@ -2200,7 +2243,7 @@ async def get_feed_skeleton(
                     return FeedSkeletonResponse(
                         feed=_skeleton_items(
                             page,
-                            generated_snapshot.items_meta,
+                            tokens_from_meta(generated_snapshot.items_meta),
                             user_did=context_user_did,
                             feed_name=feed_name,
                             request_id=replacement_request_id,
@@ -2222,7 +2265,7 @@ async def get_feed_skeleton(
                         # next request will fall into the regeneration branch
                         # below, which fetches fresh candidates.
                         next_cursor = FeedCursor(id=parsed.id, offset=next_offset).encode()
-                    scores_by_uri = _similarity_scores_from_items_meta(cache_doc.items_meta)
+                    scores_by_uri = _similarity_scores(serving_tokens(cache_doc))
                     _record_similarity_metric(
                         page, scores_by_uri, feed_name, batch=parsed.offset // limit
                     )
@@ -2264,23 +2307,18 @@ async def get_feed_skeleton(
                                     load_test=is_load_test,
                                 )
                             )
-                    cached_snapshot = FeedSnapshotDocument(
-                        request_id=parsed.id,
-                        items=cached_uris,
-                        feed_name=cache_doc.feed_name or feed_name,
-                        generated_at=cache_doc.generated_at or datetime.now(UTC),
-                        api_release_sha=cache_doc.api_release_sha,
-                        expires_at=cache_doc.expires_at,
-                        generator_diagnostics=cache_doc.generator_diagnostics,
-                        items_meta=cache_doc.items_meta,
-                    )
                     if not is_probe and not is_anonymous:
                         _spawn_background(
-                            _write_feed_snapshot_background(
+                            _write_cached_page_snapshot(
                                 db,
-                                user_did,
+                                feed_cache,
+                                cache_doc,
                                 parsed.id,
-                                _snapshot_page(cached_snapshot, page, offset=parsed.offset),
+                                cached_uris,
+                                page,
+                                offset=parsed.offset,
+                                feed_name=feed_name,
+                                user_did=user_did,
                                 limit=limit,
                                 load_test=is_load_test,
                             )
@@ -2288,7 +2326,7 @@ async def get_feed_skeleton(
                     return FeedSkeletonResponse(
                         feed=_skeleton_items(
                             page,
-                            cache_doc.items_meta,
+                            serving_tokens(cache_doc),
                             user_did=context_user_did,
                             feed_name=feed_name,
                             request_id=parsed.id,
@@ -2410,7 +2448,7 @@ async def get_feed_skeleton(
                         return FeedSkeletonResponse(
                             feed=_skeleton_items(
                                 page,
-                                generated_snapshot.items_meta,
+                                tokens_from_meta(generated_snapshot.items_meta),
                                 user_did=context_user_did,
                                 feed_name=feed_name,
                                 request_id=parsed.id,
@@ -2504,9 +2542,7 @@ async def get_feed_skeleton(
                             page = generated_page
                             consumed = len(generated_page)
 
-                        scores_by_uri = _similarity_scores_from_items_meta(
-                            accepted_cache.items_meta
-                        )
+                        scores_by_uri = _similarity_scores(serving_tokens(accepted_cache))
                         _record_similarity_metric(
                             page,
                             scores_by_uri,
@@ -2543,7 +2579,7 @@ async def get_feed_skeleton(
                         response = FeedSkeletonResponse(
                             feed=_skeleton_items(
                                 page,
-                                accepted_cache.items_meta,
+                                serving_tokens(accepted_cache),
                                 user_did=context_user_did,
                                 feed_name=feed_name,
                                 request_id=accepted_request_id,
@@ -2731,7 +2767,7 @@ async def get_feed_skeleton(
             response = FeedSkeletonResponse(
                 feed=_skeleton_items(
                     page,
-                    generated_snapshot.items_meta,
+                    tokens_from_meta(generated_snapshot.items_meta),
                     user_did=context_user_did,
                     feed_name=feed_name,
                     request_id=request_id,
