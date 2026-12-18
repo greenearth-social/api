@@ -77,7 +77,7 @@ console = Console()
 RATE_CONFIRM_THRESHOLD = 300
 
 # The feeds BridgEU serves to load tests; the servers enforce the same list.
-BRIDGEU_FEEDS = ("bridgeu", "passthrough")
+BRIDGEU_FEEDS = ("bridgeu", "passthrough", "da")
 
 
 def _resolve_api_url(args: argparse.Namespace) -> str:

@@ -1140,6 +1140,19 @@ class TestAuth:
     def test_missing_key_is_401(self):
         assert self._post_with(None).status_code == 401
 
+    @pytest.mark.parametrize("with_key, status", [(False, 401), (True, 403)])
+    def test_da_load_test_still_requires_user_config_key(
+        self, monkeypatch, real_auth, with_key, status
+    ):
+        monkeypatch.setenv("GE_LOAD_TEST_SECRET", "test-secret")
+        headers = {"X-Load-Test-Secret": "test-secret", "X-Load-Test-DID": USER_DID}
+        if with_key:
+            headers["X-API-Key"] = real_auth.raw_key
+        response = client.post(
+            "/slate/generate", json=_body(feed_name="beu-diverse-approval"), headers=headers
+        )
+        assert response.status_code == status
+
     @pytest.mark.parametrize("is_admin", [False, True])
     @pytest.mark.parametrize("extra_scopes", [[], ["other-scope"]])
     def test_default_scope_is_not_enough(self, real_auth, is_admin, extra_scopes):
@@ -1240,6 +1253,67 @@ class TestInteractions:
             app.state.firestore, USER_DID, ["at://pop/0"], load_test=False
         )
 
+    def test_da_load_test_external_candidates_and_interactions_stay_tagged(self, monkeypatch):
+        monkeypatch.setenv("GE_LOAD_TEST_SECRET", "test-secret")
+        headers = {
+            **self.headers,
+            "X-Load-Test-Secret": "test-secret",
+            "X-Load-Test-DID": USER_DID,
+        }
+        app.state.es.search.return_value = {
+            "hits": {
+                "hits": [
+                    {"_source": {"at_uri": uri, "author_did": "did:plc:author"}}
+                    for uri in ("at://ext/b", "at://ext/a")
+                ]
+            }
+        }
+        response = client.post(
+            "/slate/generate",
+            json=_body(
+                feed_name="beu-diverse-approval",
+                limit=1,
+                generators=[{"name": "external", "weight": 1.0}],
+                external_candidates=[
+                    {"at_uri": "at://ext/a", "score": 0.9},
+                    {"at_uri": "at://ext/b", "score": 0.8},
+                ],
+            ),
+            headers=headers,
+        )
+        assert response.status_code == 200, response.text
+        assert _uris(response) == ["at://ext/a"]
+        item = response.json()["items"][0]
+        assert [generator["name"] for generator in item["generators"]] == ["external"]
+        assert item["rank_score"] is None
+        assert item["diversification"] is None
+
+        with (
+            patch("app.routers.xrpc.record_interaction", new_callable=AsyncMock),
+            patch("app.routers.xrpc.record_user_post_seen", new_callable=AsyncMock),
+            patch("app.routers.xrpc.get_user", new_callable=AsyncMock, return_value=None),
+            patch("app.routers.xrpc.get_posthog_client", return_value=MagicMock()) as posthog,
+            patch("app.routers.xrpc.record_seen_posts", new_callable=AsyncMock) as seen,
+        ):
+            interaction = self._post([
+                {"item": item["at_uri"], "event": SEEN, "feedContext": item["feed_context"]}
+            ])
+
+        assert interaction.json() == {"accepted": 1, "dropped": 0}
+        seen.assert_awaited_once_with(
+            app.state.firestore, USER_DID, ["at://ext/a"], load_test=True
+        )
+        posthog.return_value.capture.assert_not_called()
+
+        next_page = client.post(
+            "/slate/generate",
+            json=_cursor_body(response.json()["cursor"], feed_name="beu-diverse-approval"),
+            headers=headers,
+        )
+        assert next_page.status_code == 200, next_page.text
+        assert _uris(next_page) == ["at://ext/b"]
+        app.state.es.search.assert_awaited_once()
+
     def test_requires_api_key(self):
         assert self._post([], headers={}).status_code == 401
 
@@ -1296,19 +1370,22 @@ class TestReadsOverlapThePreviewClaim:
         assert load.json()["served_from"] == "preview"
 
 
-@pytest.mark.parametrize("feed_name", ["beu-main-feed", "beu-passthrough"])
+@pytest.mark.parametrize("feed_name", ["beu-main-feed", "beu-passthrough", "beu-diverse-approval"])
 def test_load_test_slate_tags_tokens_and_rejects_real_cursor_access(
     monkeypatch, stored_slates, feed_name
 ):
     monkeypatch.setenv("GE_LOAD_TEST_SECRET", "test-secret")
     headers = {"X-Load-Test-Secret": "test-secret", "X-Load-Test-DID": USER_DID}
-    for other_feed in (FEED_NAME, "beu-diverse-approval"):
+    for other_feed in (FEED_NAME, "beu-unknown"):
         denied = client.post("/slate/generate", json=_body(feed_name=other_feed), headers=headers)
         assert denied.status_code == 403
     assert client.post(
         "/slate/generate",
         json=_body(feed_name=feed_name),
         headers={**headers, "X-Load-Test-Secret": "wrong"},
+    ).status_code == 403
+    assert client.post(
+        "/slate/generate", json=_body(feed_name=feed_name, preview=True), headers=headers
     ).status_code == 403
 
     gen_patch, lookup_patch, _ = _fake_generators(
