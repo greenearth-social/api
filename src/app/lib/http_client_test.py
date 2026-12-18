@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from . import http_client
-from .client_metrics import InFlightTransport
+from .client_metrics import ClosedConnectionRetryTransport, InFlightTransport
 
 
 @pytest.fixture(autouse=True)
@@ -19,8 +19,10 @@ def fresh_client():
 def _pool(client: httpx.AsyncClient):
     transport = client._transport
     assert isinstance(transport, InFlightTransport)
-    assert isinstance(transport._inner, httpx.AsyncHTTPTransport)
-    return transport._inner._pool
+    retry = transport._inner
+    assert isinstance(retry, ClosedConnectionRetryTransport)
+    assert isinstance(retry._inner, httpx.AsyncHTTPTransport)
+    return retry._inner._pool
 
 
 def test_speaks_http2_and_keeps_idle_connections(monkeypatch):

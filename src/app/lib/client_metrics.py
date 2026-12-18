@@ -9,10 +9,13 @@ before latency shows it.
 
 from __future__ import annotations
 
+import logging
 import time
 
 import aiohttp
 import httpx
+
+logger = logging.getLogger(__name__)
 
 
 def get_metric_collector():
@@ -96,6 +99,39 @@ class InFlightTransport(httpx.AsyncBaseTransport):
             return await self._inner.handle_async_request(request)
         finally:
             self._counts[host] = self._counts.get(host, 1) - 1
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
+class ClosedConnectionRetryTransport(httpx.AsyncBaseTransport):
+    """Wraps a transport, sending a request once more when its connection was closed.
+
+    A protocol error raised before the response headers arrive means the
+    connection was already closed by the other side (see ``http_client``),
+    so the server never saw the request. Errors after the headers, while the
+    body streams, surface outside this transport and are not retried; nor
+    are timeouts or failures to connect. Counted in ``client.retry_count``.
+    """
+
+    RETRIES = 1
+
+    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+        self._inner = inner
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        for attempt in range(self.RETRIES + 1):
+            try:
+                return await self._inner.handle_async_request(request)
+            except httpx.ProtocolError as exc:
+                if attempt == self.RETRIES:
+                    raise
+                host = request.url.host or "unknown"
+                logger.info("%s closed the connection (%s); sending the request again", host, exc)
+                collector = get_metric_collector()
+                if collector is not None:
+                    collector.record("client.retry_count", 1, host=host)
+        raise AssertionError("unreachable")
 
     async def aclose(self) -> None:
         await self._inner.aclose()
