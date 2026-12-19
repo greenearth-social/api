@@ -1058,13 +1058,23 @@ async def update_survey_post_seen(db: AsyncClient, user_did: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-async def record_interaction(db: AsyncClient, interaction: InteractionDocument) -> None:
-    """Append an interaction event as a new auto-ID document.
+async def record_interactions(db: AsyncClient, interactions: list[InteractionDocument]) -> None:
+    """Append interaction events as new auto-ID documents.
 
     Each interaction is its own document in the top-level ``interactions``
     collection so the data is easy to query and export (e.g. to Elasticsearch).
+
+    They are written in batches, one commit for up to ``FIRESTORE_WRITE_BATCH_LIMIT``,
+    rather than one request each: an AppView or a load test can report a
+    hundred at once, and writing them one after another took seconds. A
+    batch is atomic, so a failed commit records none of its interactions.
     """
-    await db.collection(INTERACTIONS_COLLECTION).add(interaction.model_dump())
+    collection = db.collection(INTERACTIONS_COLLECTION)
+    for start in range(0, len(interactions), FIRESTORE_WRITE_BATCH_LIMIT):
+        batch = db.batch()
+        for interaction in interactions[start : start + FIRESTORE_WRITE_BATCH_LIMIT]:
+            batch.set(collection.document(), interaction.model_dump())
+        await batch.commit()
 
 
 # ---------------------------------------------------------------------------

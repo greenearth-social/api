@@ -65,7 +65,7 @@ from ..lib.firestore import (
     get_user,
     merge_feed_snapshot,
     record_discarded_posts,
-    record_interaction,
+    record_interactions,
     record_seen_posts,
     record_user_post_seen,
     stamp_feed_activity,
@@ -1636,6 +1636,8 @@ async def _record_interactions(db, interactions: list[Interaction]) -> None:
     # bucket instead of polluting their real exclusion data.
     seen_by_user: dict[tuple[str, bool], list[str]] = {}
     post_seen_users: set[str] = set()
+    # Written together after the loop: one Firestore commit, not one per item.
+    docs: list[InteractionDocument] = []
 
     # Handles for the PostHog identity properties, memoized so a batch of
     # interactions from one user costs one Firestore read rather than one per
@@ -1708,10 +1710,7 @@ async def _record_interactions(db, interactions: list[Interaction]) -> None:
             heavy_ranker_score=payload.hrs if metadata_matches else None,
             author_did=payload.adid if metadata_matches else None,
         )
-        try:
-            await record_interaction(db, doc)
-        except Exception:
-            logger.exception("Failed to record interaction for user '%s'", payload.did)
+        docs.append(doc)
 
         # Load-test interactions are never sent to PostHog — test traffic must
         # not inflate real analytics.
@@ -1733,11 +1732,29 @@ async def _record_interactions(db, interactions: list[Interaction]) -> None:
                     "Failed to track PostHog interaction '%s' for user '%s'", event, payload.did
                 )
 
-    for (did, load_test), uris in seen_by_user.items():
+    async def _write_interactions() -> None:
+        if not docs:
+            return
+        try:
+            await record_interactions(db, docs)
+        except Exception:
+            logger.exception(
+                "Failed to record %d interaction(s) for %d user(s)",
+                len(docs),
+                len({doc.user_did for doc in docs}),
+            )
+
+    async def _write_seen(did: str, load_test: bool, uris: list[str]) -> None:
         try:
             await record_seen_posts(db, did, uris, load_test=load_test)
         except Exception:
             logger.exception("Failed to record seen posts for user '%s'", did)
+
+    # The writes are independent, and each logs its own failure.
+    await asyncio.gather(
+        _write_interactions(),
+        *(_write_seen(did, lt, uris) for (did, lt), uris in seen_by_user.items()),
+    )
 
     for did in post_seen_users:
         try:

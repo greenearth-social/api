@@ -1240,7 +1240,7 @@ class TestInteractions:
         feed_context = items.json()["items"][0]["feed_context"]
 
         with (
-            patch("app.routers.xrpc.record_interaction", new_callable=AsyncMock),
+            patch("app.routers.xrpc.record_interactions", new_callable=AsyncMock),
             patch("app.routers.xrpc.record_user_post_seen", new_callable=AsyncMock),
             patch("app.routers.xrpc.get_user", new_callable=AsyncMock, return_value=None),
             patch("app.routers.xrpc.get_posthog_client", return_value=MagicMock()),
@@ -1289,7 +1289,7 @@ class TestInteractions:
         assert item["diversification"] is None
 
         with (
-            patch("app.routers.xrpc.record_interaction", new_callable=AsyncMock),
+            patch("app.routers.xrpc.record_interactions", new_callable=AsyncMock),
             patch("app.routers.xrpc.record_user_post_seen", new_callable=AsyncMock),
             patch("app.routers.xrpc.get_user", new_callable=AsyncMock, return_value=None),
             patch("app.routers.xrpc.get_posthog_client", return_value=MagicMock()) as posthog,
