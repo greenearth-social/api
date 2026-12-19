@@ -1,6 +1,7 @@
 """Tests for the XRPC feed generator endpoints."""
 
 import asyncio
+import logging
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, cast
@@ -3781,11 +3782,11 @@ class TestSendInteractions:
             feed_context=_make_token(did="did:plc:u", feed="your-feed", rid="r1"),
         )
         db = MagicMock()
-        with patch("app.routers.xrpc.record_interaction", new_callable=AsyncMock) as rec:
+        with patch("app.routers.xrpc.record_interactions", new_callable=AsyncMock) as rec:
             await _record_interactions(db, [ix])
 
         rec.assert_called_once()
-        doc = rec.call_args[0][1]
+        (doc,) = rec.call_args[0][1]
         assert doc.user_did == "did:plc:u"
         assert doc.feed_name == "your-feed"
         assert doc.request_id == "r1"
@@ -3822,7 +3823,7 @@ class TestSendInteractions:
         )
         posthog = MagicMock()
         with (
-            patch("app.routers.xrpc.record_interaction", new_callable=AsyncMock) as rec,
+            patch("app.routers.xrpc.record_interactions", new_callable=AsyncMock) as rec,
             patch("app.routers.xrpc.get_posthog_client", return_value=posthog),
             patch("app.routers.xrpc.get_user", new_callable=AsyncMock, return_value=None),
         ):
@@ -3830,7 +3831,7 @@ class TestSendInteractions:
 
         rec.assert_awaited_once()
         assert rec.await_args is not None
-        doc = rec.await_args.args[1]
+        (doc,) = rec.await_args.args[1]
         assert doc.heavy_ranker_score == raw_score
         assert doc.author_did == author_did
         posthog.capture.assert_called_once()
@@ -3862,7 +3863,7 @@ class TestSendInteractions:
         )
         posthog = MagicMock()
         with (
-            patch("app.routers.xrpc.record_interaction", new_callable=AsyncMock) as rec,
+            patch("app.routers.xrpc.record_interactions", new_callable=AsyncMock) as rec,
             patch("app.routers.xrpc.get_posthog_client", return_value=posthog),
             patch("app.routers.xrpc.get_user", new_callable=AsyncMock, return_value=None),
         ):
@@ -3870,7 +3871,7 @@ class TestSendInteractions:
 
         rec.assert_awaited_once()
         assert rec.await_args is not None
-        doc = rec.await_args.args[1]
+        (doc,) = rec.await_args.args[1]
         assert doc.user_did == "did:plc:u"
         assert doc.item_uri == item_uri
         assert doc.event == "interactionLike"
@@ -3892,7 +3893,7 @@ class TestSendInteractions:
             feed_context="forged.token",
         )
         db = MagicMock()
-        with patch("app.routers.xrpc.record_interaction", new_callable=AsyncMock) as rec:
+        with patch("app.routers.xrpc.record_interactions", new_callable=AsyncMock) as rec:
             await _record_interactions(db, [ix])
 
         rec.assert_not_called()
@@ -3903,7 +3904,7 @@ class TestSendInteractions:
 
         ix = Interaction(item="at://post/1", event="app.bsky.feed.defs#interactionLike")
         db = MagicMock()
-        with patch("app.routers.xrpc.record_interaction", new_callable=AsyncMock) as rec:
+        with patch("app.routers.xrpc.record_interactions", new_callable=AsyncMock) as rec:
             await _record_interactions(db, [ix])
 
         rec.assert_not_called()
@@ -3921,10 +3922,13 @@ class TestSendInteractions:
             Interaction(item="at://post/3", event=less, feed_context=_make_token()),
         ]
         db = MagicMock()
-        with patch("app.routers.xrpc.record_interaction", new_callable=AsyncMock) as rec:
+        with patch("app.routers.xrpc.record_interactions", new_callable=AsyncMock) as rec:
             await _record_interactions(db, interactions)
 
-        assert rec.call_count == 2
+        # The valid two, in one write.
+        rec.assert_awaited_once()
+        assert rec.await_args is not None
+        assert [doc.item_uri for doc in rec.await_args.args[1]] == ["at://post/1", "at://post/3"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("newly_pinned", [False, True])
@@ -3938,7 +3942,7 @@ class TestSendInteractions:
         ]
         db = MagicMock()
         with (
-            patch("app.routers.xrpc.record_interaction", new_callable=AsyncMock),
+            patch("app.routers.xrpc.record_interactions", new_callable=AsyncMock),
             patch("app.routers.xrpc.record_seen_posts", new_callable=AsyncMock) as seen_rec,
             patch("app.routers.xrpc.record_user_post_seen", return_value=newly_pinned) as classify,
             patch("app.routers.xrpc.record_feed_settings_state") as track,
@@ -3955,6 +3959,79 @@ class TestSendInteractions:
             track.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_interaction_and_seen_post_writes_run_together(self):
+        """A report's writes overlap rather than queueing one after another."""
+        from app.routers.xrpc import Interaction, _record_interactions
+
+        seen = "app.bsky.feed.defs#interactionSeen"
+        interactions = [
+            Interaction(item="at://post/1", event=seen, feed_context=_make_token(did="did:plc:a")),
+            Interaction(item="at://post/2", event=seen, feed_context=_make_token(did="did:plc:b")),
+        ]
+        started: set[str] = set()
+        finished: set[str] = set()
+        all_started = asyncio.Event()
+
+        async def write(name: str) -> None:
+            started.add(name)
+            if len(started) == 3:
+                all_started.set()
+            # Each write finishes only once every write has begun: run one
+            # after another, the first times out (and is logged, not raised).
+            await asyncio.wait_for(all_started.wait(), timeout=1)
+            finished.add(name)
+
+        async def record_interactions(db, docs) -> None:
+            await write("interactions")
+
+        async def record_seen_posts(db, did, uris, *, load_test) -> None:
+            await write(did)
+
+        with (
+            patch("app.routers.xrpc.record_interactions", side_effect=record_interactions),
+            patch("app.routers.xrpc.record_seen_posts", side_effect=record_seen_posts),
+            patch("app.routers.xrpc.record_user_post_seen", new_callable=AsyncMock),
+        ):
+            await _record_interactions(MagicMock(), interactions)
+
+        assert finished == {"interactions", "did:plc:a", "did:plc:b"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failing", ["interactions", "seen_posts"])
+    async def test_a_failed_write_is_logged_and_the_other_still_happens(self, failing, caplog):
+        from app.routers.xrpc import Interaction, _record_interactions
+
+        seen = "app.bsky.feed.defs#interactionSeen"
+        ix = Interaction(item="at://post/1", event=seen, feed_context=_make_token(did="did:plc:u"))
+        failure = RuntimeError("firestore unavailable")
+        with (
+            patch(
+                "app.routers.xrpc.record_interactions",
+                new_callable=AsyncMock,
+                side_effect=failure if failing == "interactions" else None,
+            ) as rec,
+            patch(
+                "app.routers.xrpc.record_seen_posts",
+                new_callable=AsyncMock,
+                side_effect=failure if failing == "seen_posts" else None,
+            ) as seen_rec,
+            patch("app.routers.xrpc.record_user_post_seen", new_callable=AsyncMock) as classify,
+            caplog.at_level(logging.ERROR, logger="app.routers.xrpc"),
+        ):
+            await _record_interactions(MagicMock(), [ix])
+
+        rec.assert_awaited_once()
+        seen_rec.assert_awaited_once()
+        # Later bookkeeping still runs.
+        classify.assert_awaited_once()
+        expected = (
+            "Failed to record 1 interaction(s) for 1 user(s)"
+            if failing == "interactions"
+            else "Failed to record seen posts for user 'did:plc:u'"
+        )
+        assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == [expected]
+
+    @pytest.mark.asyncio
     async def test_non_seen_events_do_not_record_seen_posts(self):
         from app.routers.xrpc import Interaction, _record_interactions
 
@@ -3962,7 +4039,7 @@ class TestSendInteractions:
         ix = Interaction(item="at://post/1", event=like, feed_context=_make_token())
         db = MagicMock()
         with (
-            patch("app.routers.xrpc.record_interaction", new_callable=AsyncMock),
+            patch("app.routers.xrpc.record_interactions", new_callable=AsyncMock),
             patch("app.routers.xrpc.record_seen_posts", new_callable=AsyncMock) as seen_rec,
         ):
             await _record_interactions(db, [ix])
@@ -3985,7 +4062,7 @@ class TestSendInteractions:
         )
         db = MagicMock()
         with (
-            patch("app.routers.xrpc.record_interaction", new_callable=AsyncMock) as rec,
+            patch("app.routers.xrpc.record_interactions", new_callable=AsyncMock) as rec,
             patch("app.routers.xrpc.record_seen_posts", new_callable=AsyncMock) as seen_rec,
             patch("app.routers.xrpc.record_user_post_seen", new_callable=AsyncMock) as classify,
         ):
@@ -4007,7 +4084,7 @@ class TestSendInteractions:
         )
         db = MagicMock()
         with (
-            patch("app.routers.xrpc.record_interaction", new_callable=AsyncMock),
+            patch("app.routers.xrpc.record_interactions", new_callable=AsyncMock),
             patch("app.routers.xrpc.record_seen_posts", new_callable=AsyncMock) as seen_rec,
             patch("app.routers.xrpc.record_user_post_seen", new_callable=AsyncMock),
         ):
@@ -4024,7 +4101,7 @@ class TestSendInteractions:
         ix = Interaction(item="at://post/1", event=like, feed_context=_make_token(lt=True))
         db = MagicMock()
         with (
-            patch("app.routers.xrpc.record_interaction", new_callable=AsyncMock) as rec,
+            patch("app.routers.xrpc.record_interactions", new_callable=AsyncMock) as rec,
             patch("app.routers.xrpc.get_posthog_client", return_value=MagicMock()),
             patch("app.routers.xrpc.track_interaction") as track,
         ):
@@ -4032,7 +4109,7 @@ class TestSendInteractions:
 
         rec.assert_awaited_once()
         assert rec.await_args is not None
-        assert rec.await_args.args[1].load_test is True
+        assert [doc.load_test for doc in rec.await_args.args[1]] == [True]
         track.assert_not_called()
 
     @pytest.mark.asyncio
@@ -4047,7 +4124,7 @@ class TestSendInteractions:
         user = MagicMock()
         user.username = "alice.bsky.app"
         with (
-            patch("app.routers.xrpc.record_interaction", new_callable=AsyncMock),
+            patch("app.routers.xrpc.record_interactions", new_callable=AsyncMock),
             patch("app.routers.xrpc.get_posthog_client", return_value=MagicMock()),
             patch("app.routers.xrpc.get_user", new_callable=AsyncMock, return_value=user),
             patch("app.routers.xrpc.track_interaction") as track,
@@ -4072,7 +4149,7 @@ class TestSendInteractions:
         user = MagicMock()
         user.username = "alice.bsky.app"
         with (
-            patch("app.routers.xrpc.record_interaction", new_callable=AsyncMock),
+            patch("app.routers.xrpc.record_interactions", new_callable=AsyncMock),
             patch("app.routers.xrpc.get_posthog_client", return_value=MagicMock()),
             patch("app.routers.xrpc.get_user", new_callable=AsyncMock, return_value=user) as get_u,
             patch("app.routers.xrpc.track_interaction") as track,
@@ -4092,7 +4169,7 @@ class TestSendInteractions:
         ix = Interaction(item="at://post/1", event=like, feed_context=_make_token())
         db = MagicMock()
         with (
-            patch("app.routers.xrpc.record_interaction", new_callable=AsyncMock),
+            patch("app.routers.xrpc.record_interactions", new_callable=AsyncMock),
             patch("app.routers.xrpc.get_posthog_client", return_value=MagicMock()),
             patch(
                 "app.routers.xrpc.get_user",
@@ -4114,7 +4191,7 @@ class TestSendInteractions:
         ix = Interaction(item="at://post/1", event=like, feed_context=_make_token())
         db = MagicMock()
         with (
-            patch("app.routers.xrpc.record_interaction", new_callable=AsyncMock),
+            patch("app.routers.xrpc.record_interactions", new_callable=AsyncMock),
             patch("app.routers.xrpc.get_posthog_client", return_value=MagicMock()),
             patch("app.routers.xrpc.get_user", new_callable=AsyncMock, return_value=None),
             patch("app.routers.xrpc.track_interaction") as track,
@@ -4134,7 +4211,7 @@ class TestSendInteractions:
         ix = Interaction(item="at://post/1", event=like, feed_context=_make_token(lt=True))
         db = MagicMock()
         with (
-            patch("app.routers.xrpc.record_interaction", new_callable=AsyncMock),
+            patch("app.routers.xrpc.record_interactions", new_callable=AsyncMock),
             patch("app.routers.xrpc.get_posthog_client", return_value=MagicMock()),
             patch("app.routers.xrpc.get_user", new_callable=AsyncMock) as get_u,
             patch("app.routers.xrpc.track_interaction") as track,
@@ -4171,7 +4248,7 @@ class TestSendInteractions:
         ]
         db = MagicMock()
         with (
-            patch("app.routers.xrpc.record_interaction", new_callable=AsyncMock),
+            patch("app.routers.xrpc.record_interactions", new_callable=AsyncMock),
             patch("app.routers.xrpc.record_seen_posts", new_callable=AsyncMock) as seen_rec,
             patch("app.routers.xrpc.record_user_post_seen", new_callable=AsyncMock) as classify,
         ):
@@ -7541,10 +7618,10 @@ async def test_reported_explore_impression_still_records_interaction_and_seen_hi
     state = feed_session
     response = await state.load(8)
     post = response.feed[1]
-    record_interaction = AsyncMock()
+    record_interactions = AsyncMock()
     record_seen_posts = AsyncMock()
     record_user_post_seen = AsyncMock()
-    monkeypatch.setattr(xrpc, "record_interaction", record_interaction)
+    monkeypatch.setattr(xrpc, "record_interactions", record_interactions)
     monkeypatch.setattr(xrpc, "record_seen_posts", record_seen_posts)
     monkeypatch.setattr(xrpc, "record_user_post_seen", record_user_post_seen)
     track_interaction = MagicMock()
@@ -7564,9 +7641,9 @@ async def test_reported_explore_impression_still_records_interaction_and_seen_hi
     )
     await asyncio.gather(*xrpc._background_tasks)
 
-    record_interaction.assert_awaited_once()
-    assert record_interaction.await_args is not None
-    interaction = record_interaction.await_args.args[1]
+    record_interactions.assert_awaited_once()
+    assert record_interactions.await_args is not None
+    (interaction,) = record_interactions.await_args.args[1]
     assert interaction.item_uri == post.post
     assert interaction.user_did == USER_DID
     assert interaction.event == "interactionSeen"
