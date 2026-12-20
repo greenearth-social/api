@@ -30,7 +30,7 @@ for step in \
     check_prerequisites setup_gcp_project create_service_account \
     ensure_frontend_deployer_roles ensure_firestore_database \
     ensure_firestore_api_key_secret ensure_inference_api_key_secret_access \
-    ensure_feed_context_secret ensure_probe_secret ensure_load_test_secret \
+    ensure_feed_context_secret ensure_oauth_session_key_secret ensure_probe_secret ensure_load_test_secret \
     setup_secrets setup_bsky_secret setup_perspective_secret setup_posthog_secret \
     setup_posthog_secret_key_secret \
     check_vpc_connector setup_feed_probe_cloud_scheduler \
@@ -74,6 +74,37 @@ def test_grants_frontend_deployer_firestore_configuration_role():
     script = SETUP_SCRIPT.read_text()
 
     assert '"roles/datastore.indexAdmin"' in script
+    assert "ensure_frontend_deployer_roles" in script
+
+
+def _function_body(script: str, name: str) -> str:
+    start = script.index(f"{name}() {{")
+    return script[start : script.index("\n}\n", start)]
+
+
+def test_oauth_session_key_secret_names_match_the_firebase_function_secrets():
+    body = _function_body(Path(__file__).with_name("gcp_setup.sh").read_text(), "get_oauth_session_key_secret")
+    assert 'echo "OAUTH_SESSION_ENCRYPTION_KEY"' in body
+    assert 'echo "OAUTH_SESSION_ENCRYPTION_KEY_STAGE"' in body
+
+
+def test_oauth_session_key_is_generated_once_and_never_rotated():
+    script = Path(__file__).with_name("gcp_setup.sh").read_text()
+    body = _function_body(script, "ensure_oauth_session_key_secret")
+    assert "openssl rand -hex 32" in body
+    assert "gcloud secrets describe" in body
+    assert "gcloud secrets create" in body
+    assert "versions add" not in body
+    assert "preserving value" in body
+    assert "add-iam-policy-binding" not in body
+
+
+def test_main_ensures_the_oauth_session_key_after_the_feed_context_secret():
+    script = Path(__file__).with_name("gcp_setup.sh").read_text()
+    main_body = script[script.index("\nmain() {") :]
+    assert main_body.index("ensure_feed_context_secret") < main_body.index(
+        "ensure_oauth_session_key_secret"
+    )
 
 
 @pytest.mark.parametrize(
@@ -126,3 +157,40 @@ def test_failed_bucket_grant_stops_setup_without_reporting_success(tmp_path: Pat
         "create_service_account",
         "grant_bucket_access",
     ]
+
+
+@pytest.mark.parametrize("exists", [True, False])
+def test_session_secret_setup_preserves_existing_key(exists):
+    harness = r"""
+    source "$1" --environment stage
+    gcloud() {
+        echo "$*" >&3
+        if [ "$2" = describe ]; then return "$STATUS"; fi
+        [ "$2" = create ] && [ "$(wc -c)" -eq 64 ]
+    }
+    ensure_oauth_session_key_secret 3>&2
+    """
+    result = subprocess.run(["bash", "-c", harness, "test", str(SETUP_SCRIPT)],
+                            env={**os.environ, "STATUS": str(int(not exists))},
+                            capture_output=True, text=True, check=True)
+    assert "describe OAUTH_SESSION_ENCRYPTION_KEY_STAGE" in result.stderr
+    assert ("create OAUTH_SESSION_ENCRYPTION_KEY_STAGE" in result.stderr) == (not exists)
+
+
+def test_session_secret_creation_failure_propagates():
+    harness = r"""
+    source "$1" --environment prod
+    gcloud() {
+        if [ "$2" = describe ]; then return 1; fi
+        if [ "$2" = create ]; then cat >/dev/null; return 17; fi
+        return 99
+    }
+    ensure_oauth_session_key_secret
+    """
+    result = subprocess.run(
+        ["bash", "-c", harness, "test", str(SETUP_SCRIPT)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 17
+    assert "OAuth session encryption key created" not in result.stdout
