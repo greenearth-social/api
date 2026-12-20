@@ -273,3 +273,11 @@ def test_revoke_admin_key(scope_client, key_credentials, key_doc):
     key_doc.is_admin = True
     headers = {"X-API-Key": key_credentials[1]}
     assert scope_client.get("/revoke", headers=headers).json() == "admin:" + key_doc.key_id
+
+
+def test_revoked_key_cannot_reuse_cached_admin_permission(scope_client, key_credentials, key_doc, key_lookup):
+    key_doc.is_admin = True
+    headers = {"X-API-Key": key_credentials[1]}
+    assert scope_client.get("/admin", headers=headers).status_code == 200
+    key_lookup.return_value = key_doc.model_copy(update={"is_active": False})
+    assert scope_client.get("/revoke", headers=headers).status_code == 401

@@ -56,7 +56,7 @@ def uid_from_credentials(authorization: HTTPAuthorizationCredentials | None) -> 
     ------
     HTTPException 401
         When the header is missing, the token is invalid/expired, or the
-        token's ``uid`` does not start with ``did:plc:``.
+        token's ``uid`` is not a supported full DID.
     """
     if authorization is None:
         raise HTTPException(
