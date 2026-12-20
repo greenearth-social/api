@@ -99,7 +99,10 @@ async def verify_admin_or_user(
     their own DID" since this dependency cannot see the request body.
     """
     if api_key is not None:
-        doc = await _authenticate(request, api_key)
+        # Revocation takes effect outside this service. Do not rely on a cached admin bit.
+        doc = await authenticate_api_key(request.app.state.firestore, api_key, require_fresh=True)
+        if doc is None:
+            raise HTTPException(status_code=401, detail="Invalid or missing API key")
         if not doc.is_admin:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,

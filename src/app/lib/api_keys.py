@@ -380,7 +380,9 @@ def reset_api_key_state() -> None:
     _usage_meter.reset()
 
 
-async def authenticate_api_key(db: AsyncClient, full_key: str | None) -> ApiKeyDocument | None:
+async def authenticate_api_key(
+    db: AsyncClient, full_key: str | None, *, require_fresh: bool = False
+) -> ApiKeyDocument | None:
     """Validate a full API key string. Returns the document if valid, None otherwise.
 
     The key document comes from the in-process cache when it was read within
@@ -395,7 +397,7 @@ async def authenticate_api_key(db: AsyncClient, full_key: str | None) -> ApiKeyD
 
     started = time.perf_counter()
     source = "cached"
-    doc = _key_doc_cache.get(key_id)
+    doc = None if require_fresh else _key_doc_cache.get(key_id)
     if doc is None:
         source = "fetched"
         doc = await get_api_key_doc(db, key_id)
