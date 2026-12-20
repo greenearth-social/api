@@ -179,6 +179,8 @@ def seeded_db(interactions=2):
     db.docs[("users", KEY, "seen_posts", "2026-01-01")] = {"x": 1}
     db.docs[("users", KEY, "feed_snapshots", "s1")] = {"x": 1}
     db.docs[("followed_users_cache", KEY)] = {"x": 1}
+    db.docs[("feedback", "a")] = {"uid": DID}
+    db.docs[("feedback", "b")] = {"uid": OTHER}
     db.docs[("feed_cache", "c1")] = {"user_did": DID}
     db.docs[("feed_cache", "c2")] = {"user_did": OTHER}
     db.docs[(USER_HISTORY_CACHE_COLLECTION, _user_history_cache_key(DID))] = {"x": 1}
@@ -229,6 +231,8 @@ def test_execute_deletes_only_the_target_users_data():
     assert asyncio.run(run(args(execute=True), db, auth, revoker_returning("no_session"))) == 0
     assert not [p for p in db.docs if p[:2] == ("users", KEY)]
     assert ("followed_users_cache", KEY) not in db.docs
+    assert ("feedback", "a") not in db.docs
+    assert ("feedback", "b") in db.docs
     assert ("feed_cache", "c1") not in db.docs
     assert not [p for p in db.docs if p[0] == "interactions" and db.docs[p]["user_did"] == DID]
     assert (USER_HISTORY_CACHE_COLLECTION, _user_history_cache_key(DID)) not in db.docs
@@ -251,7 +255,7 @@ def test_execute_is_idempotent(capsys):
 def test_large_interaction_sets_are_deleted_in_batches_of_500():
     db, auth = seeded_db(interactions=1203), FakeAuth()
     asyncio.run(run(args(execute=True), db, auth, revoker_returning("no_session")))
-    assert db.commits == [500, 500, 203, 1]
+    assert db.commits == [500, 500, 203, 1, 1]
     assert not [p for p in db.docs if p[0] == "interactions" and db.docs[p]["user_did"] == DID]
 
 
@@ -570,3 +574,87 @@ def test_target_line_names_the_revoke_url_but_never_the_key():
 def test_target_line_marks_an_unset_revoke_url(monkeypatch):
     monkeypatch.delenv("GE_API_URL")
     assert "revoke=(unset)" in target_line()
+
+
+def test_pending_without_active_blocks_skip_and_false_success():
+    db = seeded_db()
+    db.docs[("oauth_pending", "lost")] = {"did": DID}
+    for flags in [("--execute", "--skip-oauth-revocation"), ("--execute",)]:
+        assert asyncio.run(run(run_args(*flags), db, FakeAuth(), revoker_returning("no_session"))) == 1
+        assert ("users", KEY) in db.docs
+
+
+def test_revoke_checks_response_identity():
+    t, _ = _transport(200, {"did": OTHER, "outcome": "revoked"})
+    out = asyncio.run(revoke_via_api(DID, client=httpx.AsyncClient(transport=t)))
+    assert out.outcome == "failed"
+
+
+def test_cli_rejects_mixed_destinations(monkeypatch):
+    for name in (*_FIRESTORE_ENV_VARS, "FIREBASE_AUTH_EMULATOR_HOST", "GOOGLE_CLOUD_PROJECT", "PROJECT_ID"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("GE_FIRESTORE_EMULATOR_HOST", raising=False)
+    with pytest.raises(ValueError, match="emulator"):
+        delete_user.configure_target(run_args("--execute"))
+    monkeypatch.setenv("GE_API_URL", "http://localhost:8000")
+    with pytest.raises(ValueError, match="GE_API_URL"):
+        delete_user.configure_target(run_args("--environment", "prod"))
+    monkeypatch.delenv("GE_API_URL")
+    with pytest.raises(ValueError, match="shares Firebase"):
+        delete_user.configure_target(run_args("--environment", "stage", "--execute"))
+
+
+@pytest.mark.asyncio
+async def test_revoke_only_never_initializes_deletion_clients(monkeypatch):
+    revoke = revoker_returning("revoked")
+    monkeypatch.setattr(delete_user, "revoke_via_api", revoke)
+    assert await delete_user.operate(run_args("--revoke-only")) == 0
+    assert revoke.calls == [DID]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not os.getenv("OAUTH_TEST_EMULATOR"), reason="isolated Firestore emulator required")
+async def test_deletion_resume_with_emulator(monkeypatch):
+    import uuid
+    from unittest.mock import AsyncMock
+    from google.cloud.firestore import AsyncClient
+
+    host = os.environ["OAUTH_TEST_EMULATOR"]
+    assert host.startswith("127.0.0.1:")
+    monkeypatch.setenv("FIRESTORE_EMULATOR_HOST", host)
+    db = AsyncClient(project="demo-delete-519")
+    did = "did:plc:" + uuid.uuid4().hex
+    user = db.collection("users").document(did[8:])
+    await user.set({"user_did": did})
+    await user.collection("seen_posts").document("x").set({"test": True})
+    await db.collection("feedback").document(did).set({"uid": did})
+    marker = db.collection("account_deletions").document(did)
+    auth = FakeAuth([did])
+    ph = AsyncMock(project="test")
+    ph.person.return_value = "p"
+    ph.status.return_value = "unknown"
+    revoke = AsyncMock(return_value=RevokeResult("failed"))
+    execute = run_args("--execute", did=did)
+    resume = run_args("--resume", did=did)
+    monkeypatch.setenv("GE_ADMIN_API_KEY", "fake")
+
+    assert await delete_user.orchestrate(execute, db, auth, ph, revoke=revoke) == 1
+    assert (await marker.get()).get("paused")
+    assert (await user.get()).exists
+    assert auth.deleted == []
+    ph.submit.assert_not_called()
+    revoke.return_value = RevokeResult("no_session")
+    assert await delete_user.orchestrate(resume, db, auth, ph, revoke=revoke) == 2
+    assert auth.deleted == [did]
+    assert not (await user.get()).exists
+    assert not (await db.collection("feedback").document(did).get()).exists
+    assert (await marker.get()).get("phase") == "queued"
+    ph.person.return_value = None
+    ph.status.return_value = "completed"
+    ph.has_events.return_value = False
+    assert await delete_user.orchestrate(resume, db, auth, ph, revoke=revoke) == 0
+    state = (await marker.get()).to_dict()
+    assert state["paused"] is False and set(state) == {"phase", "paused", "cutoff"}
+    assert await delete_user.orchestrate(resume, db, auth, ph, revoke=revoke) == 0
+    ph.submit.assert_awaited_once()
+    assert auth.deleted == [did]

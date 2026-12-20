@@ -19,6 +19,7 @@ from ..documents import (
     ModelScoreMeta,
     PipelineItemMeta,
     PoliticsAdjustmentMeta,
+    UserDocument,
 )
 from ..lib.firestore import StaleFeedPreviewError
 from ..main import app
@@ -29,7 +30,14 @@ from ..main import app
 
 
 @pytest.fixture
-def client() -> Generator[TestClient]:
+def block_statuses(monkeypatch):
+    lookup = AsyncMock(side_effect=lambda _viewer, authors: dict.fromkeys(authors, "clear"))
+    monkeypatch.setattr("app.routers.feed_transparency.get_author_block_statuses", lookup)
+    return lookup
+
+
+@pytest.fixture
+def client(block_statuses) -> Generator[TestClient]:
     """Client with Firebase auth bypassed and Firestore mocked on app state."""
     from ..lib.firebase_auth import verify_firebase_auth
 
@@ -39,6 +47,23 @@ def client() -> Generator[TestClient]:
     client = TestClient(app)
     yield client
     app.dependency_overrides.pop(verify_firebase_auth, None)
+
+
+def test_settings_visit_is_authenticated_and_only_tracks_the_first_visit(client):
+    with (
+        patch(
+            "app.routers.feed_transparency.mark_settings_visited", side_effect=[True, False]
+        ) as mark,
+        patch("app.routers.feed_transparency.record_feed_settings_state") as track,
+    ):
+        for _ in range(2):
+            response = client.post("/api/feeds/settings-visit")
+            assert response.status_code == 204
+            assert response.content == b""
+
+    assert mark.await_count == 2
+    mark.assert_awaited_with(app.state.firestore, "did:plc:test-user")
+    track.assert_awaited_once_with(app.state.firestore, "did:plc:test-user")
 
 
 # ---------------------------------------------------------------------------
@@ -468,13 +493,14 @@ def test_list_feeds_preserves_fully_overlapping_middle_snapshot(mock_query, clie
 
 
 @patch("app.routers.feed_transparency.generate_feed_preview", new_callable=AsyncMock)
-def test_create_feed_preview_accepts_unsaved_preferences(mock_generate, client):
+@pytest.mark.parametrize("purpose", [0.0, 0.65, 1.0])
+def test_create_feed_preview_accepts_unsaved_preferences(mock_generate, purpose, client):
     snapshot = _snapshot_doc(request_id="preview-1")
     mock_generate.return_value = snapshot
 
     response = client.post(
         "/api/feeds/your-feed/preview",
-        json={"freshness": 2, "purpose": 0.65},
+        json={"freshness": 2, "purpose": purpose},
     )
 
     assert response.status_code == 200
@@ -483,14 +509,15 @@ def test_create_feed_preview_accepts_unsaved_preferences(mock_generate, client):
     assert mock_generate.await_args.args[1:3] == ("did:plc:test-user", "your-feed")
     patch_doc = mock_generate.await_args.args[3]
     assert patch_doc.freshness == 2
-    assert patch_doc.purpose == 0.65
+    assert patch_doc.purpose == purpose
 
 
 @pytest.mark.parametrize(
     "source_weights",
     [
-        {"following": 1, "network_likes": 0, "authors_topics": 0, "popular": 0},
-        {"following": 0, "network_likes": 1, "authors_topics": 0, "popular": 0},
+        {"following": 1, "network_likes": 0, "authors_topics": 0, "popular": 0, "llm": 0},
+        {"following": 0, "network_likes": 1, "authors_topics": 0, "popular": 0, "llm": 0},
+        {"following": 0, "network_likes": 0, "authors_topics": 0, "popular": 0, "llm": 1},
     ],
 )
 @patch("app.routers.feed_transparency.generate_feed_preview", new_callable=AsyncMock)
@@ -535,7 +562,8 @@ def test_create_feed_preview_validates_feed_controls(client, feed_name, body, ex
 
 
 @patch("app.routers.feed_transparency.hydrate_posts", new_callable=AsyncMock)
-def test_get_feed_preview_reads_owned_preview_cache(mock_hydrate, client):
+@pytest.mark.parametrize("cache_mode", ["preview", "accepted"])
+def test_get_feed_preview_reads_owned_preview_cache(mock_hydrate, client, cache_mode):
     snapshot = _snapshot_doc(request_id="preview-1")
     cache = MagicMock()
     cache.retrieve_document = AsyncMock(
@@ -548,7 +576,7 @@ def test_get_feed_preview_reads_owned_preview_cache(mock_hydrate, client):
             generated_at=snapshot.generated_at,
             api_release_sha=snapshot.api_release_sha,
             expires_at=datetime.now(UTC) + timedelta(minutes=10),
-            mode="preview",
+            mode=cache_mode,
         )
     )
     app.state.feed_cache = cache
@@ -566,6 +594,7 @@ def test_get_feed_preview_reads_owned_preview_cache(mock_hydrate, client):
     response = client.get("/api/feeds/previews/preview-1")
 
     assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "private, no-store"
     assert response.json()["items"][0]["content"] == "Preview post"
 
 
@@ -628,6 +657,86 @@ def test_get_feed_preview_preserves_ranked_items_when_hydration_is_unavailable(
     assert data["generator_diagnostics"][0]["name"] == "followed_users"
 
 
+@patch("app.routers.feed_transparency.hydrate_posts", new_callable=AsyncMock)
+def test_preview_omits_blocked_and_unverified_partial_cards(mock_hydrate, client, block_statuses):
+    uris = [
+        "at://did:plc:blocked/app.bsky.feed.post/one",
+        "at://did:plc:unknown/app.bsky.feed.post/two",
+        "at://clear.test/app.bsky.feed.post/three",
+    ]
+    app.state.feed_cache = MagicMock(
+        retrieve_document=AsyncMock(
+            return_value=FeedCacheDocument(
+                items=uris,
+                items_meta=[PipelineItemMeta(at_uri=uris[2], author_did="did:plc:clear", rank=3)],
+                user_did="did:plc:test-user",
+                feed_name="your-feed",
+                generated_at=datetime.now(UTC),
+                expires_at=datetime.now(UTC) + timedelta(minutes=10),
+                mode="preview",
+            )
+        )
+    )
+    block_statuses.side_effect = None
+    block_statuses.return_value = {"did:plc:blocked": "blocked", "did:plc:clear": "clear"}
+    mock_hydrate.return_value = {}
+
+    response = client.get("/api/feeds/previews/preview-partial")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["stored_item_count"] == 3
+    assert data["blocked_item_count"] == 1
+    assert data["block_check_unavailable_count"] == 1
+    assert data["partial_item_count"] == 1
+    assert [(item["at_uri"], item["rank"]) for item in data["items"]] == [(uris[2], 3)]
+    mock_hydrate.assert_awaited_once_with(app.state.firestore, [uris[2]])
+    block_statuses.assert_awaited_once_with(
+        "did:plc:test-user", ["did:plc:blocked", "did:plc:unknown", "did:plc:clear"]
+    )
+
+    block_statuses.return_value = {}
+    response = client.get("/api/feeds/previews/preview-partial")
+    assert response.status_code == 200
+    assert response.json()["items"] == []
+    assert response.json()["block_check_unavailable_count"] == 3
+
+
+@patch("app.routers.feed_transparency.get_feed_snapshot", new_callable=AsyncMock)
+@patch("app.lib.post_hydration.get_cached_hydrated_posts", new_callable=AsyncMock)
+def test_detail_rechecks_blocks_for_each_viewer_on_cache_hits(
+    mock_cached, mock_snapshot, client, block_statuses
+):
+    from ..lib.firebase_auth import verify_firebase_auth
+
+    author = "did:plc:author"
+    snapshot = _snapshot_doc()
+    uri = snapshot.items[0]
+    mock_snapshot.return_value = snapshot
+    mock_cached.return_value = (_hydrated(uri), [])
+    block_statuses.side_effect = [
+        {author: "clear"},
+        {author: "blocked"},
+        {author: "clear"},
+        {author: "clear"},
+    ]
+
+    assert len(client.get("/api/feeds/req-abc").json()["items"]) == 1
+    response = client.get("/api/feeds/req-abc")
+    assert response.json()["items"] == []
+    assert response.json()["blocked_item_count"] == 1
+    with patch.dict(app.dependency_overrides, {verify_firebase_auth: lambda: "other-viewer"}):
+        assert len(client.get("/api/feeds/req-abc").json()["items"]) == 1
+    assert len(client.get("/api/feeds/req-abc").json()["items"]) == 1
+    assert mock_cached.await_count == 3
+    assert [call.args[0] for call in block_statuses.await_args_list] == [
+        "did:plc:test-user",
+        "did:plc:test-user",
+        "did:plc:other-viewer",
+        "did:plc:test-user",
+    ]
+
+
 def test_get_feed_preview_hides_wrong_owner(client):
     cache = MagicMock()
     cache.retrieve_document = AsyncMock(
@@ -645,6 +754,53 @@ def test_get_feed_preview_hides_wrong_owner(client):
     response = client.get("/api/feeds/previews/private-preview")
 
     assert response.status_code == 404
+
+
+def test_get_feed_preview_hides_slate_api_previews(client):
+    """A partner's preview for the same user is not readable through our Settings API."""
+    cache = MagicMock()
+    cache.retrieve_document = AsyncMock(
+        return_value=FeedCacheDocument(
+            items=["at://partner/1"],
+            user_did="did:plc:test-user",
+            feed_name="your-feed",
+            generated_at=datetime.now(UTC),
+            expires_at=datetime.now(UTC) + timedelta(minutes=10),
+            mode="preview",
+            api_key_id="partnerkey",
+        )
+    )
+    app.state.feed_cache = cache
+
+    response = client.get("/api/feeds/previews/partner-preview")
+
+    assert response.status_code == 404
+
+
+@patch("app.routers.feed_transparency.accept_feed_preview", new_callable=AsyncMock)
+def test_accept_preview_rejects_slate_api_previews(mock_accept, client):
+    app.state.feed_cache = MagicMock(
+        retrieve_document=AsyncMock(
+            return_value=FeedCacheDocument(
+                items=["at://partner/1"],
+                user_did="did:plc:test-user",
+                feed_name="your-feed",
+                generated_at=datetime.now(UTC),
+                expires_at=datetime.now(UTC) + timedelta(minutes=5),
+                mode="preview",
+                api_key_id="partnerkey",
+                preference_patch=FeedPreferencesDocument(freshness=2),
+            )
+        )
+    )
+
+    response = client.post(
+        "/api/feeds/your-feed/previews/partner-preview/accept",
+        json={"preferences": {"freshness": 2}, "displayed_item_uris": ["at://partner/1"]},
+    )
+
+    assert response.status_code == 404
+    mock_accept.assert_not_awaited()
 
 
 def test_get_feed_preview_hides_served_cache_entries(client):
@@ -868,12 +1024,12 @@ def test_saved_preview_acceptance_mysky_and_waist_share_one_organic_slate(client
 
     with (
         patch(
-            "app.routers.feed_transparency.patch_user_feed_preferences",
+            "app.lib.user_preferences.patch_user_feed_preferences",
             new_callable=AsyncMock,
             return_value=preferences,
         ),
         patch(
-            "app.routers.feed_transparency.delete_most_recent_seen_bucket",
+            "app.lib.user_preferences.delete_most_recent_seen_bucket",
             new_callable=AsyncMock,
         ),
         patch(
@@ -1003,6 +1159,7 @@ def test_get_feed_detail_returns_merged_data(mock_get_snapshot, mock_hydrate, cl
             "media": {
                 "image_urls": [],
                 "video_url": None,
+                "video_thumbnail_url": None,
                 "link_card_url": None,
                 "link_card_title": None,
                 "link_card_description": None,
@@ -1036,6 +1193,37 @@ def test_get_feed_detail_returns_merged_data(mock_get_snapshot, mock_hydrate, cl
     assert item["model_scores"][0]["score"] == 0.92
     assert item["politics_adjustment"] is None
     assert item["diversification"]["relevance"] == 0.95
+    assert item["media"]["video_thumbnail_url"] is None
+
+
+@patch("app.routers.feed_transparency.hydrate_posts")
+@patch("app.routers.feed_transparency.get_feed_snapshot")
+def test_get_feed_detail_returns_video_thumbnail_url(mock_get_snapshot, mock_hydrate, client):
+    uri = "at://did:plc:author/app.bsky.feed.post/post1"
+    mock_get_snapshot.return_value = _snapshot_doc()
+    mock_hydrate.return_value = {
+        uri: {
+            "author": {"handle": "alice.bsky.social", "display_name": None, "avatar_url": None},
+            "content": "a video",
+            "created_at": None,
+            "media": {
+                "image_urls": [],
+                "video_url": "https://video.bsky.app/hls/playlist.m3u8",
+                "video_thumbnail_url": "https://video.bsky.app/hls/thumbnail.jpg",
+                "link_card_url": None,
+                "link_card_title": None,
+                "link_card_description": None,
+                "labels": ["video"],
+            },
+            "engagement": {"reply_count": 0, "repost_count": 0, "like_count": 0},
+        }
+    }
+
+    response = client.get("/api/feeds/req-abc")
+    assert response.status_code == 200
+    media = response.json()["items"][0]["media"]
+    assert media["video_url"] == "https://video.bsky.app/hls/playlist.m3u8"
+    assert media["video_thumbnail_url"] == "https://video.bsky.app/hls/thumbnail.jpg"
 
 
 @pytest.mark.parametrize("partial_preview", [False, True])
@@ -1124,6 +1312,7 @@ def test_get_feed_detail_uses_snake_case_keys(mock_get_snapshot, mock_hydrate, c
             "media": {
                 "image_urls": [],
                 "video_url": None,
+                "video_thumbnail_url": None,
                 "link_card_url": None,
                 "link_card_title": None,
                 "link_card_description": None,
@@ -1174,6 +1363,7 @@ def test_get_feed_detail_diversification_null_when_absent(mock_get_snapshot, moc
             "media": {
                 "image_urls": [],
                 "video_url": None,
+                "video_thumbnail_url": None,
                 "link_card_url": None,
                 "link_card_title": None,
                 "link_card_description": None,
@@ -1224,6 +1414,7 @@ def test_get_feed_detail_multiple_items(mock_get_snapshot, mock_hydrate, client)
             "media": {
                 "image_urls": [],
                 "video_url": None,
+                "video_thumbnail_url": None,
                 "link_card_url": None,
                 "link_card_title": None,
                 "link_card_description": None,
@@ -1238,6 +1429,7 @@ def test_get_feed_detail_multiple_items(mock_get_snapshot, mock_hydrate, client)
             "media": {
                 "image_urls": [],
                 "video_url": None,
+                "video_thumbnail_url": None,
                 "link_card_url": None,
                 "link_card_title": None,
                 "link_card_description": None,
@@ -1261,7 +1453,7 @@ def test_get_feed_detail_multiple_items(mock_get_snapshot, mock_hydrate, client)
 # ---------------------------------------------------------------------------
 
 
-@patch("app.routers.feed_transparency.get_user")
+@patch("app.lib.user_preferences.get_user")
 def test_get_preferences_returns_default_for_new_user(mock_get_user, client):
     from ..documents import UserDocument
 
@@ -1281,17 +1473,26 @@ def test_get_preferences_returns_default_for_new_user(mock_get_user, client):
                     "network_likes": 0.2,
                     "authors_topics": 0.25,
                     "popular": 0.25,
+                    "llm": 0.0,
                 },
                 "freshness": 5,
-                "politics": 1.0,
+                "politics": 0.5,
                 "purpose": 0.5,
+                "author_penalty": 0.7,
+                "topic_penalty": 0.7,
             },
-            "best-of-friends": {"freshness": 5, "purpose": 0.5, "politics": 1.0},
+            "best-of-friends": {
+                "freshness": 5,
+                "purpose": 0.5,
+                "politics": 0.5,
+                "author_penalty": 0.7,
+                "topic_penalty": 0.7,
+            },
         }
     }
 
 
-@patch("app.routers.feed_transparency.get_user")
+@patch("app.lib.user_preferences.get_user")
 def test_get_preferences_returns_stored_value(mock_get_user, client):
     from ..documents import UserDocument
 
@@ -1314,28 +1515,55 @@ def test_get_preferences_returns_stored_value(mock_get_user, client):
                 "network_likes": 0.0,
                 "authors_topics": 0.0,
                 "popular": 0.0,
+                "llm": 0.0,
             },
             "freshness": 3,
             "politics": 1.25,
             "purpose": 0.65,
+            "author_penalty": 0.7,
+            "topic_penalty": 0.7,
         },
-        "best-of-friends": {"freshness": 3, "purpose": 0.65, "politics": 1.25},
+        "best-of-friends": {
+            "freshness": 3,
+            "purpose": 0.65,
+            "politics": 1.25,
+            "author_penalty": 0.7,
+            "topic_penalty": 0.7,
+        },
     }
 
 
-@patch("app.routers.feed_transparency.delete_most_recent_seen_bucket")
-@patch("app.routers.feed_transparency.patch_user_feed_preferences")
-def test_patch_preferences_updates_only_selected_feed(mock_patch_prefs, mock_delete_seen, client):
-    from ..documents import FeedPreferencesDocument
-
+@patch("app.lib.user_preferences.delete_most_recent_seen_bucket")
+@patch("app.lib.user_preferences.patch_user_feed_preferences")
+@pytest.mark.parametrize("presumed_pinned", [False, True])
+def test_patch_preferences_updates_only_selected_feed(
+    mock_patch_prefs, mock_delete_seen, client, presumed_pinned
+):
     mock_patch_prefs.return_value = FeedPreferencesDocument(
         freshness=4,
         purpose=0.65,
     )
-    response = client.patch(
-        "/api/feeds/preferences/best-of-friends",
-        json={"freshness": 4},
-    )
+    analytics = MagicMock()
+
+    async def read_saved_user(_db, user_did):
+        mock_patch_prefs.assert_awaited_once()
+        return UserDocument(
+            user_did=user_did,
+            presumed_pinned=presumed_pinned,
+            feed_preferences={"best-of-friends": mock_patch_prefs.return_value},
+        )
+
+    with (
+        patch("app.lib.feed_settings_analytics.get_user", side_effect=read_saved_user),
+        patch("app.lib.feed_settings_analytics.get_posthog_client", return_value=analytics),
+    ):
+        response = client.patch("/api/feeds/preferences/best-of-friends", json={"freshness": 4})
+
+    if presumed_pinned:
+        assert analytics.capture.call_args.kwargs["properties"]["has_saved_settings"] is True
+    else:
+        analytics.capture.assert_not_called()
+
     assert response.status_code == 200
     assert response.json() == {"freshness": 4, "purpose": 0.65}
     args = mock_patch_prefs.await_args.args
@@ -1344,8 +1572,8 @@ def test_patch_preferences_updates_only_selected_feed(mock_patch_prefs, mock_del
     mock_delete_seen.assert_awaited_once()
 
 
-@patch("app.routers.feed_transparency.delete_most_recent_seen_bucket")
-@patch("app.routers.feed_transparency.patch_user_feed_preferences")
+@patch("app.lib.user_preferences.delete_most_recent_seen_bucket")
+@patch("app.lib.user_preferences.patch_user_feed_preferences")
 @pytest.mark.parametrize("politics", [0.0, 2.0])
 def test_patch_preferences_updates_politics_for_your_feed(
     mock_patch_prefs, mock_delete_seen, politics, client
@@ -1365,11 +1593,54 @@ def test_patch_preferences_updates_politics_for_your_feed(
     mock_delete_seen.assert_awaited_once_with(app.state.firestore, "did:plc:test-user")
 
 
-@patch("app.routers.feed_transparency.patch_user_feed_preferences")
-@pytest.mark.parametrize("politics", [-0.01, 2.01])
-def test_patch_preferences_rejects_out_of_range_politics(
-    mock_patch_prefs, politics, client
+@patch("app.lib.user_preferences.delete_most_recent_seen_bucket")
+@patch("app.lib.user_preferences.patch_user_feed_preferences")
+@pytest.mark.parametrize("feed_name", ["your-feed", "best-of-friends"])
+@pytest.mark.parametrize("field", ["author_penalty", "topic_penalty"])
+@pytest.mark.parametrize("value", [0.0, 1.0])
+def test_patch_preferences_accepts_penalty_boundaries(
+    mock_patch_prefs, mock_delete_seen, feed_name, field, value, client
 ):
+    mock_patch_prefs.return_value = FeedPreferencesDocument.model_validate({field: value})
+
+    response = client.patch(
+        f"/api/feeds/preferences/{feed_name}",
+        json={field: value},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {field: value}
+    args = mock_patch_prefs.await_args.args
+    assert args[1:3] == ("did:plc:test-user", feed_name)
+    assert args[3].model_dump(exclude_none=True) == {field: value}
+    mock_delete_seen.assert_awaited_once_with(app.state.firestore, "did:plc:test-user")
+
+
+@patch("app.lib.user_preferences.delete_most_recent_seen_bucket")
+@patch("app.lib.user_preferences.patch_user_feed_preferences")
+@pytest.mark.parametrize("feed_name", ["your-feed", "best-of-friends"])
+@pytest.mark.parametrize("purpose", [0.0, 1.0])
+def test_patch_preferences_accepts_pure_purpose(
+    mock_patch_prefs, mock_delete_seen, feed_name, purpose, client
+):
+    mock_patch_prefs.return_value = FeedPreferencesDocument(purpose=purpose)
+
+    response = client.patch(
+        f"/api/feeds/preferences/{feed_name}",
+        json={"purpose": purpose},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"purpose": purpose}
+    args = mock_patch_prefs.await_args.args
+    assert args[1:3] == ("did:plc:test-user", feed_name)
+    assert args[3].model_dump(exclude_none=True) == {"purpose": purpose}
+    mock_delete_seen.assert_awaited_once_with(app.state.firestore, "did:plc:test-user")
+
+
+@patch("app.lib.user_preferences.patch_user_feed_preferences")
+@pytest.mark.parametrize("politics", [-0.01, 2.01])
+def test_patch_preferences_rejects_out_of_range_politics(mock_patch_prefs, politics, client):
     response = client.patch(
         "/api/feeds/preferences/your-feed",
         json={"politics": politics},
@@ -1379,8 +1650,20 @@ def test_patch_preferences_rejects_out_of_range_politics(
     mock_patch_prefs.assert_not_awaited()
 
 
-@patch("app.routers.feed_transparency.delete_most_recent_seen_bucket")
-@patch("app.routers.feed_transparency.patch_user_feed_preferences")
+@patch("app.lib.user_preferences.patch_user_feed_preferences")
+@pytest.mark.parametrize("purpose", [-0.01, 1.01])
+def test_patch_preferences_rejects_out_of_range_purpose(mock_patch_prefs, purpose, client):
+    response = client.patch(
+        "/api/feeds/preferences/your-feed",
+        json={"purpose": purpose},
+    )
+
+    assert response.status_code == 422
+    mock_patch_prefs.assert_not_awaited()
+
+
+@patch("app.lib.user_preferences.delete_most_recent_seen_bucket")
+@patch("app.lib.user_preferences.patch_user_feed_preferences")
 def test_patch_preferences_succeeds_when_seen_cleanup_fails(
     mock_patch_prefs, mock_delete_seen, client
 ):
@@ -1397,7 +1680,7 @@ def test_patch_preferences_succeeds_when_seen_cleanup_fails(
     mock_delete_seen.assert_awaited_once()
 
 
-@patch("app.routers.feed_transparency.patch_user_feed_preferences")
+@patch("app.lib.user_preferences.patch_user_feed_preferences")
 def test_patch_preferences_rejects_out_of_range(mock_patch_prefs, client):
     response = client.patch(
         "/api/feeds/preferences/random",
@@ -1420,10 +1703,17 @@ def test_patch_preferences_rejects_out_of_range(mock_patch_prefs, client):
         {"following": 0.0, "network_likes": 1.0, "authors_topics": 0.0, "popular": 0.0},
         {"following": 0.0, "network_likes": 0.0, "authors_topics": 1.0, "popular": 0.0},
         {"following": 0.0, "network_likes": 0.0, "authors_topics": 0.0, "popular": 1.0},
+        {
+            "following": 0.0,
+            "network_likes": 0.0,
+            "authors_topics": 0.0,
+            "popular": 0.0,
+            "llm": 1.0,
+        },
     ],
 )
-@patch("app.routers.feed_transparency.delete_most_recent_seen_bucket")
-@patch("app.routers.feed_transparency.patch_user_feed_preferences")
+@patch("app.lib.user_preferences.delete_most_recent_seen_bucket")
+@patch("app.lib.user_preferences.patch_user_feed_preferences")
 def test_patch_preferences_accepts_atomic_source_weights(
     mock_patch_prefs, mock_delete_seen, weight_values, client
 ):
@@ -1451,7 +1741,7 @@ def test_patch_preferences_accepts_atomic_source_weights(
         {"following": 0.0, "authors_topics": 1.1, "popular": -0.1},
     ],
 )
-@patch("app.routers.feed_transparency.patch_user_feed_preferences")
+@patch("app.lib.user_preferences.patch_user_feed_preferences")
 def test_patch_preferences_rejects_invalid_source_weights(mock_patch_prefs, weights, client):
     response = client.patch(
         "/api/feeds/preferences/your-feed",
@@ -1461,7 +1751,7 @@ def test_patch_preferences_rejects_invalid_source_weights(mock_patch_prefs, weig
     mock_patch_prefs.assert_not_awaited()
 
 
-@patch("app.routers.feed_transparency.patch_user_feed_preferences")
+@patch("app.lib.user_preferences.patch_user_feed_preferences")
 def test_patch_preferences_rejects_unsupported_control(mock_patch_prefs, client):
     response = client.patch(
         "/api/feeds/preferences/random",
@@ -1472,7 +1762,7 @@ def test_patch_preferences_rejects_unsupported_control(mock_patch_prefs, client)
 
 
 @pytest.mark.parametrize("body", [{}, {"freshness": None}, {"socialRadius": 3}])
-@patch("app.routers.feed_transparency.patch_user_feed_preferences")
+@patch("app.lib.user_preferences.patch_user_feed_preferences")
 def test_patch_preferences_rejects_invalid_body(mock_patch_prefs, body, client):
     response = client.patch(
         "/api/feeds/preferences/your-feed",
@@ -1523,6 +1813,7 @@ def _hydrated(uri: str, handle: str = "alice.bsky.social") -> dict:
             "media": {
                 "image_urls": [],
                 "video_url": None,
+                "video_thumbnail_url": None,
                 "link_card_url": None,
                 "link_card_title": None,
                 "link_card_description": None,
@@ -1686,6 +1977,36 @@ def test_get_feed_detail_returns_all_when_no_newer_snapshots(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("has_hydration", [True, False])
+def test_transparency_preserves_imputed_blend_contributions(has_hydration):
+    from .feed_transparency import _build_items
+
+    uri = "at://did:plc:author/app.bsky.feed.post/post1"
+    snapshot = _snapshot_doc(items_meta=[PipelineItemMeta(
+        at_uri=uri,
+        rank_score=0.4,
+        model_scores=[
+            ModelScoreMeta(name="heavy_ranker", weight=1.0, score=0.6, raw_score=None),
+            ModelScoreMeta(name="perspective", weight=1.0, score=0.2, raw_score=0.2),
+        ],
+    )])
+
+    items, *_ = _build_items(
+        snapshot,
+        _hydrated(uri) if has_hydration else {},
+        include_unavailable=True,
+    )
+
+    assert len(items) == 1
+    assert items[0].rank_score == 0.4
+    # The UI reconstructs the weighted blend from these effective scores,
+    # including the heavy-ranker's median replacement.
+    assert [score.model_dump() for score in items[0].model_scores] == [
+        {"name": "heavy_ranker", "weight": 1.0, "score": 0.6},
+        {"name": "perspective", "weight": 1.0, "score": 0.2},
+    ]
+
+
 @patch("app.routers.feed_transparency.hydrate_posts")
 @patch("app.routers.feed_transparency.get_feed_snapshot")
 def test_get_feed_detail_diverse_pipeline_metadata(mock_get_snapshot, mock_hydrate, client):
@@ -1724,6 +2045,7 @@ def test_get_feed_detail_diverse_pipeline_metadata(mock_get_snapshot, mock_hydra
             "media": {
                 "image_urls": [],
                 "video_url": None,
+                "video_thumbnail_url": None,
                 "link_card_url": None,
                 "link_card_title": None,
                 "link_card_description": None,
@@ -1748,3 +2070,385 @@ def test_get_feed_detail_diverse_pipeline_metadata(mock_get_snapshot, mock_hydra
     assert item["model_scores"][0]["score"] == 0.92
     assert item["model_scores"][1]["weight"] == 1.0
     assert item["model_scores"][1]["score"] == 0.425
+
+
+# ---------------------------------------------------------------------------
+# Presets (frontend#144)
+# ---------------------------------------------------------------------------
+#
+# These run the real save and accept transactions against a small in-memory
+# Firestore, so what is stored, cleared and reported is the code path users hit.
+
+PRESET_USER_DOC = "test-user"
+PRESET_PREVIEW_ID = "preset-preview"
+
+
+class _FakeFirestore:
+    """Just enough of AsyncClient for get_user, the save and the accept transactions."""
+
+    def __init__(self) -> None:
+        self.docs: dict[tuple[str, ...], dict] = {}
+
+    def collection(self, name: str) -> _FakeCollection:
+        return _FakeCollection(self, (name,))
+
+    def transaction(self) -> _FakeTransaction:
+        return _FakeTransaction()
+
+    def write(self, path: tuple[str, ...], data: dict, merge: bool) -> None:
+        import copy
+
+        existing = self.docs.get(path)
+        if not merge or existing is None:
+            self.docs[path] = copy.deepcopy(data)
+            return
+
+        def deep_merge(target: dict, source: dict) -> None:
+            for key, value in source.items():
+                if isinstance(value, dict) and isinstance(target.get(key), dict):
+                    deep_merge(target[key], value)
+                else:
+                    target[key] = copy.deepcopy(value)
+
+        deep_merge(existing, data)
+
+    def user_feed(self) -> dict:
+        return self.docs[("users", PRESET_USER_DOC)]["feed_preferences"]["your-feed"]
+
+
+class _FakeCollection:
+    def __init__(self, db: _FakeFirestore, path: tuple[str, ...]) -> None:
+        self.db, self.path = db, path
+
+    def document(self, doc_id: str) -> _FakeRef:
+        return _FakeRef(self.db, (*self.path, doc_id))
+
+
+class _FakeRef:
+    def __init__(self, db: _FakeFirestore, path: tuple[str, ...]) -> None:
+        self.db, self.path = db, path
+
+    def collection(self, name: str) -> _FakeCollection:
+        return _FakeCollection(self.db, (*self.path, name))
+
+    async def get(self, transaction=None) -> MagicMock:
+        import copy
+
+        data = self.db.docs.get(self.path)
+        snapshot = MagicMock()
+        snapshot.exists = data is not None
+        snapshot.to_dict.return_value = copy.deepcopy(data)
+        return snapshot
+
+    async def delete(self) -> None:
+        self.db.docs.pop(self.path, None)
+
+
+class _FakeTransaction:
+    def set(self, ref: _FakeRef, data: dict, merge: bool = False) -> None:
+        ref.db.write(ref.path, data, merge)
+
+    def delete(self, ref: _FakeRef) -> None:
+        ref.db.docs.pop(ref.path, None)
+
+
+def _preset_json(key: str = "calmer", **changes) -> dict:
+    from ..feed_presets import preset_definition
+
+    definition = preset_definition("your-feed", key)
+    assert definition is not None
+    return {**definition.model_dump(mode="json", exclude_none=True), **changes}
+
+
+@pytest.fixture
+def preset_db(client, monkeypatch) -> _FakeFirestore:
+    db = _FakeFirestore()
+    app.state.firestore = db
+    monkeypatch.setattr("app.lib.firestore.async_transactional", lambda fn: fn)
+    monkeypatch.setattr("app.lib.user_preferences.record_feed_settings_state", AsyncMock())
+    return db
+
+
+def _store_your_feed(db: _FakeFirestore, values: dict) -> None:
+    db.docs[("users", PRESET_USER_DOC)] = {
+        "user_did": "did:plc:test-user",
+        "feed_preferences": {"your-feed": values},
+    }
+
+
+@pytest.fixture
+def preset_preview(preset_db, monkeypatch) -> AsyncMock:
+    """Generate a preview the way xrpc does, caching it in the fake Firestore."""
+    from ..lib.feed_cache import FEED_CACHE_COLLECTION
+    from ..lib.firestore import get_user
+    from .xrpc import _configured_generation
+
+    async def generate(_request, user_did, feed_name, patch_doc):
+        user = await get_user(preset_db, user_did)
+        configured = _configured_generation(feed_name, user, preference_patch=patch_doc)
+        now = datetime.now(UTC)
+        preset_db.docs[(FEED_CACHE_COLLECTION, PRESET_PREVIEW_ID)] = FeedCacheDocument(
+            items=[],
+            user_did=user_did,
+            feed_name=feed_name,
+            generated_at=now,
+            expires_at=now + timedelta(minutes=10),
+            mode="preview",
+            preference_patch=patch_doc,
+            effective_preferences=configured.effective_preferences,
+            preference_fingerprint=configured.preference_fingerprint,
+        ).model_dump()
+        return _snapshot_doc(request_id=PRESET_PREVIEW_ID, feed_name=feed_name)
+
+    async def retrieve(key):
+        data = preset_db.docs.get((FEED_CACHE_COLLECTION, key))
+        return FeedCacheDocument.model_validate(data) if data is not None else None
+
+    app.state.feed_cache = MagicMock(retrieve_document=AsyncMock(side_effect=retrieve))
+    generate_mock = AsyncMock(side_effect=generate)
+    monkeypatch.setattr("app.routers.feed_transparency.generate_feed_preview", generate_mock)
+    return generate_mock
+
+
+def test_preset_round_trips_preview_save_accept_and_get(client, preset_db, preset_preview):
+    from ..lib.feed_cache import FEED_CACHE_COLLECTION
+
+    picked = _preset_json(preset="calmer")
+
+    created = client.post("/api/feeds/your-feed/preview", json=picked)
+    assert created.status_code == 200
+    cached = preset_db.docs[(FEED_CACHE_COLLECTION, PRESET_PREVIEW_ID)]
+    assert cached["preference_patch"]["preset"] is None
+    assert cached["effective_preferences"]["preset"] is None
+
+    saved = client.patch("/api/feeds/preferences/your-feed", json=picked)
+    assert saved.status_code == 200
+    assert saved.json() == picked
+    assert preset_db.user_feed()["preset"] == "calmer"
+
+    accepted = client.post(
+        f"/api/feeds/your-feed/previews/{PRESET_PREVIEW_ID}/accept",
+        json={"preferences": picked, "displayed_item_uris": []},
+    )
+    assert accepted.status_code == 200
+    assert accepted.json()["preferences"] == picked
+    assert preset_db.user_feed()["preset"] == "calmer"
+
+    read = client.get("/api/feeds/preferences")
+    assert read.status_code == 200
+    assert read.json()["feeds"]["your-feed"] == picked
+    assert "preset" not in read.json()["feeds"]["random"]
+    assert preset_db.user_feed()["preset"] == "calmer"
+
+
+@pytest.mark.parametrize(
+    "manual_change",
+    [{"freshness": 5, "preset": None}, {"freshness": 5}],
+    ids=["null", "older-client"],
+)
+def test_manual_change_clears_the_preset(client, preset_db, manual_change):
+    _store_your_feed(preset_db, _preset_json(preset="calmer"))
+
+    saved = client.patch("/api/feeds/preferences/your-feed", json=manual_change)
+
+    assert saved.status_code == 200
+    assert "preset" not in saved.json()
+    assert saved.json()["freshness"] == 5
+    assert "preset" in preset_db.user_feed() and preset_db.user_feed()["preset"] is None
+    read = client.get("/api/feeds/preferences")
+    assert "preset" not in read.json()["feeds"]["your-feed"]
+
+
+def test_older_client_save_without_a_stored_preset_behaves_as_before(client, preset_db):
+    saved = client.patch("/api/feeds/preferences/your-feed", json={"freshness": 4})
+    read = client.get("/api/feeds/preferences")
+
+    assert saved.status_code == 200
+    assert "preset" not in saved.json()
+    assert "preset" not in preset_db.user_feed()
+    assert all("preset" not in feed for feed in read.json()["feeds"].values())
+
+
+def test_non_matching_preset_is_stored_as_sent_but_not_reported(client, preset_db):
+    saved = client.patch(
+        "/api/feeds/preferences/your-feed", json=_preset_json(freshness=5, preset="calmer")
+    )
+    read = client.get("/api/feeds/preferences")
+
+    assert saved.status_code == 200
+    assert "preset" not in saved.json()
+    assert "preset" not in read.json()["feeds"]["your-feed"]
+    assert preset_db.user_feed()["preset"] == "calmer"
+
+
+@pytest.mark.parametrize(
+    ("stored", "expected"),
+    [
+        (_preset_json("people", preset="people"), "people"),
+        (_preset_json("people", purpose=0.5 + 5e-7, preset="people"), "people"),
+        (_preset_json("people", purpose=0.55, preset="people"), None),
+        (_preset_json("people", preset="retired"), None),
+    ],
+    ids=["matching", "inside-tolerance", "changed", "retired-key"],
+)
+def test_get_preferences_reports_a_stored_preset_only_while_it_matches(
+    client, preset_db, stored, expected
+):
+    _store_your_feed(preset_db, stored)
+
+    read = client.get("/api/feeds/preferences")
+
+    assert read.status_code == 200
+    assert read.json()["feeds"]["your-feed"].get("preset") == expected
+    assert preset_db.user_feed()["preset"] == stored["preset"]
+
+
+def test_definition_change_hides_the_preset_for_earlier_pickers(client, preset_db, monkeypatch):
+    from .. import feed_presets as presets_module
+
+    _store_your_feed(preset_db, _preset_json(preset="calmer"))
+    assert client.get("/api/feeds/preferences").json()["feeds"]["your-feed"]["preset"] == "calmer"
+
+    retuned = FeedPreferencesDocument.model_validate(_preset_json(freshness=3))
+    monkeypatch.setitem(
+        presets_module._PRESETS,
+        "your-feed",
+        tuple(
+            (key, retuned if key == "calmer" else bundle)
+            for key, bundle in presets_module.feed_presets("your-feed")
+        ),
+    )
+
+    read = client.get("/api/feeds/preferences")
+    assert "preset" not in read.json()["feeds"]["your-feed"]
+    assert preset_db.user_feed()["preset"] == "calmer"
+    presets = client.get("/api/feeds/presets").json()["feeds"]["your-feed"]
+    assert presets[0] == {"key": "calmer", "preferences": _preset_json(freshness=3)}
+
+
+@pytest.mark.parametrize(
+    ("feed_name", "body", "expected_status"),
+    [
+        ("your-feed", {"preset": "calmer"}, 422),
+        ("your-feed", {"preset": None}, 422),
+        ("your-feed", {"freshness": 2, "preset": "nope"}, 422),
+        ("your-feed", {"freshness": 2, "preset": 3}, 422),
+        ("random", {"freshness": 2, "preset": "calmer"}, 422),
+        ("best-of-friends", {"freshness": 2, "preset": "balanced"}, 422),
+        ("your-feed", {"freshness": 2, "preset": None}, 200),
+        ("your-feed", {"freshness": 2, "preset": "calmer"}, 200),
+        ("random", {"freshness": 2, "preset": None}, 200),
+    ],
+)
+def test_patch_preferences_validates_preset(client, preset_db, feed_name, body, expected_status):
+    response = client.patch(f"/api/feeds/preferences/{feed_name}", json=body)
+
+    assert response.status_code == expected_status
+    if expected_status == 422:
+        assert ("users", PRESET_USER_DOC) not in preset_db.docs
+
+
+def test_patch_preferences_preset_only_body_names_the_missing_control(client, preset_db):
+    response = client.patch("/api/feeds/preferences/your-feed", json={"preset": "calmer"})
+
+    assert response.json()["detail"] == "At least one control is required"
+
+
+@pytest.mark.parametrize(
+    ("feed_name", "body", "expected_status"),
+    [
+        ("your-feed", {"preset": "calmer"}, 200),
+        ("your-feed", {"preset": None}, 200),
+        ("your-feed", {"freshness": 2, "preset": "nope"}, 422),
+        ("random", {"preset": "calmer"}, 422),
+        ("random", {"preset": None}, 200),
+    ],
+)
+@patch("app.routers.feed_transparency.generate_feed_preview", new_callable=AsyncMock)
+def test_create_feed_preview_validates_preset_and_never_passes_it_on(
+    mock_generate, client, feed_name, body, expected_status
+):
+    mock_generate.return_value = _snapshot_doc(request_id="preset-validation")
+
+    response = client.post(f"/api/feeds/{feed_name}/preview", json=body)
+
+    assert response.status_code == expected_status
+    if expected_status == 200:
+        patch_doc = mock_generate.await_args.args[3]
+        assert patch_doc.preset is None
+        assert "preset" not in patch_doc.model_fields_set
+    else:
+        mock_generate.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "preferences",
+    [{"preset": "calmer"}, {"preset": None}, {"freshness": 2, "preset": "nope"}],
+)
+@patch("app.routers.feed_transparency.accept_feed_preview", new_callable=AsyncMock)
+def test_accept_preview_validates_preset(mock_accept, client, preferences):
+    response = client.post(
+        "/api/feeds/your-feed/previews/any/accept",
+        json={"preferences": preferences, "displayed_item_uris": []},
+    )
+
+    assert response.status_code == 422
+    mock_accept.assert_not_awaited()
+
+
+@patch("app.routers.feed_transparency.accept_feed_preview", new_callable=AsyncMock)
+def test_accept_preview_strips_preset_so_it_cannot_cause_a_conflict(mock_accept, client):
+    snapshot = _snapshot_doc(request_id="preview-preset")
+    app.state.feed_cache = MagicMock(
+        retrieve_document=AsyncMock(
+            return_value=FeedCacheDocument(
+                items=snapshot.items,
+                user_did="did:plc:test-user",
+                feed_name="your-feed",
+                generated_at=snapshot.generated_at,
+                expires_at=datetime.now(UTC) + timedelta(minutes=5),
+                mode="preview",
+                preference_patch=FeedPreferencesDocument(freshness=2),
+            )
+        )
+    )
+    mock_accept.return_value = (FeedPreferencesDocument(freshness=2, purpose=0.5), None)
+
+    response = client.post(
+        "/api/feeds/your-feed/previews/preview-preset/accept",
+        json={"preferences": {"freshness": 2, "preset": "calmer"}, "displayed_item_uris": []},
+    )
+
+    assert response.status_code == 200
+    assert mock_accept.await_args.args[4] == FeedPreferencesDocument(freshness=2)
+    assert "preset" not in mock_accept.await_args.args[4].model_fields_set
+    assert "preset" not in response.json()["preferences"]
+
+
+def test_get_presets_returns_the_four_definitions_in_display_order(client):
+    with patch(
+        "app.routers.feed_transparency.get_feed_snapshot", new_callable=AsyncMock
+    ) as load_detail:
+        response = client.get("/api/feeds/presets")
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "private, no-store"
+    assert response.json() == {
+        "feeds": {
+            "your-feed": [
+                {"key": key, "preferences": _preset_json(key)}
+                for key in ("calmer", "people", "ideas", "balanced")
+            ]
+        }
+    }
+    load_detail.assert_not_awaited()
+
+
+def test_get_presets_requires_sign_in(client):
+    from ..lib.firebase_auth import verify_firebase_auth
+
+    app.dependency_overrides.pop(verify_firebase_auth, None)
+
+    response = client.get("/api/feeds/presets")
+
+    assert response.status_code == 401

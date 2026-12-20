@@ -1,13 +1,21 @@
+from typing import Annotated
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from fastapi import HTTPException, status
-from fastapi.security import HTTPAuthorizationCredentials
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, status
 from fastapi.testclient import TestClient
 
 from .documents import ApiKeyDocument
+from .lib.api_keys import generate_key, get_usage_meter
 from .main import app
-from .security import Caller, verify_admin_api_key, verify_admin_or_user, verify_api_key
+from .security import (
+    RequireAdminApiKey,
+    RequireAdminOrUser,
+    RequireApiKey,
+    require_api_scope,
+    verify_admin_api_key,
+    verify_api_key,
+)
 
 
 @pytest.fixture
@@ -62,95 +70,206 @@ class TestHealthEndpointNoAuth:
         assert response.json()["status"] == "ok"
 
 
-def _make_request() -> MagicMock:
-    request = MagicMock()
-    request.app.state.firestore = MagicMock()
-    return request
+@pytest.fixture
+def key_credentials():
+    return generate_key()
 
 
-def _admin_doc(is_admin: bool) -> ApiKeyDocument:
+@pytest.fixture
+def key_doc(key_credentials):
+    key_id, _, key_hash = key_credentials
     return ApiKeyDocument(
-        key_id="a1b2c3d4",
-        key_hash="deadbeef",
+        key_id=key_id,
+        key_hash=key_hash,
         email="test@example.com",
-        is_admin=is_admin,
     )
 
 
+@pytest.fixture
+def key_lookup(key_doc, monkeypatch):
+    lookup = AsyncMock(return_value=key_doc)
+    monkeypatch.setattr("app.lib.api_keys.get_api_key_doc", lookup)
+    return lookup
+
+
+@pytest.fixture
+def key_ref():
+    return AsyncMock()
+
+
+@pytest.fixture
+def endpoint():
+    return MagicMock(side_effect=lambda key_id: {"key_id": key_id})
+
+
+@pytest.fixture
+def scope_client(key_lookup, key_ref, endpoint):
+    # An isolated app exercises real auth without conftest's dependency overrides.
+    auth_app = FastAPI()
+    auth_app.state.firestore = MagicMock()
+    auth_app.state.firestore.collection.return_value.document.return_value = key_ref
+    default_router = APIRouter(dependencies=[Depends(verify_api_key)])
+
+    @auth_app.get("/revoke")
+    async def revoke(caller: RequireAdminOrUser):
+        return caller.actor
+
+    @auth_app.get("/default")
+    async def default_access(key_id: RequireApiKey):
+        return endpoint(key_id)
+
+    @auth_app.get("/implicit-default")
+    async def implicit_default_access(key_id: Annotated[str, Depends(require_api_scope())]):
+        return endpoint(key_id)
+
+    @auth_app.get("/scoped")
+    @auth_app.get("/admin-scoped", dependencies=[Depends(verify_admin_api_key)])
+    @default_router.get("/combined")
+    async def scoped_access(key_id: Annotated[str, Depends(require_api_scope("user-config"))]):
+        return endpoint(key_id)
+
+    @auth_app.get("/admin")
+    async def admin_access(key_id: RequireAdminApiKey):
+        return endpoint(key_id)
+
+    auth_app.include_router(default_router)
+    return TestClient(auth_app)
+
+
+class TestRequireApiScope:
+    @pytest.mark.parametrize("path", ["/default", "/implicit-default", "/scoped", "/combined"])
+    @pytest.mark.parametrize("api_key", [None, "invalid"])
+    def test_rejects_missing_or_invalid_key(self, scope_client, endpoint, key_ref, path, api_key):
+        headers = {"X-API-Key": api_key} if api_key is not None else {}
+
+        response = scope_client.get(path, headers=headers)
+
+        assert response.status_code == 401
+        assert response.json() == {"detail": "Invalid or missing API key"}
+        endpoint.assert_not_called()
+        key_ref.update.assert_not_awaited()
+
+    @pytest.mark.parametrize("reason", ["unknown", "revoked", "wrong-secret"])
+    def test_rejects_unusable_key(
+        self, scope_client, key_credentials, key_doc, key_lookup, key_ref, endpoint, reason
+    ):
+        _, full_key, _ = key_credentials
+        if reason == "unknown":
+            key_lookup.return_value = None
+        elif reason == "revoked":
+            key_doc.is_active = False
+        else:
+            key_doc.key_hash = "wrong-hash"
+
+        response = scope_client.get("/scoped", headers={"X-API-Key": full_key})
+
+        assert response.status_code == 401
+        endpoint.assert_not_called()
+        key_ref.update.assert_not_awaited()
+
+    @pytest.mark.parametrize("is_admin", [False, True])
+    @pytest.mark.parametrize("scopes", [[], ["other-scope"]])
+    def test_rejects_missing_scope(
+        self, scope_client, key_credentials, key_doc, endpoint, scopes, is_admin
+    ):
+        _, full_key, _ = key_credentials
+        key_doc.scopes.extend(scopes)
+        key_doc.is_admin = is_admin
+
+        response = scope_client.get("/scoped", headers={"X-API-Key": full_key})
+
+        assert response.status_code == 403
+        assert response.json() == {"detail": "API key missing required scope: user-config"}
+        endpoint.assert_not_called()
+
+    def test_request_cannot_override_required_scope(
+        self, scope_client, key_credentials, endpoint
+    ):
+        _, full_key, _ = key_credentials
+
+        response = scope_client.get("/scoped?scope=default", headers={"X-API-Key": full_key})
+
+        assert response.status_code == 403
+        endpoint.assert_not_called()
+
+    @pytest.mark.parametrize("is_admin", [False, True])
+    def test_accepts_explicit_scope(self, scope_client, key_credentials, key_doc, is_admin):
+        key_id, full_key, _ = key_credentials
+        key_doc.scopes.append("user-config")
+        key_doc.is_admin = is_admin
+
+        response = scope_client.get("/scoped", headers={"X-API-Key": full_key})
+
+        assert response.status_code == 200
+        assert response.json() == {"key_id": key_id}
+
+    @pytest.mark.parametrize("path", ["/default", "/implicit-default"])
+    def test_default_accepts_legacy_key(self, scope_client, key_credentials, path):
+        key_id, full_key, _ = key_credentials
+
+        response = scope_client.get(path, headers={"X-API-Key": full_key})
+
+        assert response.status_code == 200
+        assert response.json() == {"key_id": key_id}
+
+    @pytest.mark.parametrize("path", ["/combined", "/admin-scoped"])
+    def test_combined_guards_authenticate_once_per_request(
+        self, scope_client, key_credentials, key_doc, key_lookup, key_ref, path
+    ):
+        _, full_key, _ = key_credentials
+        key_doc.scopes.append("user-config")
+        key_doc.is_admin = True
+
+        for request_count in (1, 2):
+            response = scope_client.get(path, headers={"X-API-Key": full_key})
+
+            assert response.status_code == 200
+            # Each request is counted once, however many guards it passes...
+            assert get_usage_meter().pending_uses(key_doc.key_id) == request_count
+        # ...and the key document is read once, then served from the cache.
+        assert key_lookup.await_count == 1
+        key_ref.update.assert_not_awaited()
+
+
 class TestVerifyAdminApiKey:
-    @pytest.mark.asyncio
-    async def test_raises_401_when_key_invalid(self):
-        with patch("app.security.authenticate_api_key", new=AsyncMock(return_value=None)):
-            with pytest.raises(HTTPException) as exc_info:
-                await verify_admin_api_key(_make_request(), "gea_bad")
-        assert exc_info.value.status_code == status.HTTP_401_UNAUTHORIZED
+    def test_raises_401_when_key_invalid(self, scope_client, endpoint):
+        response = scope_client.get("/admin", headers={"X-API-Key": "gea_bad"})
 
-    @pytest.mark.asyncio
-    async def test_raises_403_when_key_not_admin(self):
-        doc = _admin_doc(is_admin=False)
-        with patch("app.security.authenticate_api_key", new=AsyncMock(return_value=doc)):
-            with pytest.raises(HTTPException) as exc_info:
-                await verify_admin_api_key(_make_request(), "gea_valid")
-        assert exc_info.value.status_code == status.HTTP_403_FORBIDDEN
+        assert response.status_code == 401
+        endpoint.assert_not_called()
 
-    @pytest.mark.asyncio
-    async def test_returns_key_id_when_admin(self):
-        doc = _admin_doc(is_admin=True)
-        with patch("app.security.authenticate_api_key", new=AsyncMock(return_value=doc)):
-            result = await verify_admin_api_key(_make_request(), "gea_valid")
-        assert result == "a1b2c3d4"
+    def test_raises_403_when_key_not_admin(self, scope_client, key_credentials, key_doc, endpoint):
+        _, full_key, _ = key_credentials
+        key_doc.scopes.extend(["admin", "user-config"])
+
+        response = scope_client.get("/admin", headers={"X-API-Key": full_key})
+
+        assert response.status_code == 403
+        assert response.json() == {"detail": "Admin API key required"}
+        endpoint.assert_not_called()
+
+    def test_returns_key_id_when_admin(self, scope_client, key_credentials, key_doc):
+        key_id, full_key, _ = key_credentials
+        key_doc.is_admin = True
+
+        response = scope_client.get("/admin", headers={"X-API-Key": full_key})
+
+        assert response.status_code == 200
+        assert response.json() == {"key_id": key_id}
 
 
-def _bearer(token: str = "firebase-token") -> HTTPAuthorizationCredentials:
-    return HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
+def test_revoke_scope_is_not_administration(scope_client, key_credentials, key_doc):
+    key_doc.scopes = ["user-config"]
+    headers = {"Authorization": "Bearer valid", "X-API-Key": key_credentials[1]}
+    with patch("app.lib.firebase_auth.auth.verify_id_token", return_value={"uid": "did:web:example.org"}):
+        assert scope_client.get("/revoke", headers=headers).status_code == 403
+        headers["X-API-Key"] = "bad"
+        assert scope_client.get("/revoke", headers=headers).status_code == 401
+        del headers["X-API-Key"]
+        assert scope_client.get("/revoke", headers=headers).json() == "user:did:web:example.org"
 
 
-class TestVerifyAdminOrUser:
-    @pytest.mark.asyncio
-    async def test_admin_key_returns_an_admin_caller(self):
-        with patch("app.security.authenticate_api_key", new=AsyncMock(return_value=_admin_doc(is_admin=True))):
-            caller = await verify_admin_or_user(_make_request(), "gea_valid", None)
-        assert caller == Caller("admin", "a1b2c3d4") and caller.actor == "admin:a1b2c3d4"
-
-    @pytest.mark.asyncio
-    async def test_non_admin_key_is_403(self):
-        with patch("app.security.authenticate_api_key", new=AsyncMock(return_value=_admin_doc(is_admin=False))):
-            with pytest.raises(HTTPException) as exc_info:
-                await verify_admin_or_user(_make_request(), "gea_valid", None)
-        assert exc_info.value.status_code == status.HTTP_403_FORBIDDEN
-
-    @pytest.mark.asyncio
-    async def test_an_api_key_never_falls_back_to_the_bearer_token(self):
-        with (
-            patch("app.security.authenticate_api_key", new=AsyncMock(return_value=None)),
-            patch("app.lib.firebase_auth.auth.verify_id_token", return_value={"uid": "did:plc:abc"}),
-        ):
-            with pytest.raises(HTTPException) as exc_info:
-                await verify_admin_or_user(_make_request(), "gea_bad", _bearer())
-        assert exc_info.value.status_code == status.HTTP_401_UNAUTHORIZED
-
-    @pytest.mark.asyncio
-    async def test_bearer_token_returns_a_user_caller_with_the_full_did(self):
-        with patch("app.lib.firebase_auth.auth.verify_id_token", return_value={"uid": "did:plc:abc"}):
-            caller = await verify_admin_or_user(_make_request(), None, _bearer())
-        assert caller == Caller("user", "did:plc:abc") and caller.actor == "user:did:plc:abc"
-
-    @pytest.mark.asyncio
-    async def test_no_credentials_is_401(self):
-        with pytest.raises(HTTPException) as exc_info:
-            await verify_admin_or_user(_make_request(), None, None)
-        assert exc_info.value.status_code == status.HTTP_401_UNAUTHORIZED
-
-    @pytest.mark.asyncio
-    async def test_bearer_without_a_did_uid_is_401(self):
-        with patch("app.lib.firebase_auth.auth.verify_id_token", return_value={"uid": "someone"}):
-            with pytest.raises(HTTPException) as exc_info:
-                await verify_admin_or_user(_make_request(), None, _bearer())
-        assert exc_info.value.status_code == status.HTTP_401_UNAUTHORIZED
-
-    @pytest.mark.asyncio
-    async def test_invalid_bearer_token_is_401(self):
-        with patch("app.lib.firebase_auth.auth.verify_id_token", side_effect=ValueError("bad")):
-            with pytest.raises(HTTPException) as exc_info:
-                await verify_admin_or_user(_make_request(), None, _bearer())
-        assert exc_info.value.status_code == status.HTTP_401_UNAUTHORIZED
+def test_revoke_admin_key(scope_client, key_credentials, key_doc):
+    key_doc.is_admin = True
+    headers = {"X-API-Key": key_credentials[1]}
+    assert scope_client.get("/revoke", headers=headers).json() == "admin:" + key_doc.key_id

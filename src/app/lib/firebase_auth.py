@@ -19,14 +19,17 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Annotated
+from typing import Annotated, cast
 
 import firebase_admin  # type: ignore[import-untyped]
 from firebase_admin import auth, credentials  # type: ignore[import-untyped]
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
+
+from .account_deletion import suppressed
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from .firestore import user_doc_id
+from .did import is_valid_did
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +51,7 @@ def init_firebase_auth() -> None:
     logger.info("Firebase Admin SDK initialized for project %s", project or "(default)")
 
 
-def uid_from_credentials(authorization: HTTPAuthorizationCredentials | None) -> str:
+def verified_identity(authorization: HTTPAuthorizationCredentials | None) -> tuple[str, int]:
     """Verify a Firebase ID token and return its full DID ``uid``.
 
     Raises
@@ -72,17 +75,22 @@ def uid_from_credentials(authorization: HTTPAuthorizationCredentials | None) -> 
         )
 
     uid: str = decoded.get("uid", "")
-    if not uid or not uid.startswith("did:plc:"):
+    if not is_valid_did(uid) or not uid.startswith(("did:plc:", "did:web:")):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token missing valid DID",
         )
 
-    return uid
+    return uid, int(decoded.get("auth_time", 0))
+
+
+def uid_from_credentials(authorization: HTTPAuthorizationCredentials | None) -> str:
+    return verified_identity(authorization)[0]
 
 
 async def verify_firebase_auth(
     authorization: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+    request: Request = cast(Request, None),
 ) -> str:
     """FastAPI dependency: verify a Firebase ID token and return the Firestore
     user-document key.
@@ -98,7 +106,12 @@ async def verify_firebase_auth(
         When the header is missing, the token is invalid/expired, or the
         token's ``uid`` does not start with ``did:plc:``.
     """
-    return user_doc_id(uid_from_credentials(authorization))
+    uid, auth_time = verified_identity(authorization)
+    if request is not None and await suppressed(request.app.state.firestore, uid, auth_time):
+        raise HTTPException(status_code=401, detail="Account unavailable or session expired")
+    if not uid.startswith("did:plc:"):
+        raise HTTPException(status_code=401, detail="Token missing valid DID")
+    return user_doc_id(uid)
 
 
 async def verify_firebase_uid(

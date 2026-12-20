@@ -2,7 +2,8 @@
 
 UX posts are the Bluesky posts we insert into feeds for product reasons rather than
 because they were ranked: the SETTINGS pin at the top of every public feed, the
-"you must be logged in" explainer, the user-interview survey post. Their *content*
+"you must be logged in" explainer, the user-interview survey post, the "how to
+favorite this feed" video. Their *content*
 is versioned in ``assets/ux_posts/`` and published to the notifications account by
 ``scripts/manage_ux_posts.py``; their *URIs* are resolved at deploy time into the manifest
 this module reads.
@@ -22,6 +23,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
+from dataclasses import dataclass
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -31,6 +34,8 @@ logger = logging.getLogger(__name__)
 # in their timeline (issue #404).
 PUBLISHER_DID = "did:plc:66mudnfk2p4olwpaskmrw2vq"
 PUBLISHER_HANDLE = "notify.mysky.social"
+PUBLISHER_DID_ENV_VAR = "GE_UX_POST_PUBLISHER_DID"
+PUBLISHER_HANDLE_ENV_VAR = "GE_UX_POST_PUBLISHER_HANDLE"
 
 # Content lives outside src/ because only the resolved URIs are needed at runtime;
 # `.gcloudignore` keeps assets/ out of the deployed image.
@@ -41,21 +46,28 @@ MANIFEST_SCHEMA_VERSION = 1
 
 # Bluesky's post length limit, counted in graphemes.
 MAX_POST_GRAPHEMES = 300
+PRODUCTION_SETTINGS_PREFIX = "https://app.greenearth.social/#/settings/"
 
 # Named constants rather than bare strings at call sites: a typo becomes an
 # AttributeError at import instead of a silently unresolved post.
 PIN_YOUR_FEED = "pin-your-feed.md"
+PIN_YOUR_FEED_EXPLORE = "pin-your-feed-explore.md"
+PIN_YOUR_FEED_RETURNING = "pin-your-feed-returning.md"
 PIN_BEST_OF_FRIENDS = "pin-best-of-friends.md"
 PIN_RANDOM = "pin-random.md"
 SURVEY_YOUR_FEED = "survey-your-feed.md"
+FAVORITE_YOUR_FEED = "favorite-your-feed.md"
 LOGGED_OUT = "logged-out.md"
 PLACEHOLDER = "placeholder.md"
 
 MANAGED_POSTS: tuple[str, ...] = (
+    FAVORITE_YOUR_FEED,
     LOGGED_OUT,
     PIN_BEST_OF_FRIENDS,
     PIN_RANDOM,
     PIN_YOUR_FEED,
+    PIN_YOUR_FEED_EXPLORE,
+    PIN_YOUR_FEED_RETURNING,
     PLACEHOLDER,
     SURVEY_YOUR_FEED,
 )
@@ -64,6 +76,30 @@ MANAGED_POSTS: tuple[str, ...] = (
 # threadgate allowing nobody. Quote posts are disabled on every UX post, and likes
 # cannot be disabled at all -- atproto has no like-gating.
 REPLIES_ALLOWED: frozenset[str] = frozenset({SURVEY_YOUR_FEED})
+
+
+@dataclass(frozen=True)
+class VideoSpec:
+    """The native video attached to a managed UX post."""
+
+    filename: str
+    alt: str
+
+
+VIDEO_POSTS: dict[str, VideoSpec] = {
+    PIN_YOUR_FEED: VideoSpec(
+        filename="pin-your-feed.mp4",
+        alt="A demonstration of how to customize the MySky feed.",
+    ),
+    PIN_YOUR_FEED_EXPLORE: VideoSpec(
+        filename="pin-your-feed-explore.mp4",
+        alt="A demonstration of how to pin the MySky feed.",
+    ),
+    FAVORITE_YOUR_FEED: VideoSpec(
+        filename="favorite-your-feed.mp4",
+        alt="A demonstration of how to pin the MySky feed and make it your default feed.",
+    ),
+}
 
 # Optional override, for pinning a URI by hand without a redeploy. Nothing sets this
 # in normal operation; the manifest is the usual source.
@@ -159,9 +195,32 @@ def content_path(name: str) -> Path:
     return CONTENT_DIR / name
 
 
+def video_path(name: str) -> Path | None:
+    """Return the video asset for a managed post, if it has one."""
+    spec = VIDEO_POSTS.get(name)
+    return CONTENT_DIR / spec.filename if spec else None
+
+
+def publisher_did() -> str:
+    """Return the deploy-time UX-post publisher, defaulting to production."""
+    return os.environ.get(PUBLISHER_DID_ENV_VAR, "").strip() or PUBLISHER_DID
+
+
+def publisher_handle() -> str:
+    """Return a human-readable label for the deploy-time publisher."""
+    configured = os.environ.get(PUBLISHER_HANDLE_ENV_VAR, "").strip()
+    if configured:
+        return configured
+    return PUBLISHER_HANDLE if publisher_did() == PUBLISHER_DID else publisher_did()
+
+
 def read_content(name: str) -> str:
     """Read a managed post's markdown source. Not available in the deployed image."""
-    return content_path(name).read_text(encoding="utf-8")
+    content = content_path(name).read_text(encoding="utf-8")
+    if publisher_did() != PUBLISHER_DID:
+        settings_link = re.compile(rf"\[([^\]]+)\]\({re.escape(PRODUCTION_SETTINGS_PREFIX)}[^)]+\)")
+        return settings_link.sub(r"\1", content)
+    return content
 
 
 def resolved_uris() -> dict[str, str]:

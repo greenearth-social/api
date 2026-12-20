@@ -96,6 +96,7 @@ async def test_backfill_users_emits_feed_loaded_per_feed():
         properties={
             "feed_name": "your-feed",
             "$set": {
+                "is_internal": False,
                 "username": "alice.bsky.app",
                 "posthog_created_at": NOW.isoformat(),
             },
@@ -347,3 +348,12 @@ class TestParseBefore:
     def test_naive_datetime_assumed_utc(self):
         result = backfill._parse_before("2026-07-12T18:30:00")
         assert result == datetime(2026, 7, 12, 18, 30, 0, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def account_states(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    lookup = AsyncMock(return_value={})
+    monkeypatch.setattr("app.lib.account_deletion.read_state", lookup)
+    return lookup

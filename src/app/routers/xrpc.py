@@ -18,23 +18,22 @@ import hashlib
 import hmac
 import json
 import logging
-import math
 import os
+import random
 import time
 import uuid
-from collections.abc import Awaitable, Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from functools import wraps
 from threading import Lock
-from typing import NamedTuple
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from ..documents import (
+    FeedActivityDocument,
     FeedCacheDocument,
     FeedPreferencesDocument,
     FeedSnapshotDocument,
@@ -44,23 +43,18 @@ from ..documents import (
     UserDocument,
 )
 from ..feeds import (
-    DEFAULT_SOCIAL_RADIUS,
     FEEDS,
     FOLLOWED_USERS_ONLY_GENERATORS,
     LOGGED_OUT_POST_URI,
-    SOCIAL_RADIUS_PRESETS_NO_NETWORK_LIKES,
-    SOCIAL_RADIUS_PRESETS_WITH_NETWORK_LIKES,  # noqa: F401 - compatibility export
     canonical_feed_name,
 )
 from ..lib.atproto_auth import verify_auth_header
-from ..lib.candidates import run_generate
-from ..lib.candidates.generate import hydrate_posts
 from ..lib.config import set_fail_fast_for_request
-from ..lib.diversify import mmr_rerank
-from ..lib.feed_cache import DEFAULT_TTL_SECONDS, FeedCache
+from ..lib.feed_cache import DEFAULT_TTL_SECONDS, FeedCache, prefetch_lease_held
 from ..lib.feed_context import FeedContextPayload, decode_feed_context, encode_feed_context
-from ..lib.feed_debug import FeedDebugRecorder, current_recorder, feed_debug_scope
+from ..lib.feed_debug import FeedDebugRecorder
 from ..lib.feed_preferences import configured_controls, resolve_feed_preferences
+from ..lib.feed_settings_analytics import record_feed_settings_state
 from ..lib.firestore import (
     FEED_DEBUG_RETENTION_DAYS,
     claim_accepted_feed_slate,
@@ -71,36 +65,43 @@ from ..lib.firestore import (
     get_user,
     merge_feed_snapshot,
     record_discarded_posts,
-    record_interaction,
+    record_interactions,
     record_seen_posts,
+    record_user_post_seen,
+    stamp_feed_activity,
     update_survey_post_seen,
     upsert_feed_activity,
     upsert_user,
     write_feed_debug,
 )
+from ..lib.followed_users_cache import set_precompute_user
 from ..lib.freshness import DEFAULT_FRESHNESS_INDEX, max_age_hours_for_freshness
-from ..lib.metrics import get_metric_collector
-from ..lib.pipeline_context import (
-    DegradationEvent,
-    DegradationStage,
-    PipelineContext,
-    current_pipeline_context,
-    pipeline_context_scope,
+from ..lib.megastream_freshness import (
+    record_megastream_freshness,
+    should_sample_freshness,
 )
+from ..lib.metrics import get_metric_collector
+from ..lib import account_deletion as deletion
 from ..lib.posthog_client import (
-    EXPANDED_CANDIDATE_BATCH_FLAG,
     FAIL_FAST_FLAG,
-    NETWORK_LIKES_FLAG,
     evaluate_feature_flags,
     get_posthog_client,
     track_interaction,
     track_session,
 )
-from ..lib.rankers import run_predict
-from ..lib.release import api_release_sha
-from ..lib.request_cache import request_cache_scope
-from ..lib.request_context import set_traffic
-from ..lib.telemetry import timed
+from ..lib.request_context import (
+    detach_feed_timing,
+    set_request_shape,
+    set_traffic,
+    start_feed_timing,
+)
+from ..lib.slate_pipeline import (
+    feed_request_timeout_sec,
+    record_render_metrics,
+    run_pipeline_capturing,
+)
+from ..lib.telemetry import firestore_op, timed
+from ..lib.user_history_cache import user_history_policy_scope
 from ..models import (
     CandidateGenerateRequest,
     FeedConfig,
@@ -117,11 +118,12 @@ router = APIRouter(tags=["xrpc"])
 # Configuration
 # ---------------------------------------------------------------------------
 
-FEED_SNAPSHOT_RETENTION_SECONDS = 24 * 60 * 60  # 24 hours
 ACCEPTED_SLATE_CLAIM_GRACE_SECONDS = 5
 SURVEY_POST_POSITION = 6  # 1-indexed position in the first page where the survey post appears
 SURVEY_POST_MIN_VISITS = 3  # minimum initial loads before the survey is shown
 SURVEY_POST_COOLDOWN_DAYS = 7  # days between survey showings (triggered by interactionSeen)
+FAVORITE_VIDEO_POST_PROBABILITY = 0.25  # share of eligible first-page loads that get the video
+FAVORITE_VIDEO_POST_MIN_POSITION = 6  # 1-indexed; the video always lands below the top 5
 
 
 @dataclass
@@ -415,225 +417,10 @@ class SendInteractionsResponse(BaseModel):
 # ---------------------------------------------------------------------------
 # Feed pipeline
 # ---------------------------------------------------------------------------
-
-
-
-
-# When cutoffs empty a slate that still had candidates, serve the best pre-cutoff
-# posts anyway (fail open) rather than a blank feed. Flip to False to strictly
-# honor the thresholds and return an empty slate instead.
-EMPTY_SLATE_FAIL_OPEN = True
-
-
-class PipelineResult(NamedTuple):
-    """Output of one ranking-pipeline run."""
-
-    uris: list[str]  # final render list, after all cutoffs
-    # Candidates cut for scoring below the feed's min_rank_score; recorded as
-    # discarded so future generation stops re-fetching and re-ranking them.
-    low_score_uris: list[str]
-
-
-def _record_cutoff(feed_name: str, reason: str, uris: list[str]) -> None:
-    """Emit the slate-cutoff metric and debug-record the removed URIs."""
-    if not uris:
-        return
-    collector = get_metric_collector()
-    if collector:
-        collector.record("feed.slate.cutoff_count", len(uris), feed_name=feed_name, reason=reason)
-    rec = current_recorder()
-    if rec is not None:
-        rec.record_cutoff(reason, uris)
-
-
-async def _run_ranking_pipeline(
-    feed_cfg: FeedConfig,
-    gen_request: CandidateGenerateRequest,
-    es,
-    *,
-    feed_name: str,
-) -> PipelineResult:
-    """Generate candidates, optionally rank them, then diversify with MMR.
-
-    After ranking/diversification the slate is cut down by the feed's quality
-    gates (``min_rank_score``, ``min_mmr_score``, ``max_render_share``); posts
-    cut for low rank score are surfaced so the caller can persist them as
-    discarded.
-
-    Runs inside a per-request cache scope so that identical ES queries
-    issued by different stages (e.g. ``fetch_recent_liked_post_uris`` in
-    both the two-tower generator and the heavy ranker) collapse to a
-    single round-trip.
-    """
-    rec = current_recorder()
-    if rec is not None:
-        rec.set_generate_request(gen_request)
-        rec.diversify = feed_cfg.diversify
-        if feed_cfg.rank_request_template is not None:
-            rec.ranker_model = ", ".join(
-                spec.name for spec in feed_cfg.rank_request_template.models
-            )
-
-    ctx = current_pipeline_context()
-
-    async with request_cache_scope():
-        async with timed(
-            logger,
-            "run_generate",
-            num_candidates=gen_request.num_candidates,
-            n_generators=len(gen_request.generators),
-        ):
-            result = await run_generate(gen_request, es)
-        candidates = result.candidates
-
-        n_retrieved = len(candidates)
-        collector = get_metric_collector()
-        if collector:
-            # Candidate-starvation signals: how full the retrieval came back,
-            # and how large the exclusion list driving it has grown.
-            if gen_request.num_candidates > 0:
-                collector.record(
-                    "candidates.generate.retrieved_share",
-                    n_retrieved / gen_request.num_candidates,
-                    feed_name=feed_name,
-                )
-            collector.record(
-                "feed.slate.exclusion_size",
-                len(gen_request.exclude_uris or []),
-                feed_name=feed_name,
-            )
-        if rec is not None:
-            rec.record_n_retrieved(n_retrieved)
-
-        if not candidates:
-            return PipelineResult([], [])
-
-        # Generators fetch lightweight candidates. Backfill embeddings and topic
-        # scores in one batched ES call after deduping to the working set.
-        candidates = await hydrate_posts(es, candidates)
-
-        low_score_uris: list[str] = []
-        if feed_cfg.rank_request_template is not None:
-            candidates = [c for c in candidates if c.minilm_l12_embedding]
-            if not candidates:
-                return PipelineResult([], [])
-
-            rank_req = feed_cfg.rank_request_template.model_copy(
-                update={"candidates": candidates, "user_did": gen_request.user_did}
-            )
-            try:
-                async with timed(
-                    logger,
-                    "run_predict",
-                    n_candidates=len(candidates),
-                    n_models=len(rank_req.models),
-                ):
-                    rank_result = await run_predict(rank_req, es)
-                if rec is not None:
-                    rec.record_ranking(rank_result)
-                # Reorder CandidatePosts by model rank and stamp rank_score onto each
-                # so MMR uses the model's relevance scores, not the generator scores.
-                by_uri = {c.at_uri: c for c in candidates if c.at_uri}
-                ordered = [
-                    by_uri[r.at_uri].model_copy(update={"score": r.rank_score})
-                    for r in rank_result.rankings
-                    if r.at_uri in by_uri
-                ]
-            except Exception as exc:
-                logger.exception("Ranking stage failed; falling back to unranked ordering")
-                if ctx is not None:
-                    component = getattr(exc, "name", type(exc).__name__)
-                    ctx.record(
-                        DegradationEvent(
-                            stage=DegradationStage.RANK,
-                            component=component,
-                            cause=exc,
-                        )
-                    )
-                    # ctx.record re-raises when fail_fast=True, so this is the
-                    # fail-open path.
-                    ordered = sorted(candidates, key=lambda c: c.score or 0.0, reverse=True)
-                else:
-                    raise
-        else:
-            ordered = sorted(candidates, key=lambda c: c.score or 0.0, reverse=True)
-
-        # Kept for the fail-open fallback below: the best posts we retrieved,
-        # before any quality gate fired.
-        pre_cut_uris = [c.at_uri for c in ordered if c.at_uri]
-
-        if feed_cfg.rank_request_template is not None and feed_cfg.min_rank_score is not None:
-            # ordered is sorted desc by the combined score, so everything from
-            # the first sub-floor candidate on is below the floor.
-            cut_idx = next(
-                (i for i, c in enumerate(ordered) if (c.score or 0.0) < feed_cfg.min_rank_score),
-                len(ordered),
-            )
-            low_score_uris = [c.at_uri for c in ordered[cut_idx:] if c.at_uri]
-            ordered = ordered[:cut_idx]
-            _record_cutoff(feed_name, "rank_score", low_score_uris)
-
-        if rec is not None:
-            rec.record_order_after_rank([c.at_uri for c in ordered if c.at_uri])
-
-        if feed_cfg.diversify:
-            if collector:
-                collector.record("feed.mmr.input_size", len(ordered), feed_name=feed_name)
-            async with timed(
-                logger,
-                "feed.mmr.duration_ms",
-                record_metric=True,
-                metric_attrs={"feed_name": feed_name},
-                n_candidates=len(ordered),
-            ):
-                picks = mmr_rerank(ordered)
-            final = [c for c, _ in picks]
-            if feed_cfg.min_mmr_score is not None:
-                # Pick scores are not monotone (penalties decay with position),
-                # so cutting at the first sub-floor pick is a policy: stop the
-                # slate as soon as quality drops below the bar.
-                cut_idx = next(
-                    (i for i, (_, s) in enumerate(picks) if s < feed_cfg.min_mmr_score),
-                    len(picks),
-                )
-                _record_cutoff(
-                    feed_name, "mmr_score", [c.at_uri for c in final[cut_idx:] if c.at_uri]
-                )
-                final = final[:cut_idx]
-        else:
-            final = ordered
-
-        if feed_cfg.max_render_share is not None:
-            max_keep = max(1, math.floor(feed_cfg.max_render_share * n_retrieved))
-            if len(final) > max_keep:
-                _record_cutoff(feed_name, "share", [c.at_uri for c in final[max_keep:] if c.at_uri])
-                final = final[:max_keep]
-
-        final_uris = [c.at_uri for c in final if c.at_uri]
-
-        if collector and n_retrieved > 0:
-            collector.record(
-                "feed.slate.kept_share",
-                len(final_uris) / n_retrieved,
-                feed_name=feed_name,
-            )
-
-        if not final_uris and pre_cut_uris:
-            # The quality gates rejected everything we retrieved.
-            if collector:
-                collector.record("feed.slate.empty_after_cutoff_count", 1, feed_name=feed_name)
-            if EMPTY_SLATE_FAIL_OPEN:
-                logger.warning(
-                    "Slate cutoffs emptied feed '%s' (%d candidates retrieved); failing open",
-                    feed_name,
-                    n_retrieved,
-                )
-                final_uris = pre_cut_uris
-
-        if rec is not None:
-            rec.record_final_order(final_uris)
-
-    return PipelineResult(final_uris, low_score_uris)
+#
+# The pipeline itself (generate → rank → cutoffs → MMR) lives in
+# lib/slate_pipeline.py, shared with the slate API. This router owns what wraps
+# it: preferences, pins, pagination, the feed cache and the debug document.
 
 
 def _with_purpose_weights(feed_cfg: FeedConfig, purpose: float) -> FeedConfig:
@@ -678,19 +465,12 @@ def _with_politics_multiplier(feed_cfg: FeedConfig, politics: float) -> FeedConf
         return feed_cfg
 
     return feed_cfg.model_copy(
-        update={
-            "rank_request_template": rank_template.model_copy(
-                update={"politics": politics}
-            )
-        }
+        update={"rank_request_template": rank_template.model_copy(update={"politics": politics})}
     )
 
 
 def _source_generators(
     weights: SourceWeightsDocument,
-    *,
-    include_network_likes: bool,
-    fallback_radius: int,
 ) -> list[GeneratorSpec]:
     """Build a request-local candidate mix from an atomic source preference."""
     if (
@@ -704,14 +484,9 @@ def _source_generators(
         ("followed_users", weights.following),
         ("two_tower", weights.authors_topics),
         ("popularity", weights.popular),
+        ("network_likes", weights.network_likes),
+        ("llm_query_vector", weights.llm),
     ]
-    if include_network_likes:
-        configured.append(("network_likes", weights.network_likes))
-    else:
-        total = sum(weight for _, weight in configured)
-        if total <= 0:
-            return SOCIAL_RADIUS_PRESETS_NO_NETWORK_LIKES[fallback_radius]
-        configured = [(name, weight / total) for name, weight in configured]
 
     return [GeneratorSpec(name=name, weight=weight) for name, weight in configured if weight > 0]
 
@@ -722,7 +497,6 @@ class _ConfiguredGeneration:
     effective_preferences: FeedPreferencesDocument
     generators_override: dict[str, list[GeneratorSpec]]
     max_age_hours: int
-    applied_social_radius: int | None
     preference_fingerprint: str
 
 
@@ -730,7 +504,6 @@ def _configured_generation(
     feed_name: str,
     user_doc: UserDocument | None,
     *,
-    network_likes_enabled: bool,
     preference_patch: FeedPreferencesDocument | None = None,
 ) -> _ConfiguredGeneration:
     """Resolve every settings-controlled input shared by serving and Preview."""
@@ -748,45 +521,21 @@ def _configured_generation(
     if "politics" in controls:
         assert effective.politics is not None
         feed_cfg = _with_politics_multiplier(feed_cfg, effective.politics)
+    if "author_penalty" in controls or "topic_penalty" in controls:
+        assert effective.author_penalty is not None
+        assert effective.topic_penalty is not None
+        feed_cfg = feed_cfg.model_copy(
+            update={
+                "author_penalty_setting": effective.author_penalty,
+                "topic_penalty_setting": effective.topic_penalty,
+            }
+        )
 
     generators_override: dict[str, list[GeneratorSpec]] = {}
-    applied_social_radius: int | None = None
-    uses_network_likes = feed_name in (
-        "your-feed",
-        "unranked-your-feed",
-        "cutoff-preview",
-    )
-    if uses_network_likes and "source_weights" in controls:
+    if "source_weights" in controls:
         source_weights = effective.source_weights
         assert source_weights is not None
-        preference_key = FEEDS[feed_name].preference_source or feed_name
-        stored = user_doc.feed_preferences.get(preference_key) if user_doc is not None else None
-        has_custom_weights = (
-            preference_patch is not None and "source_weights" in preference_patch.model_fields_set
-        ) or (stored is not None and stored.source_weights is not None)
-        legacy_radius = (
-            stored.social_radius
-            if stored is not None and stored.social_radius is not None
-            else user_doc.social_radius
-            if user_doc is not None
-            else DEFAULT_SOCIAL_RADIUS
-        )
-        if not has_custom_weights:
-            applied_social_radius = legacy_radius
-
-        if network_likes_enabled or has_custom_weights:
-            generators = _source_generators(
-                source_weights,
-                # The rollout flag controls legacy/default mixes only. Once a
-                # user has explicitly saved source weights, dropping their
-                # Network Likes allocation would make MySky disagree with the
-                # Settings UI (100% would even fall back to a legacy preset).
-                include_network_likes=network_likes_enabled or has_custom_weights,
-                fallback_radius=legacy_radius,
-            )
-        else:
-            generators = SOCIAL_RADIUS_PRESETS_NO_NETWORK_LIKES[legacy_radius]
-        generators_override = {"generators": generators}
+        generators_override = {"generators": _source_generators(source_weights)}
 
     freshness_index = (
         int(effective.freshness)
@@ -811,7 +560,6 @@ def _configured_generation(
         effective_preferences=effective,
         generators_override=generators_override,
         max_age_hours=max_age_hours,
-        applied_social_radius=applied_social_radius,
         preference_fingerprint=preference_fingerprint,
     )
 
@@ -827,7 +575,6 @@ async def _run_pipeline_capturing(
     request_id: str,
     regenerated: bool,
     debug_enabled: bool,
-    applied_social_radius: int | None = None,
 ) -> tuple[FeedSnapshotDocument, list[str]]:
     """Run the ranking pipeline, capturing a lightweight snapshot for every
     feed load and a full debug document for debug-flagged users.
@@ -836,69 +583,30 @@ async def _run_pipeline_capturing(
     transparency API can re-render any served feed.  The full debug document
     (for the CLI tool) is written in a background task only when
     ``debug_enabled`` is true.
-
-    The recorder is always installed (not just when ``debug_enabled``) since
-    the snapshot is built for every request; ``_run_ranking_pipeline``'s own
-    return value carries the URIs cut for low rank score so the caller can
-    persist them as discarded, alongside the snapshot.
-
-    A PipelineContext is also installed for every render so degradation events
-    and the feed.render.degraded_count metric are always tracked. fail_fast=False
-    for now; PostHog per-user flag (issue 279) will pass it in when implemented.
     """
-    recorder = FeedDebugRecorder(feed_name=feed_name, regenerated=regenerated)
-    generated_at = datetime.now(UTC)
-    ctx = PipelineContext(feed_name=feed_name)
-
-    with feed_debug_scope(recorder), pipeline_context_scope(ctx):
-        pipeline_result = await _run_ranking_pipeline(
-            feed_cfg, gen_request, request.app.state.es, feed_name=feed_name
-        )
-
-    # Emit once only after the pipeline has returned successfully. A render can
-    # accumulate several degradation events, so attribute it to the first
-    # failure: this preserves the counter's "degraded renders" meaning (and its
-    # ratio denominator) while making the primary stage/component actionable.
-    # Later events remain in the PipelineContext for debug capture. Early-return
-    # fallbacks (for example, every generator yielding no candidates) still pass
-    # through here, unlike an emitter at the bottom of _run_ranking_pipeline.
-    if ctx.degradations and not ctx.fail_fast:
-        if collector := get_metric_collector():
-            primary = ctx.degradations[0]
-            collector.record(
-                "feed.render.degraded_count",
-                1,
-                feed_name=ctx.feed_name,
-                stage=primary.stage.value,
-                component=primary.component,
-            )
-
-    expires_at = generated_at + timedelta(seconds=FEED_SNAPSHOT_RETENTION_SECONDS)
-    snapshot = recorder.build_pipeline_metadata(
+    capture = await run_pipeline_capturing(
+        request.app.state.es,
+        feed_cfg,
+        gen_request,
+        feed_name=feed_name,
         request_id=request_id,
-        generated_at=generated_at,
-        expires_at=expires_at,
-        applied_social_radius=applied_social_radius,
-        api_release_sha=api_release_sha(),
+        regenerated=regenerated,
     )
 
     # Full debug document only for debug-flagged users, in background.
     if debug_enabled:
         _spawn_background(
-            _write_feed_debug(request, db, recorder, request_id, user_did, generated_at)
+            _write_feed_debug(
+                request, db, capture.recorder, request_id, user_did, capture.snapshot.generated_at
+            )
         )
 
-    return snapshot, pipeline_result.low_score_uris
+    return capture.snapshot, capture.discarded_uris
 
 
 def _feed_request_timeout_sec() -> float:
-    """Internal deadline for the feed pipeline, read fresh per call so it can
-    be overridden per-request in tests. Set below the Bluesky AppView's 10s
-    abort on getFeedSkeleton calls (see #291) so a downstream hang (ES,
-    ranker) surfaces as a logged 504 instead of losing the race against the
-    client's own timeout with nothing recorded.
-    """
-    return float(os.environ.get("GE_FEED_REQUEST_TIMEOUT_SEC", "9"))
+    """See ``lib.slate_pipeline.feed_request_timeout_sec``; kept as a seam for tests."""
+    return feed_request_timeout_sec()
 
 
 async def _run_pipeline_capturing_with_timeout(
@@ -912,7 +620,6 @@ async def _run_pipeline_capturing_with_timeout(
     request_id: str,
     regenerated: bool,
     debug_enabled: bool,
-    applied_social_radius: int | None = None,
 ) -> tuple[FeedSnapshotDocument, list[str]]:
     """Enforce ``GE_FEED_REQUEST_TIMEOUT_SEC`` around ``_run_pipeline_capturing``."""
     try:
@@ -927,7 +634,6 @@ async def _run_pipeline_capturing_with_timeout(
                 request_id=request_id,
                 regenerated=regenerated,
                 debug_enabled=debug_enabled,
-                applied_social_radius=applied_social_radius,
             ),
             timeout=_feed_request_timeout_sec(),
         )
@@ -943,8 +649,14 @@ async def _run_pipeline_capturing_with_timeout(
 def _snapshot_page(
     snapshot: FeedSnapshotDocument,
     uris: list[str],
+    *,
+    offset: int = 0,
 ) -> FeedSnapshotDocument:
-    """Restrict pipeline metadata to posts actually returned in one page."""
+    """Restrict pipeline metadata to posts actually returned in one page.
+
+    *offset* is the page's position in its batch, which orders pages of one
+    batch when their background snapshot writes land out of order.
+    """
     meta_by_uri = {meta.at_uri: meta for meta in snapshot.items_meta}
     items_meta = [meta_by_uri.get(uri, PipelineItemMeta(at_uri=uri)) for uri in uris]
     diagnostics = [
@@ -964,6 +676,7 @@ def _snapshot_page(
             "items": uris,
             "items_meta": items_meta,
             "generator_diagnostics": diagnostics,
+            "page_offset": offset,
         }
     )
 
@@ -973,13 +686,16 @@ def _snapshot_page(
 # ---------------------------------------------------------------------------
 
 BATCH_MULTIPLIER = 5  # how many pages of results to fetch for each cursor session
-MAX_BATCH_SIZE = 100  # default maximum number of results per cursor session
-EXPANDED_MAX_BATCH_SIZE = 200
+MAX_BATCH_SIZE = 200  # maximum number of candidates per cursor session
+# Upper bound on items in one cursor session's cache document. Each item
+# carries ~800 bytes of items_meta, and Firestore rejects documents over
+# 1 MiB, so an unbounded deep scroll eventually fails every append.
+MAX_CURSOR_SESSION_ITEMS = 1000
 
 
-def _batch_size(limit: int, max_batch_size: int = MAX_BATCH_SIZE) -> int:
+def _batch_size(limit: int) -> int:
     """How many candidates to pre-generate for a new cursor session."""
-    return min(limit * BATCH_MULTIPLIER, max_batch_size)
+    return min(limit * BATCH_MULTIPLIER, MAX_BATCH_SIZE)
 
 
 def _get_feed_cache(request: Request) -> FeedCache:
@@ -1002,6 +718,30 @@ def _similarity_scores_from_items_meta(items_meta: list[PipelineItemMeta]) -> di
         for meta in items_meta
         if meta.diversification is not None
     }
+
+
+def _heavy_ranker_scores_from_items_meta(
+    items_meta: list[PipelineItemMeta]
+) -> dict[str, float]:
+    """Build an ``{at_uri: heavy_ranker_score}`` lookup from pipeline metadata.
+
+    Only actual predictions belong in interaction analytics. Never fall back to
+    ``score``: imputed scores and older metadata lack prediction provenance.
+    """
+    uri_score_map: dict[str, float] = {}
+    for meta in items_meta:
+        for model_score in meta.model_scores:
+            if model_score.name == 'heavy_ranker' and model_score.raw_score is not None:
+                uri_score_map[meta.at_uri] = model_score.raw_score
+    return uri_score_map
+
+
+def _author_dids_from_items_meta(items_meta: list[PipelineItemMeta]) -> dict[str, str | None]:
+    """Build an ``{at_uri: author_did}`` lookup from pipeline metadata.
+
+    Items without an author DID are absent from the result.
+    """
+    return {meta.at_uri: meta.author_did for meta in items_meta if meta.author_did is not None}
 
 
 def _record_similarity_metric(
@@ -1038,15 +778,85 @@ def _record_similarity_metric(
     )
 
 
+def _pinned_post_uris(feed_cfg: FeedConfig) -> set[str]:
+    """All top-post variants that must never leak into the organic slate."""
+    if feed_cfg.pinned_post_uri is None:
+        return set()
+    return {
+        uri
+        for uri in (
+            feed_cfg.pinned_post_uri,
+            feed_cfg.explore_pinned_post_uri,
+            feed_cfg.returning_pinned_post_uri,
+        )
+        if uri
+    }
+
+
+def _is_explore_preview(cursor: str | None,requested_limit: int) -> bool:
+    # Bluesky's Explore preview prefetches at most eight posts. Keep the
+    # one-item AppView reachability probe on the normal path, and do not treat
+    # larger first-page requests as Explore traffic.
+    return cursor is None and 2 <= requested_limit <= 8
+
+
+def _has_visited_settings(user_doc: UserDocument | None) -> bool:
+    return user_doc is not None and user_doc.settings_visited_at is not None
+
+
+def _select_pinned_post_uri(
+    feed_name: str,
+    feed_cfg: FeedConfig,
+    is_explore_preview: bool,
+    user_doc: UserDocument | None,
+) -> str | None:
+    """Choose the first-page top post for the Bluesky surface and user state."""
+    if feed_cfg.pinned_post_uri is None:
+        return None
+    if feed_name != "your-feed":
+        return feed_cfg.pinned_post_uri
+    if is_explore_preview:
+        return feed_cfg.explore_pinned_post_uri or feed_cfg.pinned_post_uri
+    if _has_visited_settings(user_doc):
+        return feed_cfg.returning_pinned_post_uri or feed_cfg.pinned_post_uri
+    return feed_cfg.pinned_post_uri
+
+
+def _select_favorite_video_post_uri(
+    feed_cfg: FeedConfig,
+    is_explore_preview: bool,
+    user_doc: UserDocument | None,
+) -> str | None:
+    """Roll for the "how to favorite this feed" video on a first-page load.
+
+    Only users outside Explore who have not visited Settings are eligible; they
+    get the video on ``FAVORITE_VIDEO_POST_PROBABILITY`` of their loads.
+    """
+    if feed_cfg.favorite_video_post_uri is None:
+        return None
+    if is_explore_preview or _has_visited_settings(user_doc):
+        return None
+    if random.random() >= FAVORITE_VIDEO_POST_PROBABILITY:
+        return None
+    return feed_cfg.favorite_video_post_uri
+
+
 # ---------------------------------------------------------------------------
 # feedContext helpers
 # ---------------------------------------------------------------------------
 
 
 def _make_feed_context(
-    user_did: str, feed_name: str, request_id: str, *, load_test: bool = False
+    user_did: str,
+    feed_name: str,
+    request_id: str,
+    *,
+    post_uri: str,
+    load_test: bool = False,
+    heavy_ranker_score: float | None = None,
+    author_did: str | None = None,
 ) -> str:
-    """Build the signed feedContext token shared by every item in a response.
+    """Build a signed feedContext token for one feed item.
 
     ``request_id`` doubles as the feed-cache key, so the served item order can be
     recovered from the cache during its TTL window.
@@ -1061,13 +871,49 @@ def _make_feed_context(
             feed=feed_name,
             rid=request_id,
             iat=int(time.time()),
+            uri=post_uri,
             lt=load_test,
+            hrs=heavy_ranker_score,
+            adid=author_did,
         )
     )
 
 
-def _skeleton_items(uris: list[str], feed_context: str | None) -> list[SkeletonItem]:
-    return [SkeletonItem(post=uri, feed_context=feed_context) for uri in uris]
+def _skeleton_items(
+    uris: list[str],
+    items_meta: list[PipelineItemMeta],
+    *,
+    user_did: str | None,
+    feed_name: str,
+    request_id: str,
+    load_test: bool = False,
+) -> list[SkeletonItem]:
+    """Attach each post's metadata to its signed interaction token.
+
+    Metadata is joined by URI because pages can reorder or omit cached items.
+    Injected posts and older cache entries may have no metadata. Anonymous
+    responses omit tokens because there is no user to attribute interactions to.
+    """
+    if user_did is None:
+        return [SkeletonItem(post=uri) for uri in uris]
+
+    heavy_ranker_score_by_uri = _heavy_ranker_scores_from_items_meta(items_meta)
+    author_did_by_uri = _author_dids_from_items_meta(items_meta)
+    return [
+        SkeletonItem(
+            post=uri,
+            feed_context=_make_feed_context(
+                user_did,
+                feed_name,
+                request_id,
+                post_uri=uri,
+                load_test=load_test,
+                heavy_ranker_score=heavy_ranker_score_by_uri.get(uri),
+                author_did=author_did_by_uri.get(uri),
+            ),
+        )
+        for uri in uris
+    ]
 
 
 # Fire-and-forget background tasks (Firestore session writes, …). Keeping a
@@ -1083,6 +929,58 @@ def _spawn_background(coro) -> asyncio.Task:
     return task
 
 
+async def drain_background_tasks(timeout: float) -> None:
+    """Wait up to *timeout* seconds for in-flight background writes at shutdown.
+
+    Snapshot, session and discard writes run after the response is sent, so a
+    scale-down would otherwise cancel them mid-transaction.
+    """
+    pending = list(_background_tasks)
+    if not pending:
+        return
+    _done, still_pending = await asyncio.wait(pending, timeout=timeout)
+    if still_pending:
+        logger.warning("Abandoning %d background tasks at shutdown", len(still_pending))
+
+
+async def user_exclusions(
+    db,
+    user_did: str,
+    *,
+    include_seen: bool,
+    include_discarded: bool,
+) -> list[str]:
+    """The user's recently-seen posts and discarded unusable or low-scoring posts.
+
+    Fail-soft on each source: a Firestore hiccup should degrade the feature
+    (possible repeats) rather than break feed serving, so errors are logged and
+    yield an empty list. Shared with the slate API, which applies both.
+    """
+
+    async def _seen() -> list[str]:
+        if not include_seen:
+            return []
+        try:
+            async with firestore_op(logger, "seen_posts_get"):
+                return await get_recent_seen_uris(db, user_did)
+        except Exception:
+            logger.exception("Failed to fetch seen posts for user '%s'", user_did)
+            return []
+
+    async def _discarded() -> list[str]:
+        if not include_discarded:
+            return []
+        try:
+            async with firestore_op(logger, "discarded_posts_get"):
+                return await get_recent_discarded_uris(db, user_did)
+        except Exception:
+            logger.exception("Failed to fetch discarded posts for user '%s'", user_did)
+            return []
+
+    seen_uris, discarded_uris = await asyncio.gather(_seen(), _discarded())
+    return [*seen_uris, *discarded_uris]
+
+
 async def _generation_exclusions(
     db,
     user_did: str,
@@ -1092,33 +990,17 @@ async def _generation_exclusions(
 ) -> list[str]:
     """Fetch post URIs to exclude from candidate generation, de-duped.
 
-    Combines the user's recently-seen posts (for feeds with
-    ``exclude_seen_posts``) and posts previously discarded for low rank score
-    (for feeds with a ``min_rank_score`` floor).  Fail-soft on each source: a
-    Firestore hiccup should degrade the feature (possible repeats) rather than
-    break feed serving, so errors are logged and yield an empty list.
+    Combines every contextual top-post URI, the user's recently-seen posts (for feeds with
+    ``exclude_seen_posts``) and previously discarded unusable or low-scoring posts
+    (for feeds with a ``min_rank_score`` floor).
     """
-
-    async def _seen() -> list[str]:
-        if not include_seen or not feed_cfg.exclude_seen_posts:
-            return []
-        try:
-            return await get_recent_seen_uris(db, user_did)
-        except Exception:
-            logger.exception("Failed to fetch seen posts for user '%s'", user_did)
-            return []
-
-    async def _discarded() -> list[str]:
-        if feed_cfg.min_rank_score is None:
-            return []
-        try:
-            return await get_recent_discarded_uris(db, user_did)
-        except Exception:
-            logger.exception("Failed to fetch discarded posts for user '%s'", user_did)
-            return []
-
-    seen_uris, discarded_uris = await asyncio.gather(_seen(), _discarded())
-    return list(dict.fromkeys(seen_uris + discarded_uris))
+    user_uris = await user_exclusions(
+        db,
+        user_did,
+        include_seen=include_seen and feed_cfg.exclude_seen_posts,
+        include_discarded=feed_cfg.min_rank_score is not None,
+    )
+    return list(dict.fromkeys([*sorted(_pinned_post_uris(feed_cfg)), *user_uris]))
 
 
 async def generate_feed_preview(
@@ -1144,39 +1026,26 @@ async def generate_feed_preview(
 
     user_doc = await get_user(db, user_did)
 
-    uses_network_likes_flag = feed_name in (
-        "your-feed",
-        "unranked-your-feed",
-        "cutoff-preview",
-    )
-    flag_keys = [FAIL_FAST_FLAG, EXPANDED_CANDIDATE_BATCH_FLAG]
-    if uses_network_likes_flag:
-        flag_keys.append(NETWORK_LIKES_FLAG)
-
     posthog_client = get_posthog_client()
     feature_flags = (
         await asyncio.to_thread(
             evaluate_feature_flags,
             posthog_client,
             user_did,
-            flag_keys,
+            [FAIL_FAST_FLAG],
         )
         if posthog_client is not None
-        else {}
+        else None
     )
-    set_fail_fast_for_request(feature_flags.get(FAIL_FAST_FLAG, False))
-    max_batch_size = (
-        EXPANDED_MAX_BATCH_SIZE
-        if feature_flags.get(EXPANDED_CANDIDATE_BATCH_FLAG, False)
-        else MAX_BATCH_SIZE
+    set_fail_fast_for_request(
+        bool(feature_flags.get_flag(FAIL_FAST_FLAG)) if feature_flags is not None else False
     )
 
+    # Lets the followed-users cache leave this user's TTL refresh to the job.
+    set_precompute_user(bool(user_doc and user_doc.precompute_artifacts))
     configured = _configured_generation(
         feed_name,
         user_doc,
-        network_likes_enabled=(
-            True if posthog_client is None else feature_flags.get(NETWORK_LIKES_FLAG, False)
-        ),
         preference_patch=preference_patch,
     )
     exclude_uris = await _generation_exclusions(
@@ -1191,7 +1060,7 @@ async def generate_feed_preview(
             # A preview is inspectable page by page, so retain the complete
             # initial ranked batch instead of sizing generation around only
             # the first visible page.
-            "num_candidates": max_batch_size,
+            "num_candidates": MAX_BATCH_SIZE,
             "exclude_uris": exclude_uris,
             "max_age_hours": configured.max_age_hours,
             **configured.generators_override,
@@ -1199,7 +1068,7 @@ async def generate_feed_preview(
     )
 
     request_id = uuid.uuid4().hex
-    snapshot, _low_score_uris = await _run_pipeline_capturing_with_timeout(
+    snapshot, _discarded_uris = await _run_pipeline_capturing_with_timeout(
         request,
         db,
         configured.feed_cfg,
@@ -1209,10 +1078,10 @@ async def generate_feed_preview(
         request_id=request_id,
         regenerated=False,
         debug_enabled=False,
-        applied_social_radius=configured.applied_social_radius,
     )
 
-    cached_uris = snapshot.items
+    preview_pin_uris = _pinned_post_uris(configured.feed_cfg)
+    cached_uris = [uri for uri in snapshot.items if uri not in preview_pin_uris]
     meta_by_uri = {meta.at_uri: meta for meta in snapshot.items_meta}
     cached_meta = [meta_by_uri[uri] for uri in cached_uris if uri in meta_by_uri]
     expires_at = datetime.now(UTC) + timedelta(seconds=DEFAULT_TTL_SECONDS)
@@ -1229,7 +1098,6 @@ async def generate_feed_preview(
             items=cached_uris,
             items_meta=cached_meta,
             generator_diagnostics=snapshot.generator_diagnostics,
-            applied_social_radius=configured.applied_social_radius,
             user_did=user_did,
             feed_name=feed_name,
             generated_at=snapshot.generated_at,
@@ -1265,7 +1133,7 @@ async def generate_feed_preview(
 async def _record_discarded(
     db, user_did: str, post_uris: list[str], *, load_test: bool = False
 ) -> None:
-    """Persist low-rank-score post URIs in the background; failures are logged.
+    """Persist discarded post URIs in the background; failures are logged.
 
     Load-test traffic writes to the user's separate load-test bucket so the
     exclusion path is exercised without polluting their real discarded set.
@@ -1274,6 +1142,274 @@ async def _record_discarded(
         await record_discarded_posts(db, user_did, post_uris, load_test=load_test)
     except Exception:
         logger.exception("Failed to record discarded posts for user '%s'", user_did)
+
+
+READY_SLATE_SHADOW_METRIC = "feed.ready_slate.shadow_age_seconds"
+
+
+def _record_ready_slate_shadow(previous: FeedActivityDocument | None) -> None:
+    """Record how old a per-user ready slate would be at this first-page load.
+
+    Issue #633 proposes serving first pages from the user's most recent render
+    when it is recent enough. This measures that hit rate without changing
+    behaviour: the age of the previous render (``basis=renders``) and, because
+    the proposal also refreshes a stale slate when an AppView check arrives,
+    the age of the newer of the previous render and check
+    (``basis=renders_or_checks``). Loads with no earlier render are counted in
+    ``feed.ready_slate.shadow_no_prior_count``.
+    """
+    collector = get_metric_collector()
+    if collector is None:
+        return
+    now = datetime.now(UTC)
+    last_render = previous.last_render_at if previous is not None else None
+    last_check = previous.last_check_at if previous is not None else None
+    if not isinstance(last_render, datetime):
+        collector.record("feed.ready_slate.shadow_no_prior_count", 1)
+        return
+    collector.record(
+        READY_SLATE_SHADOW_METRIC,
+        max(0.0, (now - last_render).total_seconds()),
+        basis="renders",
+    )
+    newest = max(last_render, last_check) if isinstance(last_check, datetime) else last_render
+    collector.record(
+        READY_SLATE_SHADOW_METRIC,
+        max(0.0, (now - newest).total_seconds()),
+        basis="renders_or_checks",
+    )
+
+
+# Cursor-session prefetch: when a reader is served the session's last full page,
+# the next batch is generated in the background so their next page comes from
+# the cache instead of waiting on the pipeline. The lease keeps two instances
+# from generating the same batch; a reader that arrives while it is held waits
+# up to PREFETCH_WAIT_SECONDS for it before generating the batch itself.
+PREFETCH_LEASE_SECONDS = 15.0
+PREFETCH_WAIT_SECONDS = 4.0
+PREFETCH_POLL_SECONDS = 0.25
+
+
+def _prefetch_in_progress(cache_doc: FeedCacheDocument) -> bool:
+    return prefetch_lease_held(cache_doc, PREFETCH_LEASE_SECONDS)
+
+
+async def _wait_for_prefetch(
+    feed_cache: FeedCache, request_id: str, offset: int
+) -> FeedCacheDocument | None:
+    """Poll the session until a prefetched batch covers *offset* or the lease ends.
+
+    Returns the latest document read (``None`` if it disappeared); the caller
+    decides whether it now covers the requested page.
+    """
+    deadline = time.monotonic() + PREFETCH_WAIT_SECONDS
+    latest: FeedCacheDocument | None = None
+    outcome = "timed_out"
+    while time.monotonic() < deadline:
+        await asyncio.sleep(PREFETCH_POLL_SECONDS)
+        async with firestore_op(logger, "feed_cache_get", cache_id=request_id):
+            latest = await feed_cache.retrieve_document(request_id)
+        if latest is None:
+            outcome = "expired"
+            break
+        if len(latest.items) > offset:
+            outcome = "served"
+            break
+        if not _prefetch_in_progress(latest):
+            outcome = "abandoned"
+            break
+    if collector := get_metric_collector():
+        collector.record("feed.cache.prefetch_wait_count", 1, outcome=outcome)
+    return latest
+
+
+def _record_served_pending_discards(
+    db,
+    feed_cache: FeedCache,
+    request_id: str,
+    cache_doc: FeedCacheDocument,
+    *,
+    served_through: int,
+    user_did: str,
+    load_test: bool,
+) -> None:
+    """Record a prefetched batch's low-score discards once a page of it is served.
+
+    A prefetched batch the reader never reaches must not exclude its rejected
+    posts from their later feeds, so its discards wait on the session until then.
+    """
+    start = cache_doc.pending_discards_from
+    if not cache_doc.pending_discards or start is None or served_through <= start:
+        return
+    _spawn_background(
+        _record_discarded(db, user_did, list(cache_doc.pending_discards), load_test=load_test)
+    )
+    _spawn_background(_clear_pending_discards(feed_cache, request_id))
+
+
+async def _clear_pending_discards(feed_cache: FeedCache, request_id: str) -> None:
+    try:
+        await feed_cache.clear_pending_discards(request_id)
+    except Exception:
+        logger.warning("Failed to clear pending discards for '%s'", request_id, exc_info=True)
+
+
+async def _prefetch_next_batch(
+    request: Request,
+    db,
+    feed_cache: FeedCache,
+    feed_cfg: FeedConfig,
+    *,
+    request_id: str,
+    stored_items: list[str],
+    excluded_uris: list[str],
+    exclusions,
+    user_did: str,
+    feed_name: str,
+    limit: int,
+    max_age_hours: int,
+    generators_override: dict,
+    contextual_pin_uris: set[str],
+    debug_enabled: bool,
+    load_test: bool,
+) -> None:
+    """Generate and append the session's next batch ahead of the reader.
+
+    Mirrors the end-of-batch regeneration on the cursor path (same exclusions,
+    batch size and session cap), except that discards are held on
+    the session until the batch is served.
+    """
+    # Label this work's metrics as a prefetch without relabelling the cursor
+    # request it was spawned from.
+    detach_feed_timing()
+    set_request_shape(page="prefetch", surface="feed")
+    collector = get_metric_collector()
+
+    def record(outcome: str) -> None:
+        if collector is not None:
+            collector.record("feed.cache.prefetch_count", 1, feed_name=feed_name, outcome=outcome)
+
+    try:
+        claimed = await feed_cache.claim_prefetch(request_id, lease_seconds=PREFETCH_LEASE_SECONDS)
+    except Exception:
+        logger.warning("Failed to claim prefetch for '%s'", request_id, exc_info=True)
+        record("failed")
+        return
+    if not claimed:
+        record("lease_held")
+        return
+
+    appended = False
+    try:
+        session_room = MAX_CURSOR_SESSION_ITEMS - len(stored_items)
+        excluded = await exclusions()
+        gen_request = feed_cfg.gen_request_template.model_copy(
+            update={
+                "user_did": user_did,
+                "num_candidates": min(_batch_size(limit), session_room),
+                "exclude_uris": list(dict.fromkeys([*excluded_uris, *excluded])),
+                "max_age_hours": max_age_hours,
+                **generators_override,
+            }
+        )
+        generated_snapshot, discarded_uris = await _run_pipeline_capturing_with_timeout(
+            request,
+            db,
+            feed_cfg,
+            gen_request,
+            feed_name=feed_name,
+            user_did=user_did,
+            request_id=request_id,
+            regenerated=True,
+            debug_enabled=debug_enabled,
+        )
+        if not load_test:
+            await _stamp_feed_activity(db, user_did, feed_name, "last_render_at")
+        new_uris = [
+            uri for uri in generated_snapshot.items if uri not in contextual_pin_uris
+        ][:session_room]
+        if not new_uris:
+            record("empty")
+            return
+        meta_by_uri = {meta.at_uri: meta for meta in generated_snapshot.items_meta}
+        async with firestore_op(logger, "feed_cache_append", cache_id=request_id):
+            updated = await feed_cache.append_document(
+                request_id,
+                new_uris,
+                [meta_by_uri[uri] for uri in new_uris if uri in meta_by_uri],
+                pending_discards=discarded_uris,
+            )
+        appended = updated is not None
+        record("appended" if appended else "expired")
+        if appended and not load_test:
+            # Pages of this batch are served from the cache with the first batch's
+            # metadata; record this generation's diagnostics in the snapshot now.
+            await merge_feed_snapshot(
+                db, user_did, request_id, _snapshot_page(generated_snapshot, [])
+            )
+    except Exception:
+        logger.warning("Cursor prefetch failed for '%s'", request_id, exc_info=True)
+        record("failed")
+    finally:
+        if not appended:
+            try:
+                await feed_cache.release_prefetch(request_id)
+            except Exception:
+                logger.warning("Failed to release prefetch for '%s'", request_id, exc_info=True)
+
+
+async def _store_feed_session(
+    feed_cache: FeedCache,
+    request_id: str,
+    uris: list[str],
+    snapshot: FeedSnapshotDocument,
+    *,
+    user_did: str,
+    feed_name: str,
+    preference_fingerprint: str,
+    load_test: bool,
+) -> None:
+    """Store a freshly generated batch as the cursor session *request_id*."""
+    meta_by_uri = {meta.at_uri: meta for meta in snapshot.items_meta}
+    async with firestore_op(logger, "feed_cache_set", cache_id=request_id):
+        await feed_cache.store_document(
+            request_id,
+            FeedCacheDocument(
+                items=uris,
+                items_meta=[meta_by_uri[uri] for uri in uris if uri in meta_by_uri],
+                generator_diagnostics=snapshot.generator_diagnostics,
+                user_did=user_did,
+                feed_name=feed_name,
+                generated_at=snapshot.generated_at,
+                api_release_sha=snapshot.api_release_sha,
+                expires_at=datetime.now(UTC) + timedelta(seconds=DEFAULT_TTL_SECONDS),
+                preference_fingerprint=preference_fingerprint,
+                load_test=load_test,
+            ),
+        )
+
+
+async def _read_feed_activity(db, user_did: str, feed_name: str) -> FeedActivityDocument | None:
+    """The user's feed-activity document, or ``None`` when it cannot be read."""
+    try:
+        async with firestore_op(logger, "feed_activity_get"):
+            return await get_feed_activity(db, user_did, feed_name)
+    except Exception:
+        logger.exception("Failed to read feed activity for user '%s'", user_did)
+        return None
+
+
+async def _stamp_feed_activity(
+    db, user_did: str, feed_name: str, field: Literal["last_render_at", "last_check_at"]
+) -> None:
+    """Background ``stamp_feed_activity``; failures only lose a shadow-metric sample."""
+    try:
+        await stamp_feed_activity(db, user_did, feed_name, field)
+    except Exception:
+        logger.warning(
+            "Failed to stamp %s for user '%s', feed '%s'", field, user_did, feed_name,
+            exc_info=True,
+        )
 
 
 async def _record_session(
@@ -1285,6 +1421,7 @@ async def _record_session(
     requested_limit: int,
     is_load_test: bool = False,
     is_initial_load: bool = True,
+    record_feed_activity: bool = True,
 ) -> None:
     """Resolve the caller's handle and upsert user + feed-activity docs.
 
@@ -1305,6 +1442,9 @@ async def _record_session(
 
     ``requested_limit`` is the page size the client asked for, tracked because
     the Bluesky app requests different sizes from different surfaces.
+
+    Explore previews set ``record_feed_activity=False`` to keep identity and
+    session analytics without counting a preview as a visit to the feed.
     """
     # Handle resolution goes over the network to the PLC directory, so it fails
     # for reasons that have nothing to do with this user existing — a directory
@@ -1324,6 +1464,8 @@ async def _record_session(
     now = datetime.now(UTC)
 
     try:
+        if await deletion.suppressed(db, user_did):
+            return
         await upsert_user(db, user_did, username, is_load_test=is_load_test)
     except Exception:
         logger.exception("Failed to upsert user '%s' in Firestore", user_did)
@@ -1331,12 +1473,17 @@ async def _record_session(
     if is_load_test:
         return
 
-    try:
-        await upsert_feed_activity(db, user_did, feed_name, is_initial_load=is_initial_load)
-    except Exception:
-        logger.exception(
-            "Failed to record feed activity for user '%s', feed '%s'", user_did, feed_name
-        )
+    if record_feed_activity:
+        try:
+            upsert = await upsert_feed_activity(
+                db, user_did, feed_name, is_initial_load=is_initial_load
+            )
+            if is_initial_load:
+                _record_ready_slate_shadow(upsert.previous)
+        except Exception:
+            logger.exception(
+                "Failed to record feed activity for user '%s', feed '%s'", user_did, feed_name
+            )
 
     try:
         track_session(
@@ -1382,6 +1529,7 @@ async def _write_feed_snapshot_background(
     snapshot,
     *,
     limit: int,
+    injected_post_count: int = 0,
     load_test: bool = False,
 ) -> None:
     """Create or extend the lightweight feed snapshot in a background task.
@@ -1406,18 +1554,22 @@ async def _write_feed_snapshot_background(
             collector.record(
                 "feed.snapshot.posts_requested_count", limit, feed_name=snapshot.feed_name
             )
+            # Injected posts occupy response slots but are excluded from snapshots.
+            generated_posts_requested = limit - injected_post_count
+            # A page filled entirely by injected posts has no generated slots to fulfill.
             collector.record(
                 "feed.snapshot.posts_fulfilled_ratio",
-                posts_returned / limit,
+                posts_returned / generated_posts_requested if generated_posts_requested else 1.0,
                 feed_name=snapshot.feed_name,
             )
-        truncated = await merge_feed_snapshot(
-            db,
-            user_did,
-            request_id,
-            snapshot,
-            enforce_document_cap=not load_test,
-        )
+        async with firestore_op(logger, "snapshot_merge"):
+            truncated = await merge_feed_snapshot(
+                db,
+                user_did,
+                request_id,
+                snapshot,
+                enforce_document_cap=not load_test,
+            )
         if truncated:
             logger.warning(
                 "Feed snapshot reached item limit for user '%s', request '%s'",
@@ -1478,14 +1630,17 @@ async def _record_interactions(db, interactions: list[Interaction]) -> None:
 
     ``interactionSeen`` items are additionally appended to the user's seen-posts
     buckets so they can be excluded from future feed generations -- but only for
-    feeds whose config has ``exclude_seen_posts`` enabled. The raw interaction is
-    always stored regardless.
+    slate feeds and feeds whose config has ``exclude_seen_posts`` enabled. The raw
+    interaction is always stored regardless.
     """
     # Seen URIs collected per user so we can record them with a single write
     # per user after the per-interaction loop. Keyed by (did, load_test) so a
     # load-test session's seen posts land in that user's separate load-test
     # bucket instead of polluting their real exclusion data.
     seen_by_user: dict[tuple[str, bool], list[str]] = {}
+    post_seen_users: set[str] = set()
+    # Written together after the loop: one Firestore commit, not one per item.
+    docs: list[InteractionDocument] = []
 
     # Handles for the PostHog identity properties, memoized so a batch of
     # interactions from one user costs one Firestore read rather than one per
@@ -1507,22 +1662,30 @@ async def _record_interactions(db, interactions: list[Interaction]) -> None:
                 handles[user_did] = None
         return handles[user_did]
 
+    deletion_states: dict[str, dict] = {}
     for ix in interactions:
         payload = decode_feed_context(ix.feed_context or "")
         if payload is None:
             logger.warning("Dropping interaction with missing/invalid feedContext")
             continue
 
+        if payload.did not in deletion_states:
+            deletion_states[payload.did] = await deletion.read_state(db, payload.did)
+        if deletion.blocked(deletion_states[payload.did], payload.iat):
+            continue
         event = _short_event(ix.event)
         if event and event not in INTERACTION_EVENTS:
             logger.warning("Recording interaction with unrecognized event: %s", event)
 
         feed_cfg = FEEDS.get(payload.feed)
+        if event == "interactionSeen" and ix.item and not payload.lt:
+            post_seen_users.add(payload.did)
+        # A token for a feed outside FEEDS was issued by the slate API, whose
+        # generation always excludes seen posts.
         if (
             event == "interactionSeen"
             and ix.item
-            and feed_cfg is not None
-            and feed_cfg.exclude_seen_posts
+            and (feed_cfg is None or feed_cfg.exclude_seen_posts)
         ):
             seen_by_user.setdefault((payload.did, payload.lt), []).append(ix.item)
 
@@ -1541,6 +1704,9 @@ async def _record_interactions(db, interactions: list[Interaction]) -> None:
                     "Failed to update survey_post_last_seen_at for user '%s'", payload.did
                 )
 
+        # Post metadata is valid only for the URI bound into its signed token.
+        # Legacy tokens and mismatched items still record the interaction.
+        metadata_matches = payload.uri is not None and payload.uri == ix.item
         doc = InteractionDocument(
             user_did=payload.did,
             item_uri=ix.item,
@@ -1549,11 +1715,10 @@ async def _record_interactions(db, interactions: list[Interaction]) -> None:
             request_id=payload.rid,
             feed_generated_at=datetime.fromtimestamp(payload.iat, tz=UTC),
             load_test=payload.lt,
+            heavy_ranker_score=payload.hrs if metadata_matches else None,
+            author_did=payload.adid if metadata_matches else None,
         )
-        try:
-            await record_interaction(db, doc)
-        except Exception:
-            logger.exception("Failed to record interaction for user '%s'", payload.did)
+        docs.append(doc)
 
         # Load-test interactions are never sent to PostHog — test traffic must
         # not inflate real analytics.
@@ -1567,17 +1732,44 @@ async def _record_interactions(db, interactions: list[Interaction]) -> None:
                     ix.item,
                     doc.created_at,
                     username=await _handle_for(payload.did),
+                    heavy_ranker_score=doc.heavy_ranker_score,
+                    author_did=doc.author_did,
                 )
             except Exception:
                 logger.exception(
                     "Failed to track PostHog interaction '%s' for user '%s'", event, payload.did
                 )
 
-    for (did, load_test), uris in seen_by_user.items():
+    async def _write_interactions() -> None:
+        if not docs:
+            return
+        try:
+            await record_interactions(db, docs)
+        except Exception:
+            logger.exception(
+                "Failed to record %d interaction(s) for %d user(s)",
+                len(docs),
+                len({doc.user_did for doc in docs}),
+            )
+
+    async def _write_seen(did: str, load_test: bool, uris: list[str]) -> None:
         try:
             await record_seen_posts(db, did, uris, load_test=load_test)
         except Exception:
             logger.exception("Failed to record seen posts for user '%s'", did)
+
+    # The writes are independent, and each logs its own failure.
+    await asyncio.gather(
+        _write_interactions(),
+        *(_write_seen(did, lt, uris) for (did, lt), uris in seen_by_user.items()),
+    )
+
+    for did in post_seen_users:
+        try:
+            if await record_user_post_seen(db, did):
+                await record_feed_settings_state(db, did)
+        except Exception:
+            logger.exception("Failed to classify PostSeen activity for user '%s'", did)
 
 
 # ---------------------------------------------------------------------------
@@ -1598,40 +1790,11 @@ def _feed_name_for_metrics(feed: object) -> str:
     return canonical_feed_name(rkey) or "unknown"
 
 
-def _record_feed_render_metrics(
-    endpoint: Callable[..., Awaitable[FeedSkeletonResponse]],
-) -> Callable[..., Awaitable[FeedSkeletonResponse]]:
-    """Record one success/failure counter around a feed render request."""
-
-    @wraps(endpoint)
-    async def wrapped(*args: object, **kwargs: object) -> FeedSkeletonResponse:
-        feed_name = _feed_name_for_metrics(kwargs.get("feed"))
-        outcome = "success"
-        try:
-            return await endpoint(*args, **kwargs)
-        except HTTPException as exc:
-            outcome = str(exc.status_code)
-            raise
-        except Exception:
-            outcome = "500"
-            raise
-        finally:
-            if collector := get_metric_collector():
-                if outcome == "success":
-                    collector.record(
-                        "feed.render.success_count",
-                        1,
-                        feed_name=feed_name,
-                    )
-                else:
-                    collector.record(
-                        "feed.render.failure_count",
-                        1,
-                        feed_name=feed_name,
-                        status_code=outcome,
-                    )
-
-    return wrapped
+# Success/failure counters for every getFeedSkeleton call, labelled by the
+# feed named in the request's AT URI.
+_record_feed_render_metrics = record_render_metrics(
+    lambda kwargs: _feed_name_for_metrics(kwargs.get("feed"))
+)
 
 
 @router.get("/.well-known/did.json", response_class=JSONResponse)
@@ -1712,15 +1875,14 @@ async def get_feed_skeleton(
         )
 
     feed_cfg = FEEDS[feed_name]
-    # AppView performs a one-item initial request to check that a generator is
-    # reachable. For feeds with a pinned post that response contains only the
-    # pin, so the organic page (and therefore its observability snapshot) is
-    # necessarily empty. It is not a feed slate the user viewed and must not
-    # consume an accepted Settings handoff or mutate user history.
-    is_appview_one_item_check = (
-        cursor is None
-        and limit == 1
-        and request.headers.get("user-agent", "").casefold().startswith("bskyappview")
+    # AppView performs one-item initial requests as freshness/reachability
+    # probes. Regardless of user agent, that response is not a viewed feed
+    # slate and must not consume a Settings handoff or mutate user history.
+    is_appview_one_item_check = cursor is None and limit == 1
+    is_explore_preview = _is_explore_preview(cursor, limit)
+    set_request_shape(
+        page="cursor" if cursor is not None else "check" if is_appview_one_item_check else "first",
+        surface="explore" if is_explore_preview else "feed",
     )
 
     # Cloud Scheduler probe bypass: if GE_PROBE_SECRET is set and the request
@@ -1744,6 +1906,14 @@ async def get_feed_skeleton(
     is_load_test = _lt_did is not None
     if is_load_test:
         is_probe = False
+
+    if (
+        hasattr(request.app.state, "es")
+        and request.app.state.es is not None
+        and not is_load_test
+        and should_sample_freshness(is_probe)
+    ):
+        _spawn_background(record_megastream_freshness(request.app.state.es))
 
     # A logged-out caller has no identity, so nothing that is keyed on a user
     # (Firestore reads and writes, preferences, feature flags, analytics) runs
@@ -1791,6 +1961,10 @@ async def get_feed_skeleton(
             is_anonymous = True
             user_did = ANONYMOUS_DID
 
+    # The caller is authenticated: from here on is feed generation, which is
+    # what feed.request.duration_ms measures (user lookup and flags included).
+    start_feed_timing()
+
     # Tag every metric on this request path (incl. background tasks, which
     # inherit this context at spawn time) with its traffic class so test and
     # probe traffic can be filtered out of dashboards.
@@ -1811,6 +1985,14 @@ async def get_feed_skeleton(
         logger.error("Firestore client not initialized")
         raise HTTPException(status_code=500, detail="Firestore unavailable")
 
+    if not is_anonymous and await deletion.suppressed(db, user_did):
+        # Do not attach identity, personalization, cursor state or tracking while paused.
+        if feed_cfg.logged_out != "serve":
+            return FeedSkeletonResponse(feed=[])
+        is_anonymous = True
+        user_did = ANONYMOUS_DID
+        cursor = None
+
     if not is_anonymous and not is_appview_one_item_check:
         _spawn_background(
             _record_session(
@@ -1821,83 +2003,85 @@ async def get_feed_skeleton(
                 requested_limit=limit,
                 is_load_test=is_load_test,
                 is_initial_load=cursor is None,
+                record_feed_activity=not is_explore_preview,
             )
         )
-
-    uses_network_likes_flag = feed_name in (
-        "your-feed",
-        "unranked-your-feed",
-        "cutoff-preview",
-    )
-    flag_keys = [FAIL_FAST_FLAG, EXPANDED_CANDIDATE_BATCH_FLAG]
-    if uses_network_likes_flag:
-        flag_keys.append(NETWORK_LIKES_FLAG)
+    elif is_appview_one_item_check and not is_anonymous and not is_load_test and not is_probe:
+        _spawn_background(_stamp_feed_activity(db, user_did, feed_name, "last_check_at"))
 
     posthog_client = get_posthog_client()
     # Flags are evaluated per user, and an anonymous caller isn't one: it would
     # be a single synthetic identity shared by every logged-out request. Take
     # the flag defaults instead.
-    feature_flags = (
-        await asyncio.to_thread(
-            evaluate_feature_flags,
-            posthog_client,
-            user_did,
-            flag_keys,
-        )
-        if posthog_client is not None and not is_anonymous
-        else {}
-    )
-    set_fail_fast_for_request(feature_flags.get(FAIL_FAST_FLAG, False))
-    max_batch_size = (
-        EXPANDED_MAX_BATCH_SIZE
-        if feature_flags.get(EXPANDED_CANDIDATE_BATCH_FLAG, False)
-        else MAX_BATCH_SIZE
-    )
+    feature_flag_list = [FAIL_FAST_FLAG]
+
+    async def read_feature_flags():
+        if is_explore_preview or posthog_client is None or is_anonymous:
+            return None
+        async with timed(logger, "posthog.flags.duration_ms", record_metric=True):
+            return await asyncio.to_thread(
+                evaluate_feature_flags,
+                posthog_client,
+                user_did,
+                feature_flag_list,
+            )
 
     # Per-user opt-in: capture pipeline debugging info for this feed load. This
     # costs one extra Firestore read per request; fail-soft so a hiccup degrades
     # to no-debug rather than breaking feed serving.
-    debug_enabled = False
-    user_doc = None
-    preferences_read_succeeded = is_anonymous
-    if not is_anonymous:
+    async def read_user() -> tuple[UserDocument | None, bool]:
+        """The caller's user document, and whether it could be read."""
+        if is_anonymous:
+            return None, True
         try:
-            user_doc = await get_user(db, user_did)
-            preferences_read_succeeded = True
-            debug_enabled = bool(user_doc and user_doc.debug_feeds)
+            async with firestore_op(logger, "get_user"):
+                return await get_user(db, user_did), True
         except Exception:
             logger.exception("Failed to read debug flag for user '%s'", user_did)
+            return None, False
 
+    # A first page needs the user's seen and discarded posts. Which of them to
+    # read depends only on the feed's static config, never on the user's
+    # settings, so start reading them now rather than after the user document.
+    exclusions_task: asyncio.Task[list[str]] | None = None
+    if cursor is None and not is_anonymous and not is_explore_preview:
+        exclusions_task = asyncio.create_task(
+            _generation_exclusions(db, user_did, FEEDS[feed_name])
+        )
+
+    feature_flags, (user_doc, preferences_read_succeeded) = await asyncio.gather(
+        read_feature_flags(), read_user()
+    )
+    set_fail_fast_for_request(
+        bool(feature_flags.get_flag(FAIL_FAST_FLAG)) if feature_flags is not None else False
+    )
+    debug_enabled = bool(user_doc and user_doc.debug_feeds)
+
+    # Lets the followed-users cache leave this user's TTL refresh to the job.
+    set_precompute_user(bool(user_doc and user_doc.precompute_artifacts))
     configured = _configured_generation(
         feed_name,
         user_doc,
-        network_likes_enabled=(
-            True if posthog_client is None else feature_flags.get(NETWORK_LIKES_FLAG, False)
-        ),
     )
     feed_cfg = configured.feed_cfg
     generators_override = configured.generators_override
-    applied_social_radius = configured.applied_social_radius
     max_age_hours = configured.max_age_hours
     preference_fingerprint = configured.preference_fingerprint
+    contextual_pin_uris = _pinned_post_uris(feed_cfg)
+    pinned_post_uri = (
+        _select_pinned_post_uri(feed_name, feed_cfg, is_explore_preview, user_doc)
+        if cursor is None else None
+    )
 
     feed_cache = _get_feed_cache(request)
-
-    def feed_context_for(request_id: str) -> str | None:
-        """Signed interaction token for this response, or None when anonymous.
-
-        ``sendInteractions`` carries no auth of its own — the token is the only
-        thing tying a reported interaction to a user, and a logged-out request
-        has no user to tie it to. Omitting it drops those interactions.
-        """
-        if is_anonymous:
-            return None
-        return _make_feed_context(user_did, feed_name, request_id, load_test=is_load_test)
+    context_user_did = None if is_anonymous else user_did
 
     async def generation_exclusions() -> list[str]:
-        """Post URIs to exclude — none for an anonymous caller, who has no history."""
-        if is_anonymous:
-            return []
+        """Post URIs to exclude, including static pins for anonymous callers."""
+        if is_anonymous or is_explore_preview:
+            return list(_pinned_post_uris(feed_cfg))
+        if exclusions_task is not None:
+            return list(await exclusions_task)
         return await _generation_exclusions(db, user_did, feed_cfg)
 
     async with timed(
@@ -1915,13 +2099,15 @@ async def get_feed_skeleton(
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail="Invalid cursor") from exc
 
-            async with timed(logger, "feedcache_retrieve", cache_id=parsed.id):
+            async with firestore_op(logger, "feed_cache_get", cache_id=parsed.id):
                 cache_doc = await feed_cache.retrieve_document(parsed.id)
             if cache_doc is not None:
                 if (
                     cache_doc.user_did != user_did
                     or cache_doc.feed_name != feed_name
                     or cache_doc.mode == "preview"
+                    # Slate API sessions page only through /slate/generate.
+                    or cache_doc.api_key_id is not None
                 ):
                     logger.warning(
                         "Rejected cursor outside its originating user/feed context",
@@ -1932,7 +2118,7 @@ async def get_feed_skeleton(
                         },
                     )
                     raise HTTPException(status_code=400, detail="Invalid cursor")
-                cached_uris = cache_doc.items
+                cached_uris = [uri for uri in cache_doc.items if uri not in contextual_pin_uris]
                 if (
                     preferences_read_succeeded
                     and cache_doc.preference_fingerprint != preference_fingerprint
@@ -1941,7 +2127,7 @@ async def get_feed_skeleton(
                     # paging through this cursor. Start a new cache session
                     # immediately, retaining only already-delivered URIs as
                     # exclusions so the new slate cannot repeat them.
-                    batch = _batch_size(limit, max_batch_size)
+                    batch = _batch_size(limit)
                     delivered_uris = cached_uris[: min(parsed.offset, len(cached_uris))]
                     excluded = await generation_exclusions()
                     exclude_uris = list(dict.fromkeys([*delivered_uris, *excluded]))
@@ -1955,7 +2141,7 @@ async def get_feed_skeleton(
                             **generators_override,
                         }
                     )
-                    generated_snapshot, low_score_uris = await _run_pipeline_capturing_with_timeout(
+                    generated_snapshot, discarded_uris = await _run_pipeline_capturing_with_timeout(
                         request,
                         db,
                         feed_cfg,
@@ -1965,18 +2151,23 @@ async def get_feed_skeleton(
                         request_id=replacement_request_id,
                         regenerated=True,
                         debug_enabled=debug_enabled,
-                        applied_social_radius=applied_social_radius,
                     )
-                    if low_score_uris and not is_anonymous:
+                    if not is_anonymous and not is_load_test:
+                        _spawn_background(
+                            _stamp_feed_activity(db, user_did, feed_name, "last_render_at")
+                        )
+                    if discarded_uris and not is_anonymous:
                         _spawn_background(
                             _record_discarded(
                                 db,
                                 user_did,
-                                low_score_uris,
+                                discarded_uris,
                                 load_test=is_load_test,
                             )
                         )
-                    replacement_uris = generated_snapshot.items
+                    replacement_uris = [
+                        uri for uri in generated_snapshot.items if uri not in contextual_pin_uris
+                    ]
                     page = replacement_uris[:limit]
                     next_cursor: str | None = None
                     if replacement_uris:
@@ -1990,7 +2181,6 @@ async def get_feed_skeleton(
                                 items=replacement_uris,
                                 items_meta=replacement_meta,
                                 generator_diagnostics=generated_snapshot.generator_diagnostics,
-                                applied_social_radius=applied_social_radius,
                                 user_did=user_did,
                                 feed_name=feed_name,
                                 generated_at=generated_snapshot.generated_at,
@@ -2030,23 +2220,31 @@ async def get_feed_skeleton(
                         batch=parsed.offset // limit,
                     )
                     if not is_probe and not is_anonymous:
-                        await _write_feed_snapshot_background(
-                            db,
-                            user_did,
-                            replacement_request_id,
-                            _snapshot_page(generated_snapshot, page),
-                            limit=limit,
-                            load_test=is_load_test,
+                        _spawn_background(
+                            _write_feed_snapshot_background(
+                                db,
+                                user_did,
+                                replacement_request_id,
+                                _snapshot_page(generated_snapshot, page),
+                                limit=limit,
+                                load_test=is_load_test,
+                            )
                         )
                     return FeedSkeletonResponse(
                         feed=_skeleton_items(
                             page,
-                            feed_context_for(replacement_request_id),
+                            generated_snapshot.items_meta,
+                            user_did=context_user_did,
+                            feed_name=feed_name,
+                            request_id=replacement_request_id,
+                            load_test=is_load_test,
                         ),
                         cursor=next_cursor,
                     )
 
-                if parsed.offset < len(cached_uris):
+                async def serve_from_cache(
+                    cache_doc: FeedCacheDocument, cached_uris: list[str]
+                ) -> FeedSkeletonResponse:
                     # Serve from the existing cached batch.
                     page = cached_uris[parsed.offset : parsed.offset + limit]
                     next_offset = parsed.offset + len(page)
@@ -2061,7 +2259,44 @@ async def get_feed_skeleton(
                     _record_similarity_metric(
                         page, scores_by_uri, feed_name, batch=parsed.offset // limit
                     )
-                    feed_context = feed_context_for(parsed.id)
+                    if not is_probe and not is_anonymous:
+                        _record_served_pending_discards(
+                            db,
+                            feed_cache,
+                            parsed.id,
+                            cache_doc,
+                            served_through=next_offset,
+                            user_did=user_did,
+                            load_test=is_load_test,
+                        )
+                        if (
+                            page
+                            and preferences_read_succeeded
+                            and len(cached_uris) - next_offset < limit
+                            and len(cache_doc.items) < MAX_CURSOR_SESSION_ITEMS
+                        ):
+                            # The reader is on the session's last full page: make the
+                            # next batch now so the next page is served from cache.
+                            _spawn_background(
+                                _prefetch_next_batch(
+                                    request,
+                                    db,
+                                    feed_cache,
+                                    feed_cfg,
+                                    request_id=parsed.id,
+                                    stored_items=list(cache_doc.items),
+                                    excluded_uris=cached_uris,
+                                    exclusions=generation_exclusions,
+                                    user_did=user_did,
+                                    feed_name=feed_name,
+                                    limit=limit,
+                                    max_age_hours=max_age_hours,
+                                    generators_override=generators_override,
+                                    contextual_pin_uris=contextual_pin_uris,
+                                    debug_enabled=debug_enabled,
+                                    load_test=is_load_test,
+                                )
+                            )
                     cached_snapshot = FeedSnapshotDocument(
                         request_id=parsed.id,
                         items=cached_uris,
@@ -2070,25 +2305,68 @@ async def get_feed_skeleton(
                         api_release_sha=cache_doc.api_release_sha,
                         expires_at=cache_doc.expires_at,
                         generator_diagnostics=cache_doc.generator_diagnostics,
-                        applied_social_radius=cache_doc.applied_social_radius,
                         items_meta=cache_doc.items_meta,
                     )
                     if not is_probe and not is_anonymous:
-                        await _write_feed_snapshot_background(
-                            db,
-                            user_did,
-                            parsed.id,
-                            _snapshot_page(cached_snapshot, page),
-                            limit=limit,
-                            load_test=is_load_test,
+                        _spawn_background(
+                            _write_feed_snapshot_background(
+                                db,
+                                user_did,
+                                parsed.id,
+                                _snapshot_page(cached_snapshot, page, offset=parsed.offset),
+                                limit=limit,
+                                load_test=is_load_test,
+                            )
                         )
                     return FeedSkeletonResponse(
-                        feed=_skeleton_items(page, feed_context),
+                        feed=_skeleton_items(
+                            page,
+                            cache_doc.items_meta,
+                            user_did=context_user_did,
+                            feed_name=feed_name,
+                            request_id=parsed.id,
+                            load_test=is_load_test,
+                        ),
                         cursor=next_cursor,
                     )
 
-                # Offset is at or past the end — regenerate with exclusions.
-                batch = _batch_size(limit, max_batch_size)
+
+                if parsed.offset < len(cached_uris):
+                    return await serve_from_cache(cache_doc, cached_uris)
+
+                # A prefetch of the next batch is under way: wait briefly for it
+                # rather than generating the same batch a second time.
+                if _prefetch_in_progress(cache_doc):
+                    prefetched = await _wait_for_prefetch(feed_cache, parsed.id, parsed.offset)
+                    if prefetched is not None:
+                        prefetched_uris = [
+                            uri for uri in prefetched.items if uri not in contextual_pin_uris
+                        ]
+                        if parsed.offset < len(prefetched_uris):
+                            return await serve_from_cache(prefetched, prefetched_uris)
+                        cache_doc, cached_uris = prefetched, prefetched_uris
+
+                # Offset is at or past the end — regenerate with exclusions,
+                # unless the session is already as large as it may grow.
+                session_room = MAX_CURSOR_SESSION_ITEMS - len(cache_doc.items)
+                if session_room <= 0:
+                    if collector := get_metric_collector():
+                        collector.record(
+                            "feed.cache.session_cap_reached_count",
+                            1,
+                            feed_name=feed_name,
+                        )
+                    logger.info(
+                        "Cursor session reached its item cap; ending feed",
+                        extra={
+                            "request_id": parsed.id,
+                            "feed_name": feed_name,
+                            "stored_item_count": len(cache_doc.items),
+                        },
+                    )
+                    return FeedSkeletonResponse(feed=[])
+
+                batch = min(_batch_size(limit), session_room)
                 excluded = await generation_exclusions()
                 # Dedup while preserving order; the cached batch and the
                 # seen/discarded posts can overlap.
@@ -2103,7 +2381,7 @@ async def get_feed_skeleton(
                     }
                 )
 
-                generated_snapshot, low_score_uris = await _run_pipeline_capturing_with_timeout(
+                generated_snapshot, discarded_uris = await _run_pipeline_capturing_with_timeout(
                     request,
                     db,
                     feed_cfg,
@@ -2113,19 +2391,30 @@ async def get_feed_skeleton(
                     request_id=parsed.id,
                     regenerated=True,
                     debug_enabled=debug_enabled,
-                    applied_social_radius=applied_social_radius,
                 )
-                if low_score_uris and not is_anonymous:
+                if not is_anonymous and not is_load_test:
                     _spawn_background(
-                        _record_discarded(db, user_did, low_score_uris, load_test=is_load_test)
+                        _stamp_feed_activity(db, user_did, feed_name, "last_render_at")
                     )
-                new_uris = generated_snapshot.items
+                if discarded_uris and not is_anonymous:
+                    _spawn_background(
+                        _record_discarded(db, user_did, discarded_uris, load_test=is_load_test)
+                    )
+                new_uris = [
+                    uri for uri in generated_snapshot.items if uri not in contextual_pin_uris
+                ][:session_room]
                 if new_uris:
-                    async with timed(logger, "feedcache_append", cache_id=parsed.id):
+                    async with firestore_op(logger, "feed_cache_append", cache_id=parsed.id):
+                        new_meta_by_uri = {
+                            meta.at_uri: meta for meta in generated_snapshot.items_meta
+                        }
+                        new_items_meta = [
+                            new_meta_by_uri[uri] for uri in new_uris if uri in new_meta_by_uri
+                        ]
                         updated = await feed_cache.append_document(
                             parsed.id,
                             new_uris,
-                            generated_snapshot.items_meta,
+                            new_items_meta,
                         )
                     if updated is not None:
                         page = new_uris[:limit]
@@ -2140,18 +2429,26 @@ async def get_feed_skeleton(
                         _record_similarity_metric(
                             page, scores_by_uri, feed_name, batch=parsed.offset // limit
                         )
-                        feed_context = feed_context_for(parsed.id)
                         if not is_probe and not is_anonymous:
-                            await _write_feed_snapshot_background(
-                                db,
-                                user_did,
-                                parsed.id,
-                                _snapshot_page(generated_snapshot, page),
-                                limit=limit,
-                                load_test=is_load_test,
+                            _spawn_background(
+                                _write_feed_snapshot_background(
+                                    db,
+                                    user_did,
+                                    parsed.id,
+                                    _snapshot_page(generated_snapshot, page),
+                                    limit=limit,
+                                    load_test=is_load_test,
+                                )
                             )
                         return FeedSkeletonResponse(
-                            feed=_skeleton_items(page, feed_context),
+                            feed=_skeleton_items(
+                                page,
+                                generated_snapshot.items_meta,
+                                user_did=context_user_did,
+                                feed_name=feed_name,
+                                request_id=parsed.id,
+                                load_test=is_load_test,
+                            ),
                             cursor=next_cursor,
                         )
 
@@ -2159,13 +2456,15 @@ async def get_feed_skeleton(
                     # A cursor session can legitimately exhaust its selected
                     # source. Merge that outcome into the existing session's
                     # diagnostics without replacing posts already served.
-                    await _write_feed_snapshot_background(
-                        db,
-                        user_did,
-                        parsed.id,
-                        _snapshot_page(generated_snapshot, []),
-                        limit=limit,
-                        load_test=is_load_test,
+                    _spawn_background(
+                        _write_feed_snapshot_background(
+                            db,
+                            user_did,
+                            parsed.id,
+                            _snapshot_page(generated_snapshot, []),
+                            limit=limit,
+                            load_test=is_load_test,
+                        )
                     )
 
                 # Append failed or nothing new — end of feed.
@@ -2195,15 +2494,18 @@ async def get_feed_skeleton(
                 and not is_anonymous
                 and not is_load_test
                 and not is_appview_one_item_check
+                and not is_explore_preview
             ):
+                # Keep the Settings handoff available for a full feed open.
                 try:
-                    accepted_request_id = await claim_accepted_feed_slate(
-                        db,
-                        user_did,
-                        feed_name,
-                        claim_grace_seconds=ACCEPTED_SLATE_CLAIM_GRACE_SECONDS,
-                        cache_ttl_seconds=DEFAULT_TTL_SECONDS,
-                    )
+                    async with firestore_op(logger, "accepted_slate_claim"):
+                        accepted_request_id = await claim_accepted_feed_slate(
+                            db,
+                            user_did,
+                            feed_name,
+                            claim_grace_seconds=ACCEPTED_SLATE_CLAIM_GRACE_SECONDS,
+                            cache_ttl_seconds=DEFAULT_TTL_SECONDS,
+                        )
                 except Exception:
                     logger.exception(
                         "Failed to claim accepted feed slate for user '%s' feed '%s'",
@@ -2212,17 +2514,23 @@ async def get_feed_skeleton(
                     )
                     accepted_request_id = None
                 if accepted_request_id is not None:
-                    accepted_cache = await feed_cache.retrieve_document(accepted_request_id)
+                    async with firestore_op(logger, "feed_cache_get"):
+                        accepted_cache = await feed_cache.retrieve_document(accepted_request_id)
                     if (
                         accepted_cache is not None
                         and accepted_cache.mode == "accepted"
                         and accepted_cache.user_did == user_did
                         and accepted_cache.feed_name == feed_name
                     ):
-                        accepted_uris = accepted_cache.items
-                        if feed_cfg.pinned_post_uri:
+                        if exclusions_task is not None:
+                            # The accepted slate is served as-is; generation is skipped.
+                            exclusions_task.cancel()
+                        accepted_uris = [
+                            uri for uri in accepted_cache.items if uri not in contextual_pin_uris
+                        ]
+                        if pinned_post_uri:
                             generated_page = accepted_uris[: max(0, limit - 1)]
-                            page = [feed_cfg.pinned_post_uri, *generated_page]
+                            page = [pinned_post_uri, *generated_page]
                             consumed = len(generated_page)
                         else:
                             generated_page = accepted_uris[:limit]
@@ -2237,7 +2545,7 @@ async def get_feed_skeleton(
                             scores_by_uri,
                             feed_name,
                             batch=0,
-                            exclude_uri=feed_cfg.pinned_post_uri,
+                            exclude_uri=pinned_post_uri,
                         )
                         accepted_snapshot = FeedSnapshotDocument(
                             request_id=accepted_request_id,
@@ -2247,16 +2555,18 @@ async def get_feed_skeleton(
                             api_release_sha=accepted_cache.api_release_sha,
                             expires_at=accepted_cache.expires_at,
                             generator_diagnostics=accepted_cache.generator_diagnostics,
-                            applied_social_radius=accepted_cache.applied_social_radius,
                             items_meta=accepted_cache.items_meta,
                         )
-                        await _write_feed_snapshot_background(
-                            db,
-                            user_did,
-                            accepted_request_id,
-                            _snapshot_page(accepted_snapshot, generated_page),
-                            limit=limit,
-                            load_test=False,
+                        _spawn_background(
+                            _write_feed_snapshot_background(
+                                db,
+                                user_did,
+                                accepted_request_id,
+                                _snapshot_page(accepted_snapshot, generated_page),
+                                limit=limit,
+                                injected_post_count=1 if pinned_post_uri else 0,
+                                load_test=False,
+                            )
                         )
                         next_cursor = (
                             FeedCursor(id=accepted_request_id, offset=consumed).encode()
@@ -2266,7 +2576,11 @@ async def get_feed_skeleton(
                         response = FeedSkeletonResponse(
                             feed=_skeleton_items(
                                 page,
-                                feed_context_for(accepted_request_id),
+                                accepted_cache.items_meta,
+                                user_did=context_user_did,
+                                feed_name=feed_name,
+                                request_id=accepted_request_id,
+                                load_test=is_load_test,
                             ),
                             cursor=next_cursor,
                         )
@@ -2281,7 +2595,7 @@ async def get_feed_skeleton(
                             )
                         return response
 
-            batch = _batch_size(limit, max_batch_size)
+            batch = _batch_size(limit)
             exclude_uris = await generation_exclusions()
             gen_request = feed_cfg.gen_request_template.model_copy(
                 update={
@@ -2298,46 +2612,103 @@ async def get_feed_skeleton(
             # Generated up front so it can key the debug record too.
             request_id = uuid.uuid4().hex
 
-            generated_snapshot, low_score_uris = await _run_pipeline_capturing_with_timeout(
-                request,
-                db,
-                feed_cfg,
-                gen_request,
-                feed_name=feed_name,
-                user_did=user_did,
-                request_id=request_id,
-                regenerated=False,
-                debug_enabled=debug_enabled,
-                applied_social_radius=applied_social_radius,
-            )
-            if low_score_uris and not is_anonymous and not is_appview_one_item_check:
-                _spawn_background(
-                    _record_discarded(db, user_did, low_score_uris, load_test=is_load_test)
+            # Survey eligibility needs the user's feed-activity document. It does not
+            # depend on the pipeline, so read it while the pipeline runs.
+            feed_activity_task: asyncio.Task[FeedActivityDocument | None] | None = None
+            if (
+                feed_cfg.survey_post_uri
+                and not is_anonymous
+                and not is_probe
+                and not is_load_test
+                and not is_appview_one_item_check
+                and not is_explore_preview
+            ):
+                feed_activity_task = asyncio.create_task(
+                    _read_feed_activity(db, user_did, feed_name)
                 )
-            all_uris = generated_snapshot.items
+
+            # Pass the feed load type to all the function nested function calls so that the user
+            # history cache (used for two tower and heavy ranker models) can use it.
+            with user_history_policy_scope("explore" if is_explore_preview else "normal"):
+                generated_snapshot, discarded_uris = await _run_pipeline_capturing_with_timeout(
+                    request,
+                    db,
+                    feed_cfg,
+                    gen_request,
+                    feed_name=feed_name,
+                    user_did=user_did,
+                    request_id=request_id,
+                    regenerated=False,
+                    debug_enabled=debug_enabled,
+                )
+            # An Explore load's rejected candidates should not affect future feed loads.
+            if (
+                discarded_uris
+                and not is_anonymous
+                and not is_appview_one_item_check
+                and not is_explore_preview
+            ):
+                _spawn_background(
+                    _record_discarded(db, user_did, discarded_uris, load_test=is_load_test)
+                )
+            all_uris = [uri for uri in generated_snapshot.items if uri not in contextual_pin_uris]
+
+            # Store the cursor session now, so the write overlaps assembling the page.
+            # Explore only displays a single preview, so it needs no paging state.
+            cache_store_task: asyncio.Task[None] | None = None
+            if all_uris and not is_explore_preview:
+                cache_store_task = asyncio.create_task(
+                    _store_feed_session(
+                        feed_cache,
+                        request_id,
+                        all_uris,
+                        generated_snapshot,
+                        user_did=user_did,
+                        feed_name=feed_name,
+                        preference_fingerprint=preference_fingerprint,
+                        load_test=is_load_test,
+                    )
+                )
 
             # Survey post: eligible for users who loaded the feed at least 3 times
             # and haven't seen it in the past 7 days (tracked via interactionSeen).
             show_survey = False
-            if feed_cfg.survey_post_uri and not is_anonymous and not is_probe and not is_load_test:
-                try:
-                    feed_activity_doc = await get_feed_activity(db, user_did, feed_name)
-                except Exception:
-                    logger.exception("Failed to read feed activity for user '%s'", user_did)
-                    feed_activity_doc = None
-                if feed_activity_doc is not None and feed_activity_doc.load_count >= SURVEY_POST_MIN_VISITS:  # noqa: E501
+            if feed_activity_task is not None:
+                feed_activity_doc = await feed_activity_task
+                if (
+                    feed_activity_doc is not None
+                    and feed_activity_doc.load_count >= SURVEY_POST_MIN_VISITS
+                ):  # noqa: E501
                     cutoff = datetime.now(UTC) - timedelta(days=SURVEY_POST_COOLDOWN_DAYS)
                     last_seen = user_doc.survey_post_last_seen_at if user_doc else None
                     show_survey = last_seen is None or last_seen < cutoff
 
-            # Pinned and survey posts are Bluesky presentation concerns and are
+            # The survey and the favorite video share one slot below the top 5, so a
+            # load shows at most one of them; the rarer, cooldown-gated survey wins.
+            # Pinned, survey, and video posts are Bluesky presentation concerns and are
             # deliberately excluded from observability snapshots and source diagnostics.
             survey_uri = feed_cfg.survey_post_uri if show_survey else None
-            n_injected = (1 if feed_cfg.pinned_post_uri else 0) + (1 if survey_uri else 0)
-            if feed_cfg.pinned_post_uri:
-                cache_uris = [uri for uri in all_uris if uri != feed_cfg.pinned_post_uri]
+            favorite_video_uri = None
+            if (
+                not survey_uri
+                and not is_anonymous
+                and not is_probe
+                and not is_load_test
+                and not is_appview_one_item_check
+                and preferences_read_succeeded
+            ):
+                favorite_video_uri = _select_favorite_video_post_uri(
+                    feed_cfg, is_explore_preview, user_doc
+                )
+            n_injected = (
+                (1 if pinned_post_uri else 0)
+                + (1 if survey_uri else 0)
+                + (1 if favorite_video_uri else 0)
+            )
+            if pinned_post_uri:
+                cache_uris = all_uris
                 generated_page = cache_uris[: max(0, limit - n_injected)]
-                page: list[str] = [feed_cfg.pinned_post_uri, *generated_page]
+                page: list[str] = [pinned_post_uri, *generated_page]
                 consumed = len(generated_page)
             else:
                 cache_uris = all_uris
@@ -2348,56 +2719,57 @@ async def get_feed_skeleton(
             if survey_uri:
                 insert_idx = min(SURVEY_POST_POSITION - 1, len(page))
                 page = [*page[:insert_idx], survey_uri, *page[insert_idx:]]
+            elif favorite_video_uri:
+                lowest_idx = min(FAVORITE_VIDEO_POST_MIN_POSITION - 1, len(page))
+                insert_idx = random.randint(lowest_idx, len(page))
+                page = [*page[:insert_idx], favorite_video_uri, *page[insert_idx:]]
 
             scores_by_uri = _similarity_scores_from_items_meta(generated_snapshot.items_meta)
             _record_similarity_metric(
-                page, scores_by_uri, feed_name, batch=0, exclude_uri=feed_cfg.pinned_post_uri
+                page, scores_by_uri, feed_name, batch=0, exclude_uri=pinned_post_uri
             )
 
-            if not is_probe and not is_anonymous and not is_appview_one_item_check:
-                await _write_feed_snapshot_background(
-                    db,
-                    user_did,
-                    request_id,
-                    _snapshot_page(generated_snapshot, generated_page),
-                    limit=limit,
-                    load_test=is_load_test,
+            if (
+                not is_probe
+                and not is_anonymous
+                and not is_appview_one_item_check
+                and not is_explore_preview
+            ):
+                _spawn_background(
+                    _write_feed_snapshot_background(
+                        db,
+                        user_did,
+                        request_id,
+                        _snapshot_page(generated_snapshot, generated_page),
+                        limit=limit,
+                        injected_post_count=n_injected,
+                        load_test=is_load_test,
+                    )
                 )
 
-            # Store every non-empty batch — even a (possibly cutoff-shortened)
+            # Every non-empty batch is stored — even a (possibly cutoff-shortened)
             # batch that fits in one page — so paging past it regenerates
             # instead of ending the feed. ``consumed`` (computed above) counts
             # only the generated URIs the first page actually displayed (a
             # pinned page consumes limit-1 generated URIs, not limit), or
             # later pages would skip posts.
             next_cursor = None
-            if cache_uris:
-                cache_meta_by_uri = {meta.at_uri: meta for meta in generated_snapshot.items_meta}
-                cache_items_meta = [
-                    cache_meta_by_uri[uri] for uri in cache_uris if uri in cache_meta_by_uri
-                ]
-                async with timed(logger, "feedcache_store", cache_id=request_id):
-                    await feed_cache.store_document(
-                        request_id,
-                        FeedCacheDocument(
-                            items=cache_uris,
-                            items_meta=cache_items_meta,
-                            generator_diagnostics=generated_snapshot.generator_diagnostics,
-                            applied_social_radius=applied_social_radius,
-                            user_did=user_did,
-                            feed_name=feed_name,
-                            generated_at=generated_snapshot.generated_at,
-                            api_release_sha=generated_snapshot.api_release_sha,
-                            expires_at=datetime.now(UTC) + timedelta(seconds=DEFAULT_TTL_SECONDS),
-                            preference_fingerprint=preference_fingerprint,
-                            load_test=is_load_test,
-                        ),
-                    )
+            if cache_store_task is not None:
+                # Awaited, not backgrounded: the app asks for page 2 as soon as it has
+                # page 1, and a cursor whose session is missing silently restarts the
+                # feed from a fresh first page.
+                await cache_store_task
                 next_cursor = FeedCursor(id=request_id, offset=consumed).encode()
 
-            feed_context = feed_context_for(request_id)
             response = FeedSkeletonResponse(
-                feed=_skeleton_items(page, feed_context),
+                feed=_skeleton_items(
+                    page,
+                    generated_snapshot.items_meta,
+                    user_did=context_user_did,
+                    feed_name=feed_name,
+                    request_id=request_id,
+                    load_test=is_load_test,
+                ),
                 cursor=next_cursor,
             )
             if reuse_future is not None:

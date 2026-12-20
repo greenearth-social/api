@@ -9,6 +9,7 @@ prints alongside it (see ``load_test.lib.dashboard_url`` and its tests in
 import argparse
 import io
 import json
+import re
 
 from google.cloud import monitoring_v3
 from rich.console import Console
@@ -112,3 +113,42 @@ def test_each_percentile_maps_to_its_reducer():
         for p in (50, 95, 99)
     }
     assert set(aligners.values()) == {monitoring_v3.Aggregation.Aligner.ALIGN_DELTA}
+
+
+def test_latency_summary_excludes_failed_requests(monkeypatch):
+    output = io.StringIO()
+    monkeypatch.setattr(analyze, "console", Console(file=output, width=200))
+    records = [
+        {"phase": "initial", "status": 200, "latency_ms": 500},
+        {"phase": "initial", "status": 401, "latency_ms": 1},
+        {"phase": "initial", "status": 0, "latency_ms": 15000, "error": "ReadTimeout"},
+    ]
+
+    analyze._client_summary(records)
+
+    row = next(line for line in output.getvalue().splitlines() if "initial" in line)
+    assert row.split()[-3:] == ["500", "500", "500"]
+    assert "timeouts 1" in output.getvalue()
+
+
+def test_bridgeu_queries_use_only_labels_the_metrics_have():
+    queries = analyze.bridgeu_queries("[60s]")
+    for name, query in queries.items():
+        metrics = re.findall(r"\b(bridgeu_[a-z_]+?)(?:_bucket)?(?=[{\[])", query)
+        assert len(metrics) == 1, (name, metrics)
+        metric = metrics[0]
+        assert metric in analyze.BRIDGEU_METRIC_LABELS, (name, metric)
+        allowed = analyze.BRIDGEU_METRIC_LABELS[metric]
+        if "histogram_quantile" in query:
+            allowed = allowed | {"le"}
+        used = set()
+        for group in re.findall(r"by \(([^)]*)\)", query):
+            used |= {label.strip() for label in group.split(",")}
+        used |= set(re.findall(r"([a-z_]+)=\"", query))
+        assert used <= allowed, (name, used - allowed)
+
+
+def test_bridgeu_queries_use_the_labels_bridgeu_exports():
+    queries = analyze.bridgeu_queries("[60s]")
+    assert "sum by (le, op)" in queries["MySky call p95 (seconds)"]
+    assert "sum by (result)" in queries["Interactions"]

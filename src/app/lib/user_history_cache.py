@@ -4,18 +4,26 @@ The two-tower user side and heavy ranker consume the same recent-like
 history.  This module assembles that history once, stores it in Firestore in
 the background for reuse across API instances, and uses the existing request
 cache to collapse duplicate work inside a feed render.
+
+Normal and Explore requests share the stored history, fetch/write paths, and
+refresh leases. The request policy only selects freshness and serving ages.
+Firestore retention is independent of those per-policy ages.
 """
 
 from __future__ import annotations
 
+from .account_deletion import suppressed
 import asyncio
 import hashlib
 import logging
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 
 from google.cloud.firestore import (  # type: ignore[import-untyped]
     AsyncClient,
@@ -34,16 +42,19 @@ from .embeddings import (
     decode_float32_b64,
     encode_float32_b64,
 )
+from .followed_users_cache import is_precompute_user
 from .metrics import get_metric_collector
 from .release import api_release_sha
 from .request_cache import get_request_cache
+from .request_context import get_traffic
 from .telemetry import timed
 
 logger = logging.getLogger(__name__)
 
 USER_HISTORY_CACHE_COLLECTION = "user_history_cache"
-USER_HISTORY_CACHE_VERSION = 1
-USER_HISTORY_LIMIT = DEFAULT_LIKED_POSTS_LIMIT
+USER_HISTORY_CACHE_VERSION = 2
+# Model inputs use the most recent usable entries from the larger raw history.
+USER_HISTORY_MODEL_LIMIT = 64
 # Cache reads are an optimization inside model calls whose total budgets are
 # only a few seconds. Bound the entire Firestore operation (including SDK
 # retries) so a slow read fails open with enough time left for
@@ -60,13 +71,33 @@ USER_HISTORY_ES_FETCH_TIMEOUT_SECONDS = 2.0
 
 # This cache policy is intentionally fixed in code so every API revision uses
 # one consistent set of freshness and retry guarantees across environments.
-# Age at which cached recommendation history is served stale and refreshed in
-# the background (10 minutes).
-USER_HISTORY_CACHE_TTL_SEC = 600
+# Normal feeds serve history without refreshing through 10 minutes, then
+# serve it stale while refreshing in the background until 30 minutes.
+USER_HISTORY_NORMAL_REFRESH_SEC = 600
 
-# Hard serving cutoff and Firestore expiration for cached history. Must be at
-# least USER_HISTORY_CACHE_TTL_SEC (30 minutes).
-USER_HISTORY_CACHE_MAX_AGE_SEC = 1800
+# Normal feeds rebuild history after this age, even when Firestore retains it
+# longer for Explore previews. Must be at least USER_HISTORY_NORMAL_REFRESH_SEC.
+USER_HISTORY_NORMAL_MAX_SERVING_AGE_SEC = 1800
+
+# Users the jetstream ingester tracks (precompute_artifacts) get their cached
+# history marked stale (``invalidated_at``) when they like or unlike a post,
+# once that like is searchable. Their history is therefore current until it is
+# marked, and is kept much longer: served without a refresh for 6 hours unless
+# marked, and served stale while refreshing until 24 hours. The time bounds
+# only matter if a mark is lost (an ingester outage, a user tracked within the
+# last hour).
+USER_HISTORY_TRACKED_REFRESH_SEC = 6 * 60 * 60
+USER_HISTORY_TRACKED_MAX_SERVING_AGE_SEC = 24 * 60 * 60
+
+# Explore previews tolerate older history, but fetch it before rendering on a
+# cache miss. From the refresh threshold until the serving limit, previews
+# use cached history while a background refresh runs.
+USER_HISTORY_EXPLORE_REFRESH_SEC = 14 * 24 * 60 * 60
+USER_HISTORY_EXPLORE_MAX_SERVING_AGE_SEC = 30 * 24 * 60 * 60
+
+# Shared Firestore retention, regardless of which request policy fetched the
+# history. Serving an entry never extends its stored expiration.
+USER_HISTORY_CACHE_RETENTION_SEC = 30 * 24 * 60 * 60
 
 # How long one instance may hold a stale-refresh lease before another retries.
 USER_HISTORY_CACHE_LEASE_SEC = 30
@@ -77,20 +108,56 @@ USER_HISTORY_REFRESH_TIMEOUT_SEC = 10
 # Quiet period after a failed refresh, preventing a retry on every request.
 USER_HISTORY_CACHE_RETRY_COOLDOWN_SEC = 60
 
+UserHistoryPolicy = Literal["normal", "explore", "tracked"]
+_user_history_policy: ContextVar[UserHistoryPolicy] = ContextVar(
+    "ge_user_history_policy", default="normal"
+)
 
-def max_age_seconds() -> int:
-    """Hard age after which history is rebuilt instead of served stale."""
-    max_age = USER_HISTORY_CACHE_MAX_AGE_SEC
-    fresh_ttl = USER_HISTORY_CACHE_TTL_SEC
-    if max_age < fresh_ttl:
-        logger.warning(
-            "USER_HISTORY_CACHE_MAX_AGE_SEC=%d is below the fresh TTL %d; using %d",
-            max_age,
-            fresh_ttl,
-            fresh_ttl,
-        )
-        return fresh_ttl
-    return max_age
+
+def get_user_history_policy() -> UserHistoryPolicy:
+    """Return the current request's cache policy; ordinary feeds use normal."""
+    return _user_history_policy.get()
+
+
+@contextmanager
+def user_history_policy_scope(policy: UserHistoryPolicy) -> Generator[None]:
+    """Select cache ages for this request and its background refresh tasks."""
+    token = _user_history_policy.set(policy)
+    try:
+        yield
+    finally:
+        _user_history_policy.reset(token)
+
+
+def _effective_policy() -> UserHistoryPolicy:
+    """The request's policy, upgraded to ``tracked`` for ingester-tracked users.
+
+    Only normal feed loads are upgraded; Explore previews keep their own,
+    longer policy.
+    """
+    policy = get_user_history_policy()
+    if policy == "normal" and is_precompute_user():
+        return "tracked"
+    return policy
+
+
+def _history_is_fresh_for_policy(
+    age_seconds: float, policy: UserHistoryPolicy, *, invalidated: bool = False
+) -> bool:
+    """Whether this policy can serve history without scheduling a refresh."""
+    if policy == "explore":
+        return age_seconds < USER_HISTORY_EXPLORE_REFRESH_SEC
+    if policy == "tracked":
+        return not invalidated and age_seconds <= USER_HISTORY_TRACKED_REFRESH_SEC
+    return age_seconds <= USER_HISTORY_NORMAL_REFRESH_SEC
+
+
+def _max_serving_age_for_policy(policy: UserHistoryPolicy) -> float:
+    if policy == "explore":
+        return USER_HISTORY_EXPLORE_MAX_SERVING_AGE_SEC
+    if policy == "tracked":
+        return USER_HISTORY_TRACKED_MAX_SERVING_AGE_SEC
+    return USER_HISTORY_NORMAL_MAX_SERVING_AGE_SEC
 
 
 @dataclass(frozen=True)
@@ -106,9 +173,16 @@ class UserHistoryItem:
 
 @dataclass(frozen=True)
 class UserHistory:
-    """Ordered recent likes for a user."""
+    """Ordered usable likes, with the fetched count retained before filtering."""
 
     items: list[UserHistoryItem]
+    # Preserve diagnostics without retaining posts excluded from model inputs.
+    raw_like_count: int
+    # When the Elasticsearch fetch that produced this history started. Stored
+    # as the cache entry's fetched_at, so a staleness mark written while the
+    # fetch was running still counts against it. None for histories built
+    # elsewhere; the write time is used then.
+    fetched_at: datetime | None = field(default=None, compare=False)
 
     @property
     def liked_uris(self) -> list[str]:
@@ -116,6 +190,7 @@ class UserHistory:
 
     @property
     def items_with_embeddings(self) -> list[UserHistoryItem]:
+        """Return the newest usable model inputs."""
         return [item for item in self.items if item.embedding is not None]
 
 
@@ -137,6 +212,15 @@ class UserHistoryCacheEntry:
 
     history: UserHistory
     fetched_at: datetime
+    # Set by the jetstream ingester when the user liked or unliked a post.
+    invalidated_at: datetime | None = None
+
+    @property
+    def invalidated(self) -> bool:
+        """Whether a like or unlike landed after this history was fetched."""
+        return self.invalidated_at is not None and _as_utc(self.invalidated_at) > _as_utc(
+            self.fetched_at
+        )
 
     def age_seconds(self, *, now: datetime | None = None) -> float:
         current = now or datetime.now(UTC)
@@ -166,17 +250,22 @@ class _CachedUserHistoryDocument(BaseModel):
     schema_version: int
     user_did: str
     history_limit: int
+    fetch_limit: int
+    raw_like_count: int = Field(ge=0)
     embedding_key: str
     fetched_at: datetime
     expires_at: datetime
     refresh_started_at: datetime | None = None
     refresh_failed_at: datetime | None = None
+    # Written only by the jetstream ingester (never by store()), see
+    # USER_HISTORY_TRACKED_REFRESH_SEC.
+    invalidated_at: datetime | None = None
     api_release_sha: str | None = None
-    items: list[_CachedUserHistoryItem] = Field(max_length=USER_HISTORY_LIMIT)
+    items: list[_CachedUserHistoryItem] = Field(max_length=USER_HISTORY_MODEL_LIMIT)
 
 
 class UserHistoryCache(ABC):
-    """Backend and background-work owner for user-history caching."""
+    """Cache backend and background-work owner shared by both feed policies."""
 
     def __init__(self) -> None:
         # Keep task and pending-value state on the installed cache instance so
@@ -194,8 +283,10 @@ class UserHistoryCache(ABC):
         """Store a history using the cache's fixed retention window."""
         ...
 
-    async def claim_refresh(self, user_did: str) -> bool:
-        """Claim a cross-instance stale-refresh lease.
+    async def claim_refresh(
+        self, user_did: str, *, policy: UserHistoryPolicy = "normal"
+    ) -> bool:
+        """Claim a shared stale-refresh lease using the requesting policy's freshness.
 
         Non-Firestore test and alternate backends may rely on the process-local
         task guard and permit the claim by default.
@@ -238,6 +329,51 @@ def _decode_cached_embedding(value: str) -> list[float]:
     return embedding
 
 
+def _decode_cache_entry(
+    data: dict, user_did: str, *, now: datetime
+) -> UserHistoryCacheEntry | None:
+    # A background refresh can claim a lease after the stored history disappears.
+    if "items" not in data and "refresh_started_at" in data:
+        return None
+    # Other schema versions may lack required fields; treat them as cache misses.
+    if data.get("schema_version") != USER_HISTORY_CACHE_VERSION:
+        return None
+    document = _CachedUserHistoryDocument.model_validate(data)
+    fetched_at = _as_utc(document.fetched_at)
+    expires_at = _as_utc(document.expires_at)
+    if (
+        document.user_did != user_did
+        or document.history_limit != USER_HISTORY_MODEL_LIMIT
+        or document.fetch_limit != DEFAULT_LIKED_POSTS_LIMIT
+        or document.embedding_key != MINILM_L12_EMBEDDING_KEY
+        or expires_at <= fetched_at
+        or now >= expires_at
+    ):
+        return None
+
+    items = [
+        UserHistoryItem(
+            at_uri=item.at_uri,
+            liked_at=item.liked_at,
+            embedding=(
+                _decode_cached_embedding(item.embedding_b64)
+                if item.embedding_b64 is not None
+                else None
+            ),
+            author_did=item.author_did,
+            like_count=item.like_count,
+        )
+        for item in document.items
+    ]
+    return UserHistoryCacheEntry(
+        history=UserHistory(
+            items=items, raw_like_count=document.raw_like_count, fetched_at=fetched_at
+        ),
+        fetched_at=fetched_at,
+        invalidated_at=document.invalidated_at,
+    )
+
+
 class FirestoreUserHistoryCache(UserHistoryCache):
     """Firestore-backed cache shared by all API instances."""
 
@@ -259,51 +395,22 @@ class FirestoreUserHistoryCache(UserHistoryCache):
             return None
 
         try:
-            document = _CachedUserHistoryDocument.model_validate(data)
-            fetched_at = _as_utc(document.fetched_at)
-            expires_at = _as_utc(document.expires_at)
-            if (
-                document.schema_version != USER_HISTORY_CACHE_VERSION
-                or document.user_did != user_did
-                or document.history_limit != USER_HISTORY_LIMIT
-                or document.embedding_key != MINILM_L12_EMBEDDING_KEY
-                or expires_at <= fetched_at
-                or datetime.now(UTC) >= expires_at
-            ):
-                return None
-
-            items = [
-                UserHistoryItem(
-                    at_uri=item.at_uri,
-                    liked_at=item.liked_at,
-                    embedding=(
-                        _decode_cached_embedding(item.embedding_b64)
-                        if item.embedding_b64 is not None
-                        else None
-                    ),
-                    author_did=item.author_did,
-                    like_count=item.like_count,
-                )
-                for item in document.items
-            ]
+            return _decode_cache_entry(data, user_did, now=datetime.now(UTC))
         except (ValidationError, TypeError, ValueError):
             logger.warning("Invalid user-history cache document", exc_info=True)
             return None
 
-        return UserHistoryCacheEntry(
-            history=UserHistory(items=items),
-            fetched_at=fetched_at,
-        )
-
     async def store(self, user_did: str, history: UserHistory) -> None:
-        fetched_at = datetime.now(UTC)
+        fetched_at = history.fetched_at or datetime.now(UTC)
         document = _CachedUserHistoryDocument(
             schema_version=USER_HISTORY_CACHE_VERSION,
             user_did=user_did,
-            history_limit=USER_HISTORY_LIMIT,
+            history_limit=USER_HISTORY_MODEL_LIMIT,
+            fetch_limit=DEFAULT_LIKED_POSTS_LIMIT,
+            raw_like_count=history.raw_like_count,
             embedding_key=MINILM_L12_EMBEDDING_KEY,
             fetched_at=fetched_at,
-            expires_at=fetched_at + timedelta(seconds=max_age_seconds()),
+            expires_at=fetched_at + timedelta(seconds=USER_HISTORY_CACHE_RETENTION_SEC),
             refresh_started_at=None,
             refresh_failed_at=None,
             api_release_sha=api_release_sha(),
@@ -317,49 +424,64 @@ class FirestoreUserHistoryCache(UserHistoryCache):
                     author_did=item.author_did,
                     like_count=item.like_count,
                 )
-                for item in history.items
+                for item in history.items_with_embeddings
             ],
         )
-        await self._document(user_did).set(document.model_dump())
+        # Merge so a staleness mark the ingester wrote while this history was
+        # being fetched survives the write (invalidated_at is never written
+        # here); it is later than fetched_at, so the entry stays stale. Arrays
+        # such as items are replaced wholesale by a merge.
+        if await suppressed(self._db, user_did, fetched_at.timestamp()):
+            return
+        await self._document(user_did).set(
+            document.model_dump(exclude={"invalidated_at"}), merge=True
+        )
 
-    async def claim_refresh(self, user_did: str) -> bool:
-        """Transactionally claim the lease for one stale history refresh."""
+    async def claim_refresh(
+        self, user_did: str, *, policy: UserHistoryPolicy = "normal"
+    ) -> bool:
+        """Claim one refresh unless its policy is already satisfied or leased."""
+        if await suppressed(self._db, user_did):
+            return False
         ref = self._document(user_did)
-        fresh_ttl = USER_HISTORY_CACHE_TTL_SEC
-        lease = USER_HISTORY_CACHE_LEASE_SEC
-        cooldown = USER_HISTORY_CACHE_RETRY_COOLDOWN_SEC
+        lease_seconds = USER_HISTORY_CACHE_LEASE_SEC
+        cooldown_seconds = USER_HISTORY_CACHE_RETRY_COOLDOWN_SEC
 
         async def claim(transaction) -> bool:
             now = datetime.now(UTC)
             snapshot = await ref.get(transaction=transaction)
             data = snapshot.to_dict() if snapshot.exists else None
+            entry = None
             if data is not None:
-                try:
-                    document = _CachedUserHistoryDocument.model_validate(data)
-                except (ValidationError, TypeError, ValueError):
-                    # An unreadable entry may be claimed and replaced. Lease
-                    # fields cannot be trusted independently of validation.
-                    document = None
-                if document is not None:
-                    compatible = (
-                        document.schema_version == USER_HISTORY_CACHE_VERSION
-                        and document.user_did == user_did
-                        and document.history_limit == USER_HISTORY_LIMIT
-                        and document.embedding_key == MINILM_L12_EMBEDDING_KEY
-                    )
-                    if compatible:
-                        age = _age_seconds(document.fetched_at, now)
-                        if age is not None and age <= fresh_ttl:
-                            # Another instance completed the refresh after this
-                            # process read the stale value.
+                # Lease-only and damaged history documents still participate
+                # in cross-instance coalescing and failure cooldowns.
+                for field, duration in (
+                    ("refresh_started_at", lease_seconds),
+                    ("refresh_failed_at", cooldown_seconds),
+                ):
+                    timestamp = data.get(field)
+                    if isinstance(timestamp, datetime):
+                        elapsed_seconds = _age_seconds(timestamp, now)
+                        if elapsed_seconds is not None and elapsed_seconds < duration:
                             return False
-                    started = _age_seconds(document.refresh_started_at, now)
-                    if started is not None and started < lease:
-                        return False
-                    failed = _age_seconds(document.refresh_failed_at, now)
-                    if failed is not None and failed < cooldown:
-                        return False
-            transaction.set(ref, {"refresh_started_at": now}, merge=True)
+                try:
+                    entry = _decode_cache_entry(data, user_did, now=now)
+                except (ValidationError, TypeError, ValueError):
+                    entry = None
+                if entry is not None and _history_is_fresh_for_policy(
+                    entry.age_seconds(now=now), policy, invalidated=entry.invalidated
+                ):
+                    # Only a fully readable, unexpired history can satisfy the
+                    # request. Old retention policies and corrupt embeddings
+                    # must not suppress a needed refresh for days.
+                    return False
+            update: dict = {"refresh_started_at": now}
+            if entry is None:
+                # Replace unusable histories with a lease-only record. In
+                # particular, an expired legacy TTL must not delete the lease
+                # while its replacement history is being fetched.
+                update["expires_at"] = now + timedelta(seconds=USER_HISTORY_CACHE_RETENTION_SEC)
+            transaction.set(ref, update, merge=entry is not None)
             return True
 
         return await self._run_transaction(claim)
@@ -372,7 +494,8 @@ class FirestoreUserHistoryCache(UserHistoryCache):
         update: dict = {"refresh_started_at": None}
         if failed:
             update["refresh_failed_at"] = datetime.now(UTC)
-        await self._document(user_did).set(update, merge=True)
+        if not await suppressed(self._db, user_did):
+            await self._document(user_did).set(update, merge=True)
 
 
 _user_history_cache: UserHistoryCache | None = None
@@ -395,10 +518,15 @@ def _pending_user_history(
     return cache._pending_histories.get(user_did)
 
 
-def _record_cache_count(metric: str, outcome: str) -> None:
+def _record_cache_count(
+    metric: str, outcome: str, *, policy: UserHistoryPolicy | None = None
+) -> None:
     collector = get_metric_collector()
     if collector is not None:
-        collector.record(metric, 1, outcome=outcome)
+        labels = {"outcome": outcome}
+        if metric in ("user_history.cache.lookup_count", "user_history.cache.refresh_count"):
+            labels["policy"] = policy or get_user_history_policy()
+        collector.record(metric, 1, **labels)
 
 
 def _record_cache_age(age_seconds: float) -> None:
@@ -502,13 +630,15 @@ async def _refresh_user_history(
     cache: UserHistoryCache,
     es,
     user_did: str,
+    *,
+    policy: UserHistoryPolicy,
 ) -> None:
-    """Refresh one stale history after transactionally claiming its lease."""
+    """Refresh stale history for either policy after claiming the shared lease."""
     claimed = False
     outcome = "error"
     try:
         async with asyncio.timeout(USER_HISTORY_REFRESH_TIMEOUT_SEC):
-            claimed = await cache.claim_refresh(user_did)
+            claimed = await cache.claim_refresh(user_did, policy=policy)
             if not claimed:
                 outcome = "skipped"
                 return
@@ -539,14 +669,18 @@ async def _refresh_user_history(
     finally:
         if claimed and outcome != "success":
             await _release_user_history_refresh(cache, user_did)
-        _record_cache_count("user_history.cache.refresh_count", outcome)
+        _record_cache_count("user_history.cache.refresh_count", outcome, policy=policy)
 
 
-def _schedule_user_history_refresh(cache: UserHistoryCache, es, user_did: str) -> None:
-    """Start at most one in-process refresh per cache/user pair."""
+def _schedule_user_history_refresh(
+    cache: UserHistoryCache, es, user_did: str, *, policy: UserHistoryPolicy
+) -> None:
+    """Start one background refresh per cache/user pair, shared across policies."""
     if user_did in cache._tasks:
         return
-    task = asyncio.create_task(_refresh_user_history(cache, es, user_did))
+    task = asyncio.create_task(
+        _refresh_user_history(cache, es, user_did, policy=policy)
+    )
     _register_user_history_task(cache, user_did, task, clears_pending=False)
 
 
@@ -556,13 +690,14 @@ async def _fetch_user_history_from_es(
     *,
     timeout_seconds: float,
 ) -> _UserHistoryFetchResult:
+    started_at = datetime.now(UTC)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_seconds
     async with asyncio.timeout_at(deadline):
         liked_uris, liked_at_times = await fetch_recent_liked_post_uris_and_times(
             es,
             user_did,
-            limit=USER_HISTORY_LIMIT,
+            limit=DEFAULT_LIKED_POSTS_LIMIT,
         )
 
     hydrated_by_uri: dict[str, tuple[list[float], str, int]] = {}
@@ -606,13 +741,6 @@ async def _fetch_user_history_from_es(
     for at_uri, liked_at in zip(liked_uris, liked_at_times, strict=True):
         features = hydrated_by_uri.get(at_uri)
         if features is None:
-            items.append(
-                UserHistoryItem(
-                    at_uri=at_uri,
-                    liked_at=liked_at,
-                    embedding=None,
-                )
-            )
             continue
         embedding, author_did, like_count = features
         items.append(
@@ -624,19 +752,33 @@ async def _fetch_user_history_from_es(
                 like_count=like_count,
             )
         )
-    return _UserHistoryFetchResult(history=UserHistory(items=items), complete=not errors)
+        # Keep model inputs compact before they enter any shared or request cache.
+        if len(items) == USER_HISTORY_MODEL_LIMIT:
+            break
+    return _UserHistoryFetchResult(
+        history=UserHistory(
+            items=items, raw_like_count=len(liked_uris), fetched_at=started_at
+        ),
+        complete=not errors,
+    )
 
 
 async def fetch_user_history_features(es, user_did: str) -> UserHistory:
-    """Return recent-like features through request and Firestore caches."""
+    """Return history using the request's normal or Explore cache-age policy.
+
+    Both policies await Elasticsearch when no usable cached history exists;
+    stale-but-servable history uses the shared background refresh path.
+    """
+    policy = _effective_policy()
+    load_test = get_traffic() == "load_test"
 
     async def _fetch() -> UserHistory:
         cache = get_user_history_cache()
         if cache is not None:
-            pending = _pending_user_history(cache, user_did)
-            if pending is not None:
-                _record_cache_count("user_history.cache.lookup_count", "pending_hit")
-                return pending
+            pending_history = _pending_user_history(cache, user_did)
+            if pending_history is not None:
+                _record_cache_count("user_history.cache.lookup_count", "pending_hit", policy=policy)
+                return pending_history
 
             try:
                 async with timed(
@@ -645,25 +787,37 @@ async def fetch_user_history_features(es, user_did: str) -> UserHistory:
                     record_metric=True,
                 ):
                     async with asyncio.timeout(USER_HISTORY_CACHE_READ_TIMEOUT_SECONDS):
-                        cached = await cache.retrieve(user_did)
+                        cached_entry = await cache.retrieve(user_did)
             except Exception:
-                _record_cache_count("user_history.cache.lookup_count", "error")
+                _record_cache_count("user_history.cache.lookup_count", "error", policy=policy)
                 logger.warning(
-                    "User-history cache lookup failed; falling back to Elasticsearch",
+                    "User-history cache lookup failed for %s policy; fetching from Elasticsearch",
+                    policy,
                     exc_info=True,
                 )
             else:
-                if cached is not None:
-                    age = cached.age_seconds()
-                    _record_cache_age(age)
-                    if age <= USER_HISTORY_CACHE_TTL_SEC:
-                        _record_cache_count("user_history.cache.lookup_count", "hit")
-                        return cached.history
-                    if age < max_age_seconds():
-                        _record_cache_count("user_history.cache.lookup_count", "stale")
-                        _schedule_user_history_refresh(cache, es, user_did)
-                        return cached.history
-                _record_cache_count("user_history.cache.lookup_count", "miss")
+                if cached_entry is not None:
+                    history_age_seconds = cached_entry.age_seconds()
+                    _record_cache_age(history_age_seconds)
+                    if _history_is_fresh_for_policy(
+                        history_age_seconds, policy, invalidated=cached_entry.invalidated
+                    ):
+                        _record_cache_count(
+                            "user_history.cache.lookup_count", "hit", policy=policy
+                        )
+                        return cached_entry.history
+                    if history_age_seconds < _max_serving_age_for_policy(policy):
+                        _record_cache_count(
+                            "user_history.cache.lookup_count",
+                            "invalidated"
+                            if policy == "tracked" and cached_entry.invalidated
+                            else "stale",
+                            policy=policy,
+                        )
+                        if not load_test:
+                            _schedule_user_history_refresh(cache, es, user_did, policy=policy)
+                        return cached_entry.history
+                _record_cache_count("user_history.cache.lookup_count", "miss", policy=policy)
 
         result = await _fetch_user_history_from_es(
             es,
@@ -671,7 +825,7 @@ async def fetch_user_history_features(es, user_did: str) -> UserHistory:
             timeout_seconds=USER_HISTORY_ES_FETCH_TIMEOUT_SECONDS,
         )
 
-        if cache is not None and result.complete:
+        if cache is not None and result.complete and not load_test:
             _schedule_user_history_write(cache, user_did, result.history)
 
         return result.history
@@ -683,6 +837,8 @@ async def fetch_user_history_features(es, user_did: str) -> UserHistory:
         "fetch_user_history_features",
         user_did,
         USER_HISTORY_CACHE_VERSION,
-        USER_HISTORY_LIMIT,
+        DEFAULT_LIKED_POSTS_LIMIT,
+        USER_HISTORY_MODEL_LIMIT,
+        policy,
     )
     return await request_cache.get_or_compute(key, _fetch)

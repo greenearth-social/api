@@ -54,3 +54,49 @@ def _disable_posthog(monkeypatch):
         real_init(self, *args, **kwargs)
 
     monkeypatch.setattr(Posthog, "__init__", _disabled_init)
+
+
+@pytest.fixture(autouse=True)
+def _empty_post_features_cache():
+    """Start every test with an empty process-wide post-features cache.
+
+    ``hydrate_posts`` serves embeddings it fetched earlier in the process, so
+    without this one test's hydration would satisfy another's.
+    """
+    from .lib.candidates.post_features_cache import get_post_features_cache
+
+    get_post_features_cache().clear()
+    yield
+    get_post_features_cache().clear()
+
+
+@pytest.fixture(autouse=True)
+def _reset_api_key_state():
+    """Start every test with no cached API-key documents or pending usage.
+
+    Both live for the process, so one test's key lookups would otherwise
+    satisfy, or be counted against, another's.
+    """
+    from .lib.api_keys import reset_api_key_state
+
+    reset_api_key_state()
+    yield
+    reset_api_key_state()
+
+
+@pytest.fixture(autouse=True)
+def account_states(monkeypatch):
+    """Unit tests use synthetic users. Give their mock databases a deletion-state store."""
+    from .lib import account_deletion
+    from google.cloud.firestore import AsyncClient
+
+    states = {}
+    read = account_deletion.read_state
+
+    async def lookup(db, did):
+        if isinstance(db, AsyncClient):
+            return await read(db, did)
+        return states.get(did, {})
+
+    monkeypatch.setattr(account_deletion, "read_state", lookup)
+    return states

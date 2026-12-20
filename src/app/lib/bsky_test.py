@@ -5,9 +5,12 @@ import pytest
 
 from . import bsky as bsky_module
 from .bsky import (
+    AccountGoneError,
     FollowedUsersLookupError,
     FollowsFetch,
+    fetch_follow_records,
     fetch_followed_user_dids,
+    fetch_visible_follow_records,
     get_followed_user_dids,
 )
 
@@ -545,3 +548,288 @@ class TestFetchFollowedUserDidsCompleteness:
         fake_http_client.response = FakeResponse({"follows": [{"did": "did:plc:follow1"}]})
 
         assert await get_followed_user_dids("did:plc:user1", limit=100) == ["did:plc:follow1"]
+
+
+def _record(rkey: str, subject: str) -> dict:
+    return {
+        "uri": f"at://did:plc:me/app.bsky.graph.follow/{rkey}",
+        "value": {"subject": subject, "createdAt": "2026-01-01T00:00:00Z"},
+    }
+
+
+class TestFetchFollowRecords:
+    @pytest.fixture(autouse=True)
+    def _pds(self, monkeypatch):
+        self.resolved: list[str] = []
+
+        async def resolve(user_did):
+            self.resolved.append(user_did)
+            return "https://pds.example"
+
+        monkeypatch.setattr(bsky_module, "_resolve_pds", resolve)
+
+    @pytest.mark.asyncio
+    async def test_walks_the_users_follow_records_on_their_pds(self, fake_http_client):
+        fake_http_client.responses = [
+            FakeResponse({"records": [_record("r1", "did:plc:a")], "cursor": "c1"}),
+            FakeResponse({"records": [_record("r2", "did:plc:b")]}),
+        ]
+
+        fetch = await fetch_follow_records("did:plc:me", limit=10, timeout_seconds=5)
+
+        assert fetch == FollowsFetch(
+            dids=["did:plc:a", "did:plc:b"], complete=True, rkeys=["r1", "r2"]
+        )
+        # The PDS is resolved once per walk, not per page.
+        assert self.resolved == ["did:plc:me"]
+        first, second = fake_http_client.get_calls
+        assert first["url"] == "https://pds.example/xrpc/com.atproto.repo.listRecords"
+        assert first["params"] == {
+            "repo": "did:plc:me",
+            "collection": "app.bsky.graph.follow",
+            "limit": 10,
+        }
+        assert second["params"]["cursor"] == "c1"
+
+    @pytest.mark.asyncio
+    async def test_walk_ending_on_its_own_is_not_capped(self, fake_http_client):
+        fake_http_client.response = FakeResponse({"records": [_record("r1", "did:plc:a")]})
+
+        fetch = await fetch_follow_records("did:plc:me", limit=1, timeout_seconds=5)
+
+        assert fetch.capped is False
+
+    @pytest.mark.asyncio
+    async def test_caps_at_limit_and_keeps_rkeys_aligned(self, fake_http_client):
+        fake_http_client.response = FakeResponse({
+            "records": [_record("r1", "did:plc:a"), _record("r2", "did:plc:b"),
+                        _record("r3", "did:plc:c")],
+            "cursor": "more",
+        })
+
+        fetch = await fetch_follow_records("did:plc:me", limit=2, timeout_seconds=5)
+
+        assert fetch.dids == ["did:plc:a", "did:plc:b"]
+        assert fetch.rkeys == ["r1", "r2"]
+        assert fetch.complete is True
+        assert fetch.capped is True
+
+    @pytest.mark.asyncio
+    async def test_skips_malformed_records(self, fake_http_client):
+        fake_http_client.response = FakeResponse({
+            "records": [
+                _record("r1", "did:plc:a"),
+                {"uri": "at://did:plc:me/app.bsky.graph.follow/r2"},
+                {"value": {"subject": "did:plc:c"}},
+                "nonsense",
+            ],
+        })
+
+        fetch = await fetch_follow_records("did:plc:me", limit=10, timeout_seconds=5)
+
+        assert fetch.dids == ["did:plc:a"]
+        assert fetch.rkeys == ["r1"]
+
+    @pytest.mark.asyncio
+    async def test_partial_walk_is_incomplete_with_aligned_rkeys(self, fake_http_client):
+        request = httpx.Request("GET", "https://pds.example")
+        fake_http_client.responses = [
+            FakeResponse({"records": [_record("r1", "did:plc:a")], "cursor": "c1"}),
+            httpx.ConnectError("down", request=request),
+        ]
+
+        fetch = await fetch_follow_records("did:plc:me", limit=10, timeout_seconds=5)
+
+        assert fetch == FollowsFetch(dids=["did:plc:a"], complete=False, rkeys=["r1"])
+
+    @pytest.mark.asyncio
+    async def test_unresolvable_pds_raises_lookup_error(self, fake_http_client, monkeypatch):
+        async def fail(user_did):
+            raise FollowedUsersLookupError("no pds")
+
+        monkeypatch.setattr(bsky_module, "_resolve_pds", fail)
+
+        with pytest.raises(FollowedUsersLookupError):
+            await fetch_follow_records("did:plc:me", limit=10, timeout_seconds=5)
+        assert fake_http_client.get_calls == []
+
+    @pytest.mark.asyncio
+    async def test_getfollows_walks_carry_no_rkeys(self, fake_http_client):
+        fake_http_client.response = FakeResponse({"follows": [{"did": "did:plc:a"}]})
+
+        fetch = await fetch_followed_user_dids("did:plc:me", limit=10)
+
+        assert fetch.rkeys == []
+
+
+class TestFetchVisibleFollowRecords:
+    """Follow records filtered to the follows getFollows shows."""
+
+    @pytest.fixture
+    def walks(self, monkeypatch):
+        self.records: FollowsFetch | Exception = FollowsFetch(
+            dids=["did:plc:a", "did:plc:blocked", "did:plc:b"],
+            rkeys=["ra", "rx", "rb"],
+            capped=True,
+        )
+        self.visible: FollowsFetch | Exception = FollowsFetch(dids=["did:plc:b", "did:plc:a"])
+
+        async def records(*args, **kwargs):
+            if isinstance(self.records, Exception):
+                raise self.records
+            return self.records
+
+        async def visible(*args, **kwargs):
+            if isinstance(self.visible, Exception):
+                raise self.visible
+            return self.visible
+
+        monkeypatch.setattr(bsky_module, "fetch_follow_records", records)
+        monkeypatch.setattr(bsky_module, "fetch_followed_user_dids", visible)
+
+    @pytest.mark.asyncio
+    async def test_drops_records_getfollows_hides(self, walks):
+        fetch = await fetch_visible_follow_records("did:plc:me", 10, 5)
+
+        assert fetch == FollowsFetch(
+            dids=["did:plc:a", "did:plc:b"], rkeys=["ra", "rb"], complete=True, capped=True
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "visible",
+        [FollowedUsersLookupError("appview down"), FollowsFetch(dids=["did:plc:a"],
+                                                                complete=False)],
+    )
+    async def test_unfiltered_but_incomplete_without_a_full_getfollows(self, walks, visible):
+        self.visible = visible
+
+        fetch = await fetch_visible_follow_records("did:plc:me", 10, 5)
+
+        assert fetch.dids == ["did:plc:a", "did:plc:blocked", "did:plc:b"]
+        assert fetch.rkeys == ["ra", "rx", "rb"]
+        assert fetch.complete is False
+
+    @pytest.mark.asyncio
+    async def test_records_failure_raises(self, walks):
+        self.records = FollowedUsersLookupError("pds down")
+
+        with pytest.raises(FollowedUsersLookupError):
+            await fetch_visible_follow_records("did:plc:me", 10, 5)
+
+
+def _status_400(body: dict) -> FakeResponse:
+    request = httpx.Request("GET", "https://example.test")
+    response = httpx.Response(400, json=body, request=request)
+    return FakeResponse(
+        status_exc=httpx.HTTPStatusError("bad request", request=request, response=response)
+    )
+
+
+class TestAccountGone:
+    """Only an explicit "not found" from the service walked means gone."""
+
+    @pytest.fixture(autouse=True)
+    def _pds(self, monkeypatch):
+        async def resolve(user_did):
+            return "https://pds.example"
+
+        monkeypatch.setattr(bsky_module, "_resolve_pds", resolve)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"error": "InvalidRequest", "message": "Could not find repo: did:plc:me"},
+            {"error": "RepoTakendown", "message": "Repo has been takendown"},
+            {"error": "RepoDeactivated", "message": "Repo has been deactivated"},
+        ],
+    )
+    async def test_pds_without_the_repo(self, fake_http_client, body):
+        fake_http_client.response = _status_400(body)
+
+        with pytest.raises(AccountGoneError):
+            await fetch_follow_records("did:plc:me", limit=10, timeout_seconds=5)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"error": "InvalidRequest", "message": "Actor not found: did:plc:me"},
+            {"error": "AccountTakedown", "message": "Account has been suspended"},
+        ],
+    )
+    async def test_appview_without_the_actor(self, fake_http_client, body):
+        fake_http_client.response = _status_400(body)
+
+        with pytest.raises(AccountGoneError):
+            await fetch_followed_user_dids("did:plc:me", limit=10)
+
+    @pytest.mark.asyncio
+    async def test_a_gone_account_is_not_counted_as_a_failure(
+        self, fake_http_client, monkeypatch
+    ):
+        collector = _RecordingCollector()
+        monkeypatch.setattr(bsky_module, "get_metric_collector", lambda: collector)
+        fake_http_client.response = _status_400(
+            {"error": "InvalidRequest", "message": "Actor not found: did:plc:me"}
+        )
+
+        with pytest.raises(AccountGoneError):
+            await fetch_followed_user_dids("did:plc:me", limit=10)
+        assert collector.records == []
+
+    @pytest.mark.asyncio
+    async def test_any_other_400_is_an_ordinary_failure(self, fake_http_client, monkeypatch):
+        collector = _RecordingCollector()
+        monkeypatch.setattr(bsky_module, "get_metric_collector", lambda: collector)
+        fake_http_client.response = _status_400(
+            {"error": "InvalidRequest", "message": "Error: limit must be <= 100"}
+        )
+
+        with pytest.raises(FollowedUsersLookupError) as raised:
+            await fetch_follow_records("did:plc:me", limit=10, timeout_seconds=5)
+        assert not isinstance(raised.value, AccountGoneError)
+        assert [r[0] for r in collector.records] == ["bsky.follows.failure_count"]
+
+
+class TestFetchVisibleFollowRecordsAccountGone:
+    @pytest.fixture
+    def walks(self, monkeypatch):
+        self.records: FollowsFetch | Exception = AccountGoneError("no repo")
+        self.visible: FollowsFetch | Exception = AccountGoneError("no actor")
+
+        async def records(*args, **kwargs):
+            if isinstance(self.records, Exception):
+                raise self.records
+            return self.records
+
+        async def visible(*args, **kwargs):
+            if isinstance(self.visible, Exception):
+                raise self.visible
+            return self.visible
+
+        monkeypatch.setattr(bsky_module, "fetch_follow_records", records)
+        monkeypatch.setattr(bsky_module, "fetch_followed_user_dids", visible)
+
+    @pytest.mark.asyncio
+    async def test_gone_when_pds_and_appview_agree(self, walks):
+        with pytest.raises(AccountGoneError):
+            await fetch_visible_follow_records("did:plc:me", 10, 5)
+
+    @pytest.mark.asyncio
+    async def test_pds_alone_is_an_ordinary_failure(self, walks):
+        self.visible = FollowsFetch(dids=["did:plc:a"])
+
+        with pytest.raises(FollowedUsersLookupError) as raised:
+            await fetch_visible_follow_records("did:plc:me", 10, 5)
+        assert not isinstance(raised.value, AccountGoneError)
+
+    @pytest.mark.asyncio
+    async def test_appview_alone_keeps_the_records_unfiltered(self, walks):
+        self.records = FollowsFetch(dids=["did:plc:a"], rkeys=["ra"])
+
+        fetch = await fetch_visible_follow_records("did:plc:me", 10, 5)
+
+        assert fetch.dids == ["did:plc:a"]
+        assert fetch.complete is False

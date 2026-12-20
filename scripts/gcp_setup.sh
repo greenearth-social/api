@@ -26,8 +26,12 @@ NOTIFY_BSKY_APP_PASSWORD=""
 # Perspective API key for post-ranking
 GE_PERSPECTIVE_API_KEY=""
 
+# Anthropic API key for LLM query-vector fitting (ingex#482)
+GE_ANTHROPIC_API_KEY=""
+
 # PostHog API key for user analytics (each environment is a separate PostHog project)
 GE_POSTHOG_API_KEY=""
+GE_POSTHOG_SECRET_KEY=""
 
 # Colors for output
 RED='\033[0;31m'
@@ -102,6 +106,12 @@ validate_config() {
         log_info "Perspective API key provided - will be stored/updated in Secret Manager"
     else
         log_warn "Perspective API key not provided - skipping secret creation (assuming it already exists)"
+    fi
+
+    if [ -n "$GE_ANTHROPIC_API_KEY" ]; then
+        log_info "Anthropic API key provided - will be stored/updated in Secret Manager"
+    else
+        log_warn "Anthropic API key not provided - skipping secret creation (assuming it already exists)"
     fi
 
     if [ -n "$GE_POSTHOG_API_KEY" ]; then
@@ -193,6 +203,14 @@ get_perspective_api_key_secret() {
         echo "perspective-api-key-prod"
     else
         echo "perspective-api-key-stage"
+    fi
+}
+
+get_anthropic_api_key_secret() {
+    if [ "$ENVIRONMENT" = "prod" ]; then
+        echo "anthropic-api-key-prod"
+    else
+        echo "anthropic-api-key-stage"
     fi
 }
 
@@ -449,6 +467,28 @@ create_service_account() {
     log_info "IAM roles granted successfully"
 }
 
+ensure_average_user_embedding_bucket_access() {
+    local bucket="gs://$PROJECT_ID-engagement-prediction-model-$ENVIRONMENT"
+    local sa_email="api-runner-$ENVIRONMENT@$PROJECT_ID.iam.gserviceaccount.com"
+
+    # Inference-service setup owns the model bucket. The API only reads artifacts
+    # from its own environment; artifact promotion uses a separate identity.
+    # Grant at bucket scope, not project scope. An explicit deployment override
+    # in another bucket needs a separate grant; this does not grant write access.
+    log_info "Granting average user embedding read access on $bucket to $sa_email..."
+    if ! gcloud storage buckets add-iam-policy-binding "$bucket" \
+        --member="serviceAccount:$sa_email" \
+        --role="roles/storage.objectViewer" \
+        --project="$PROJECT_ID" \
+        --condition=None > /dev/null; then
+        log_error "Could not grant average user embedding read access on $bucket."
+        log_error "Ensure inference-service/scripts/gcp_setup.sh has created the bucket and your identity can update its IAM policy."
+        return 1
+    fi
+
+    log_info "Average user embedding bucket read access granted."
+}
+
 ensure_frontend_deployer_roles() {
     # The frontend repo (greenearth-social/frontend) deploys Cloud Functions,
     # Firebase Hosting, and Firestore configuration via this service account.
@@ -609,6 +649,39 @@ setup_perspective_secret() {
         --condition=None > /dev/null 2>&1 || log_info "Service account already has access to $perspective_secret"
 }
 
+setup_anthropic_secret() {
+    log_info "Setting up Anthropic API key secret..."
+
+    local anthropic_secret
+    anthropic_secret="$(get_anthropic_api_key_secret)"
+    local sa_email="api-runner-$ENVIRONMENT@$PROJECT_ID.iam.gserviceaccount.com"
+
+    if [ -n "$GE_ANTHROPIC_API_KEY" ]; then
+        if ! gcloud secrets describe "$anthropic_secret" --project="$PROJECT_ID" > /dev/null 2>&1; then
+            echo -n "$GE_ANTHROPIC_API_KEY" | gcloud secrets create "$anthropic_secret" \
+                --data-file=- --project="$PROJECT_ID"
+            log_info "Anthropic API key secret created: $anthropic_secret"
+        else
+            echo -n "$GE_ANTHROPIC_API_KEY" | gcloud secrets versions add "$anthropic_secret" \
+                --data-file=- --project="$PROJECT_ID"
+            log_info "Anthropic API key secret updated: $anthropic_secret"
+        fi
+    else
+        if gcloud secrets describe "$anthropic_secret" --project="$PROJECT_ID" > /dev/null 2>&1; then
+            log_info "Anthropic API key secret already exists: $anthropic_secret"
+        else
+            log_warn "Anthropic API key not provided and secret does not exist: $anthropic_secret"
+            log_warn "Run with --anthropic-api-key '<key>' to create it, or create manually:"
+            log_warn "  echo -n '<key>' | gcloud secrets create $anthropic_secret --data-file=- --project=$PROJECT_ID"
+        fi
+    fi
+
+    gcloud secrets add-iam-policy-binding "$anthropic_secret" \
+        --member="serviceAccount:$sa_email" \
+        --role="roles/secretmanager.secretAccessor" \
+        --condition=None > /dev/null 2>&1 || log_info "Service account already has access to $anthropic_secret"
+}
+
 setup_posthog_secret() {
     log_info "Setting up PostHog API key secret..."
 
@@ -640,6 +713,36 @@ setup_posthog_secret() {
         --member="serviceAccount:$sa_email" \
         --role="roles/secretmanager.secretAccessor" \
         --condition=None > /dev/null 2>&1 || log_info "Service account already has access to $posthog_secret"
+}
+
+setup_posthog_secret_key_secret() {
+    # The project's secret API key with read access to feature flags (PostHog
+    # Settings -> Project), so the api evaluates flags in process instead of
+    # calling PostHog on every feed request. Required by deploy.sh.
+    local secret="posthog-secret-key-$ENVIRONMENT"
+    local sa_email="api-runner-$ENVIRONMENT@$PROJECT_ID.iam.gserviceaccount.com"
+
+    if [ -n "$GE_POSTHOG_SECRET_KEY" ]; then
+        if ! gcloud secrets describe "$secret" --project="$PROJECT_ID" > /dev/null 2>&1; then
+            echo -n "$GE_POSTHOG_SECRET_KEY" | gcloud secrets create "$secret" \
+                --data-file=- --project="$PROJECT_ID"
+            log_info "PostHog secret key secret created: $secret"
+        else
+            echo -n "$GE_POSTHOG_SECRET_KEY" | gcloud secrets versions add "$secret" \
+                --data-file=- --project="$PROJECT_ID"
+            log_info "PostHog secret key secret updated: $secret"
+        fi
+    elif gcloud secrets describe "$secret" --project="$PROJECT_ID" > /dev/null 2>&1; then
+        log_info "PostHog secret key secret already exists: $secret"
+    else
+        log_warn "PostHog secret key not provided and secret does not exist: $secret"
+        log_warn "Run with --posthog-secret-key '<key>' to create it; deploys require it."
+    fi
+
+    gcloud secrets add-iam-policy-binding "$secret" \
+        --member="serviceAccount:$sa_email" \
+        --role="roles/secretmanager.secretAccessor" \
+        --condition=None > /dev/null 2>&1 || log_info "Service account already has access to $secret"
 }
 
 _setup_bsky_secret() {
@@ -752,6 +855,45 @@ setup_feed_probe_cloud_scheduler() {
     done
 }
 
+# Hourly trigger for the followed-users refresh job (api#453), which deploy.sh
+# creates from the deployed api image. Paired with the job's 50-minute task
+# timeout, so two executions never overlap.
+setup_follows_refresh_cloud_scheduler() {
+    local job="greenearth-follows-refresh-$ENVIRONMENT"
+    local scheduler_job="follows-refresh-$ENVIRONMENT"
+    local invoker="21637448064-compute@developer.gserviceaccount.com"
+    local uri="https://run.googleapis.com/v2/projects/$PROJECT_ID/locations/$REGION/jobs/$job:run"
+    local schedule="0 * * * *"
+    local description="Hourly followed-users cache refresh for precompute_artifacts users ($ENVIRONMENT)"
+
+    log_info "Setting up Cloud Scheduler for $job..."
+    if ! gcloud run jobs describe "$job" --region="$REGION" --project="$PROJECT_ID" > /dev/null 2>&1; then
+        log_warn "Cloud Run Job $job not found — skipping its scheduler setup"
+        log_warn "Deploy the API first (it creates the job), then re-run gcp_setup.sh"
+        return 0
+    fi
+
+    gcloud run jobs add-iam-policy-binding "$job" \
+        --region="$REGION" \
+        --project="$PROJECT_ID" \
+        --member="serviceAccount:$invoker" \
+        --role="roles/run.invoker" > /dev/null
+
+    local verb=update
+    if ! gcloud scheduler jobs describe "$scheduler_job" --location="$REGION" --project="$PROJECT_ID" > /dev/null 2>&1; then
+        verb=create
+    fi
+    gcloud scheduler jobs "$verb" http "$scheduler_job" \
+        --location="$REGION" \
+        --project="$PROJECT_ID" \
+        --schedule="$schedule" \
+        --uri="$uri" \
+        --http-method=POST \
+        --oauth-service-account-email="$invoker" \
+        --description="$description"
+    log_info "Cloud Scheduler job ${verb}d: $scheduler_job"
+}
+
 check_vpc_connector() {
     log_info "Checking for VPC connector..."
 
@@ -809,6 +951,8 @@ main() {
     validate_config
     setup_gcp_project
     create_service_account
+    # The runtime principal must exist before it can receive bucket access.
+    ensure_average_user_embedding_bucket_access
     ensure_frontend_deployer_roles
     ensure_firestore_database
     ensure_firestore_api_key_secret
@@ -829,9 +973,12 @@ main() {
     setup_secrets
     setup_bsky_secret
     setup_perspective_secret
+    setup_anthropic_secret
     setup_posthog_secret
+    setup_posthog_secret_key_secret
     check_vpc_connector
     setup_feed_probe_cloud_scheduler
+    setup_follows_refresh_cloud_scheduler
 
     echo ""
     log_info "✓ GCP setup complete!"
@@ -839,9 +986,10 @@ main() {
     log_info "Next steps:"
     log_info "  1. Review and configure secrets in Secret Manager if needed"
     log_info "  2. Ensure inference domain mapping is set up (inference-stage/inference)"
-    log_info "     via ../engagement-prediction/inference_service/gcp_setup.sh"
+    log_info "     via ../inference-service/scripts/gcp_setup.sh"
     log_info "  3. Run ./scripts/deploy.sh to deploy the API to Cloud Run"
     log_info "  4. Feed probe schedulers: 3 jobs fire every minute to produce latency signal in Cloud Monitoring"
+    log_info "  5. Followed-users refresh: runs hourly once deploy.sh has created the job (re-run this script after a first deploy)"
     echo ""
 }
 
@@ -889,8 +1037,16 @@ while [[ $# -gt 0 ]]; do
             GE_PERSPECTIVE_API_KEY="$2"
             shift 2
             ;;
+        --anthropic-api-key)
+            GE_ANTHROPIC_API_KEY="$2"
+            shift 2
+            ;;
         --posthog-api-key)
             GE_POSTHOG_API_KEY="$2"
+            shift 2
+            ;;
+        --posthog-secret-key)
+            GE_POSTHOG_SECRET_KEY="$2"
             shift 2
             ;;
         --no-fetch-es-key)
@@ -915,9 +1071,14 @@ while [[ $# -gt 0 ]]; do
             echo "                           publishes UX posts (stored in Secret Manager)"
             echo "  --perspective-api-key KEY"
             echo "                           Perspective API key (stored in Secret Manager)"
+            echo "  --anthropic-api-key KEY  Anthropic API key for LLM query-vector fitting"
+            echo "                           (stored in Secret Manager)"
             echo "  --posthog-api-key KEY    PostHog project API key for this environment"
             echo "                           (stored in Secret Manager; stage and prod use separate"
             echo "                           PostHog projects, so pass a different key per environment)"
+            echo "  --posthog-secret-key KEY"
+            echo "                           PostHog project secret API key (feature-flag read access),"
+            echo "                           so the api evaluates flags in process (stored in Secret Manager)"
             echo "  --no-fetch-es-key        Skip fetching ES API key from K8s"
             echo ""
             echo "Existing inference secrets:"
@@ -940,4 +1101,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-main
+# Allow tests to source the setup functions without performing cloud mutations.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main
+fi

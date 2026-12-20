@@ -5,7 +5,11 @@ import logging
 
 from ...models import CandidatePost
 from ..elasticsearch import POSTS_KNN_INDEX
-from .utils import CANDIDATE_SOURCE_FIELDS, candidate_posts_from_es_response
+from .utils import (
+    CANDIDATE_EMBEDDING_DOCVALUE_FIELDS,
+    CANDIDATE_SOURCE_FIELDS,
+    candidate_posts_from_es_response,
+)
 from ..telemetry import timed
 
 logger = logging.getLogger(__name__)
@@ -33,15 +37,15 @@ async def knn_search_posts(
     ``index`` selects the corpus. Filter *selectivity* is what decides whether
     Lucene stays on the HNSW graph: a filter matching a small fraction of a
     segment makes it bypass the graph and exact-scan instead. ``two_tower``
-    searches ``posts_recent_quality`` by default, where corpus membership
-    already guarantees the traction bar, so it omits ``min_like_count``
-    entirely there rather than reapplying a filter that would be redundant —
-    matching every document, it costs nothing, but it also isn't doing
-    anything. Its ``posts_recent`` fallback still passes it, since it's the
-    only thing enforcing traction preference on the unfiltered corpus; that
-    filter matches ~4.6% there, which is the exact-scan problem
-    greenearth-social/ingex#442 built the quality corpus to avoid — an
-    accepted cost of the fallback, not something the fallback fixes.
+    and ``llm_query_vector`` both search ``posts_recent_quality`` by default.
+    There corpus membership already guarantees the traction bar, so
+    ``two_tower`` omits ``min_like_count`` entirely rather than reapplying a
+    filter that would be redundant — matching every document, it costs
+    nothing, but it also isn't doing anything. Its ``posts_recent`` fallback
+    still passes it, since it's the only thing enforcing traction preference
+    on the unfiltered corpus; that filter matches ~4.6% there, which is the
+    exact-scan problem greenearth-social/ingex#442 built the quality corpus to
+    avoid — an accepted cost of the fallback, not something the fallback fixes.
 
     ``max_age_hours`` bounds candidates to recently created posts. It is typed
     ``int`` rather than ``MaxAgeHours`` because callers may pass a value off the
@@ -91,6 +95,10 @@ async def knn_search_posts(
             knn=knn_clause,
             size=num_candidates,
             _source=CANDIDATE_SOURCE_FIELDS,
+            # The hits are exactly the candidates, so fetching their embeddings
+            # here saves the ranker's hydration lookup. (Politics scores still
+            # come from hydration: the quality index has no topic_scores.)
+            docvalue_fields=CANDIDATE_EMBEDDING_DOCVALUE_FIELDS,
             # Callers abandon this search after a few seconds (the candidate
             # generator timeout), but ES keeps executing abandoned queries to
             # completion — a long client timeout here lets a pathological query

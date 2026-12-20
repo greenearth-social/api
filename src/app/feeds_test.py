@@ -5,8 +5,8 @@ from app.feeds import (
     DEFAULT_SOCIAL_RADIUS,
     FEEDS,
     LOGGED_OUT_POST_URI,
-    SOCIAL_RADIUS_PRESETS_NO_NETWORK_LIKES,
-    SOCIAL_RADIUS_PRESETS_WITH_NETWORK_LIKES,
+    NORMALIZE_RANK_BY_GENERATOR,
+    SOCIAL_RADIUS_PRESETS,
     canonical_feed_name,
 )
 
@@ -61,6 +61,14 @@ class TestFeedsRegistry:
         uri = FEEDS["your-feed"].survey_post_uri
         assert uri and uri.endswith("/test-survey-your-feed")
 
+    def test_your_feed_uses_the_returning_ux_post(self):
+        uri = FEEDS["your-feed"].returning_pinned_post_uri
+        assert uri and uri.endswith("/test-pin-your-feed-returning")
+
+    def test_your_feed_uses_the_explore_video_ux_post(self):
+        uri = FEEDS["your-feed"].explore_pinned_post_uri
+        assert uri and uri.endswith("/test-pin-your-feed-explore")
+
     def test_logged_out_post_is_resolved(self):
         assert LOGGED_OUT_POST_URI and LOGGED_OUT_POST_URI.endswith("/test-logged-out")
 
@@ -68,6 +76,8 @@ class TestFeedsRegistry:
         """Issue #404: UX posts must not live on the brand account, whose followers
         would otherwise see every republished revision."""
         uris = [FEEDS[name].pinned_post_uri for name in self.EXPECTED_PINS]
+        uris.append(FEEDS["your-feed"].explore_pinned_post_uri)
+        uris.append(FEEDS["your-feed"].returning_pinned_post_uri)
         uris.append(FEEDS["your-feed"].survey_post_uri)
         uris.append(LOGGED_OUT_POST_URI)
         for uri in uris:
@@ -81,46 +91,34 @@ class TestFeedsRegistry:
             uri = FEEDS[feed_name].pinned_post_uri
             assert uri is not None
             assert not uri.endswith(placeholder_suffix)
+        assert FEEDS["your-feed"].explore_pinned_post_uri is not None
+        assert not FEEDS["your-feed"].explore_pinned_post_uri.endswith(placeholder_suffix)
+        assert FEEDS["your-feed"].returning_pinned_post_uri is not None
+        assert not FEEDS["your-feed"].returning_pinned_post_uri.endswith(placeholder_suffix)
         assert LOGGED_OUT_POST_URI is not None
         assert not LOGGED_OUT_POST_URI.endswith(placeholder_suffix)
 
     def test_social_radius_splits_everyone_weight_evenly(self):
-        for presets in (
-            SOCIAL_RADIUS_PRESETS_WITH_NETWORK_LIKES,
-            SOCIAL_RADIUS_PRESETS_NO_NETWORK_LIKES,
-        ):
-            for generators in presets.values():
-                weights = {generator.name: generator.weight for generator in generators}
-                assert weights.get("two_tower", 0.0) == pytest.approx(
-                    weights.get("popularity", 0.0)
-                )
-                assert sum(weights.values()) == pytest.approx(1.0)
+        for generators in SOCIAL_RADIUS_PRESETS.values():
+            weights = {generator.name: generator.weight for generator in generators}
+            assert weights.get("two_tower", 0.0) == pytest.approx(weights.get("popularity", 0.0))
+            assert sum(weights.values()) == pytest.approx(1.0)
 
     def test_friends_social_radius_has_no_everyone_generators(self):
-        for presets in (
-            SOCIAL_RADIUS_PRESETS_WITH_NETWORK_LIKES,
-            SOCIAL_RADIUS_PRESETS_NO_NETWORK_LIKES,
-        ):
-            assert [(generator.name, generator.weight) for generator in presets[0]] == [
-                ("followed_users", 1.0)
-            ]
+        assert [(generator.name, generator.weight) for generator in SOCIAL_RADIUS_PRESETS[0]] == [
+            ("followed_users", 1.0)
+        ]
 
     def test_static_feed_defaults_include_network_likes(self):
         assert (
             FEEDS["your-feed"].gen_request_template.generators
-            == SOCIAL_RADIUS_PRESETS_WITH_NETWORK_LIKES[DEFAULT_SOCIAL_RADIUS]
+            == SOCIAL_RADIUS_PRESETS[DEFAULT_SOCIAL_RADIUS]
         )
 
-    def test_network_likes_enabled_presets_add_network_likes_outside_friends(self):
+    def test_social_radius_presets_include_network_likes_outside_friends(self):
         for radius in range(1, 5):
-            with_network_likes = {
-                generator.name for generator in SOCIAL_RADIUS_PRESETS_WITH_NETWORK_LIKES[radius]
-            }
-            without_network_likes = {
-                generator.name for generator in SOCIAL_RADIUS_PRESETS_NO_NETWORK_LIKES[radius]
-            }
-            assert "network_likes" in with_network_likes
-            assert "network_likes" not in without_network_likes
+            generators = {generator.name for generator in SOCIAL_RADIUS_PRESETS[radius]}
+            assert "network_likes" in generators
 
     def test_no_collision_between_internal_rkeys_and_primary_rkeys(self):
         primary_rkeys = set(FEEDS.keys())
@@ -149,18 +147,19 @@ class TestFeedsRegistry:
                 "perspective",
             ]
 
-    def test_ranked_feeds_have_slate_cutoffs(self):
+    def test_ranked_feeds_keep_quality_cutoffs_but_do_not_stop_on_mmr_score(self):
         for feed_name in ("your-feed", "best-of-friends"):
             cfg = FEEDS[feed_name]
             assert cfg.max_render_share is not None
-            assert cfg.min_rank_score == pytest.approx(0.425)
-            assert cfg.min_mmr_score is not None
+            assert cfg.min_rank_score == pytest.approx(0.15)
+            assert cfg.min_mmr_score is None
 
     def test_cold_start_feed_uses_empty_history_models(self):
         cfg = FEEDS["cold-start"]
         assert cfg.public is False
         assert [(spec.name, spec.weight) for spec in cfg.gen_request_template.generators] == [
-            ("popularity", 1.0),
+            ("popularity", 0.5),
+            ("two_tower_empty_history", 0.5),
         ]
         assert cfg.rank_request_template is not None
         assert [(spec.name, spec.weight) for spec in cfg.rank_request_template.models] == [
@@ -169,7 +168,7 @@ class TestFeedsRegistry:
         ]
         assert cfg.diversify is True
         assert cfg.max_render_share == pytest.approx(0.5)
-        assert cfg.min_rank_score == pytest.approx(0.425)
+        assert cfg.min_rank_score == pytest.approx(0.15)
         assert cfg.min_mmr_score == pytest.approx(-0.05)
 
     def test_public_feeds_show_something_when_logged_out(self):
@@ -224,7 +223,7 @@ class TestFeedsRegistry:
             == FEEDS["your-feed"].gen_request_template.generators
         )
         assert cfg.max_render_share == pytest.approx(0.5)
-        assert cfg.min_rank_score == pytest.approx(0.425)
+        assert cfg.min_rank_score == pytest.approx(0.15)
         assert cfg.min_mmr_score == pytest.approx(-0.05)
 
 
@@ -254,3 +253,10 @@ class TestFeedNameLengths:
             f"{feed_name}: display_name {cfg.display_name!r} exceeds "
             f"{MAX_DISPLAY_NAME_GRAPHEMES} graphemes"
         )
+
+
+def test_your_feed_normalizes_rank_scores_by_generator_for_everyone():
+    for feed_name in ("your-feed", "cutoff-preview"):
+        assert FEEDS[feed_name].normalize_rank_by_generator is NORMALIZE_RANK_BY_GENERATOR
+    # A code constant, not something a user can switch (issue #572).
+    assert "normalize_rank_by_generator" not in FEEDS["your-feed"].controls

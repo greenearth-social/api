@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 from . import inference as inference_module
+from .embeddings import decode_float32_b64, encode_float32_b64
 from .user_history_cache import UserHistory, UserHistoryItem
 
 
@@ -111,7 +112,7 @@ async def test_predict_user_tower_single_retains_prediction_metadata(monkeypatch
     client.post.assert_awaited_once_with(
         "https://inference.example/models/user-tower/predict",
         json={
-            "history_embeddings": [[1.0, 0.0]],
+            "history_embeddings_b64": [encode_float32_b64([1.0, 0.0])],
             "history_author_dids": ["did:plc:history"],
         },
         headers={"X-API-Key": "secret"},
@@ -157,11 +158,14 @@ async def test_predict_heavy_ranker_single_user_posts_ranker_payload(monkeypatch
             "url": "https://inference.example/models/ranker/predict",
             "headers": {"X-API-Key": "secret"},
             "json": {
-                "history_embeddings": [[1.0, 0.0]],
+                "history_embeddings_b64": [encode_float32_b64([1.0, 0.0])],
                 "history_author_dids": ["did:plc:history"],
                 "history_liked_at_times": ["2026-01-01T00:00:00+00:00"],
                 "history_prior_cumulative_likes": [9],
-                "candidate_post_embeddings": [[0.0, 1.0], [1.0, 1.0]],
+                "candidate_post_embeddings_b64": [
+                    encode_float32_b64([0.0, 1.0]),
+                    encode_float32_b64([1.0, 1.0]),
+                ],
                 "candidate_author_dids": ["did:plc:candidate-a", "did:plc:candidate-b"],
                 "candidate_prior_cumulative_likes": [3, 4],
             },
@@ -327,138 +331,143 @@ class TestPredictFailureCounters:
 
 
 @pytest.mark.asyncio
-async def test_compute_user_embedding_with_empty_history_skips_elasticsearch(
-    monkeypatch,
-):
-    fetch_history = AsyncMock()
-    predict_user_tower = AsyncMock(return_value={"outputs": [[0.1, 0.2]]})
-    monkeypatch.setattr(
-        inference_module,
-        "fetch_user_history_features",
-        fetch_history,
-    )
-    monkeypatch.setattr(
-        inference_module,
-        "predict_user_tower_single",
-        predict_user_tower,
-    )
-
-    result = await inference_module.compute_user_embedding(
-        "did:plc:user1",
-        es=object(),
-        inference_base_url="https://inference.example",
-        inference_api_key="secret",
-        source="two_tower_empty_history",
-        history_mode="empty",
-    )
-
-    assert result == [0.1, 0.2]
-    fetch_history.assert_not_awaited()
-    predict_user_tower.assert_awaited_once_with(
-        [],
-        [],
-        base_url="https://inference.example",
-        api_key="secret",
-    )
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "payload,message",
     [
         (None, "response was not an object"),
         ({}, "missing outputs list"),
-        ({"outputs": []}, "returned 0 embeddings; expected 1"),
-        ({"outputs": [[0.1], [0.2]]}, "returned 2 embeddings; expected 1"),
+        ({"outputs": []}, "Expected exactly one nonempty embedding"),
+        ({"outputs": [[0.1], [0.2]]}, "Expected exactly one nonempty embedding"),
     ],
 )
-async def test_compute_user_embedding_validates_prediction_outputs(monkeypatch, payload, message):
+async def test_predict_user_embedding_validates_prediction_outputs(monkeypatch, payload, message):
+    # Supply valid pair metadata so malformed outputs remain the failure under
+    # test, rather than failing an unrelated metadata check first.
+    if isinstance(payload, dict):
+        payload = {
+            "model_type": "user-tower",
+            "model_uuid": "1" * 32,
+            "paired_post_model_uuid": "2" * 32,
+            **payload,
+        }
+    history = UserHistory(
+        raw_like_count=1,
+        items=[
+            UserHistoryItem(
+                at_uri="at://did:plc:author/app.bsky.feed.post/1",
+                liked_at="2026-01-01T00:00:00+00:00",
+                embedding=[0.1, 0.2],
+            )
+        ]
+    )
     monkeypatch.setattr(
         inference_module,
         "predict_user_tower_single",
         AsyncMock(return_value=payload),
     )
 
-    with pytest.raises(RuntimeError, match=message):
-        await inference_module.compute_user_embedding(
-            "did:plc:user1",
-            es=object(),
-            inference_base_url="https://inference.example",
-            inference_api_key="secret",
-            source="two_tower_empty_history",
-            history_mode="empty",
+    with pytest.raises(inference_module.InferenceResponseFormatError, match=message):
+        await inference_module.predict_user_embedding(
+            history,
+            base_url="https://inference.example",
+            api_key="secret",
         )
 
 
 @pytest.mark.asyncio
-async def test_compute_user_embedding_disallows_empty_actual_history(monkeypatch):
-    fetch_history = AsyncMock(return_value=UserHistory(items=[]))
-    predict_user_tower = AsyncMock()
-    monkeypatch.setattr(
-        inference_module,
-        "fetch_user_history_features",
-        fetch_history,
+async def test_predict_user_embedding_preserves_selected_history_and_raw_like_count(
+    monkeypatch,
+):
+    # The loader selected 64 usable entries from 80 raw likes before inference.
+    expected_indices = [i for i in range(1, 81) if i % 5]
+    assert len(expected_indices) == 64
+    history = UserHistory([
+        UserHistoryItem(
+            at_uri=f"at://post/{i}",
+            liked_at="2026-01-01T00:00:00+00:00",
+            embedding=[float(i), 1.0],
+            author_did=f"did:plc:author{i}",
+        )
+        for i in expected_indices
+    ], raw_like_count=80)
+    client = AsyncMock()
+    client.post.return_value = httpx.Response(200, json={
+        "outputs": [[0.1, 0.2]],
+        "model_type": "user-tower",
+        "model_uuid": "1" * 32,
+        "paired_post_model_uuid": "2" * 32,
+    })
+    monkeypatch.setattr(inference_module, "get_http_client", lambda: client)
+
+    result = await inference_module.predict_user_embedding(
+        history, base_url="https://inference.example", api_key="secret"
     )
+
+    client.post.assert_awaited_once_with(
+        "https://inference.example/models/user-tower/predict",
+        json={
+            "history_embeddings_b64": [
+                encode_float32_b64([float(i), 1.0]) for i in expected_indices
+            ],
+            "history_author_dids": [f"did:plc:author{i}" for i in expected_indices],
+        },
+        headers={"X-API-Key": "secret"},
+    )
+    assert result.history_like_count == 80
+    assert result.history_embedding_count == 64
+    assert len(history.items) == 64
+
+
+@pytest.mark.asyncio
+async def test_predict_user_embedding_skips_empty_history(monkeypatch):
+    predict_user_tower = AsyncMock()
     monkeypatch.setattr(
         inference_module,
         "predict_user_tower_single",
         predict_user_tower,
     )
 
-    result = await inference_module.compute_user_embedding(
-        "did:plc:user1",
-        es=object(),
-        inference_base_url="https://inference.example",
-        inference_api_key="secret",
-        source="two_tower",
-        history_mode="actual",
-        allow_empty_history=False,
+    result = await inference_module.predict_user_embedding(
+        UserHistory(items=[], raw_like_count=0),
+        base_url="https://inference.example",
+        api_key="secret",
     )
 
-    assert result is None
-    fetch_history.assert_awaited_once()
+    assert result == inference_module.UserEmbeddingResult(0, 0, reason="no_likes")
     predict_user_tower.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_compute_user_embedding_disallows_actual_history_without_embeddings(
-    monkeypatch,
+@pytest.mark.parametrize("compact", [False, True])
+async def test_predict_user_embedding_skips_history_without_embeddings(
+    monkeypatch, compact,
 ):
-    fetch_history = AsyncMock(
-        return_value=UserHistory(
-            items=[
-                UserHistoryItem(
-                    at_uri="at://did:plc:author/app.bsky.feed.post/1",
-                    liked_at="2026-01-01T00:00:00+00:00",
-                    embedding=None,
-                )
-            ]
-        )
+    history = UserHistory(
+        raw_like_count=1,
+        items=[
+            UserHistoryItem(
+                at_uri="at://did:plc:author/app.bsky.feed.post/1",
+                liked_at="2026-01-01T00:00:00+00:00",
+                embedding=None,
+            )
+        ]
     )
+    if compact:
+        history = UserHistory(items=[], raw_like_count=1)
     predict_user_tower = AsyncMock()
-    monkeypatch.setattr(
-        inference_module,
-        "fetch_user_history_features",
-        fetch_history,
-    )
     monkeypatch.setattr(
         inference_module,
         "predict_user_tower_single",
         predict_user_tower,
     )
 
-    result = await inference_module.compute_user_embedding(
-        "did:plc:user1",
-        es=object(),
-        inference_base_url="https://inference.example",
-        inference_api_key="secret",
-        source="two_tower",
-        history_mode="actual",
-        allow_empty_history=False,
+    result = await inference_module.predict_user_embedding(
+        history,
+        base_url="https://inference.example",
+        api_key="secret",
     )
 
-    assert result is None
-    fetch_history.assert_awaited_once()
+    assert result == inference_module.UserEmbeddingResult(1, 0, reason="no_embedded_history")
     predict_user_tower.assert_not_awaited()
 
 
@@ -619,3 +628,17 @@ async def test_cached_post_tower_uuid_raises_refresh_error_after_stale_grace(
 
     with pytest.raises(RuntimeError, match="ready down"):
         await inference_module.get_cached_post_tower_uuid("https://inference", "key")
+
+
+def test_encode_embedding_rows_round_trips_float32_values():
+    rows = [[0.1, -2.5, 3.0], [], [1e-7, 12345.678]]
+
+    encoded = inference_module.encode_embedding_rows(rows)
+
+    import struct
+
+    assert [decode_float32_b64(row) for row in encoded] == [
+        [struct.unpack("<f", struct.pack("<f", value))[0] for value in row] for row in rows
+    ]
+    # Identical to the api's existing float32 codec, which inference-service decodes.
+    assert encoded[0] == encode_float32_b64(rows[0])

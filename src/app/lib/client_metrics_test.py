@@ -124,3 +124,112 @@ async def test_in_flight_transport_decrements_on_error(monkeypatch):
 
     values = [v for n, v, a in collector.records if n == "client.in_flight"]
     assert values == [1, 1]
+
+
+class _ClosedFirst(httpx.AsyncBaseTransport):
+    """Fails the first ``failures`` requests with ``error``, then answers with what it was sent."""
+
+    def __init__(self, error, failures=1):
+        self.error = error
+        self.failures = failures
+        self.bodies = []
+
+    async def handle_async_request(self, request):
+        self.bodies.append(await request.aread())
+        if len(self.bodies) <= self.failures:
+            raise self.error
+        return httpx.Response(200, content=self.bodies[-1])
+
+
+def _retries(collector):
+    return [a for n, _, a in collector.records if n == "client.retry_count"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.LocalProtocolError(
+            "Invalid input ConnectionInputs.RECV_PING in state ConnectionState.CLOSED"
+        ),
+        httpx.RemoteProtocolError("Server disconnected without sending a response."),
+    ],
+)
+async def test_request_on_a_closed_connection_is_sent_again(monkeypatch, error):
+    collector = _RecordingCollector()
+    monkeypatch.setattr(client_metrics, "get_metric_collector", lambda: collector)
+    inner = _ClosedFirst(error)
+
+    async with httpx.AsyncClient(
+        transport=client_metrics.ClosedConnectionRetryTransport(inner)
+    ) as client:
+        response = await client.post("http://inference.test/score", json={"ids": [1, 2]})
+
+    assert response.status_code == 200
+    assert response.json() == {"ids": [1, 2]}
+    assert inner.bodies == [b'{"ids":[1,2]}'] * 2
+    assert _retries(collector) == [{"host": "inference.test"}]
+
+
+@pytest.mark.asyncio
+async def test_request_is_sent_again_only_once(monkeypatch):
+    collector = _RecordingCollector()
+    monkeypatch.setattr(client_metrics, "get_metric_collector", lambda: collector)
+    inner = _ClosedFirst(httpx.RemoteProtocolError("closed"), failures=2)
+
+    async with httpx.AsyncClient(
+        transport=client_metrics.ClosedConnectionRetryTransport(inner)
+    ) as client:
+        with pytest.raises(httpx.RemoteProtocolError):
+            await client.get("http://inference.test/x")
+
+    assert len(inner.bodies) == 2
+    assert len(_retries(collector)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [httpx.ConnectError("refused"), httpx.ReadTimeout("slow"), httpx.ReadError("reset")],
+)
+async def test_other_failures_are_not_sent_again(monkeypatch, error):
+    collector = _RecordingCollector()
+    monkeypatch.setattr(client_metrics, "get_metric_collector", lambda: collector)
+    inner = _ClosedFirst(error)
+
+    async with httpx.AsyncClient(
+        transport=client_metrics.ClosedConnectionRetryTransport(inner)
+    ) as client:
+        with pytest.raises(type(error)):
+            await client.get("http://inference.test/x")
+
+    assert len(inner.bodies) == 1
+    assert _retries(collector) == []
+
+
+@pytest.mark.asyncio
+async def test_failure_while_the_body_streams_is_not_sent_again(monkeypatch):
+    collector = _RecordingCollector()
+    monkeypatch.setattr(client_metrics, "get_metric_collector", lambda: collector)
+
+    class _BrokenBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"{"
+            raise httpx.RemoteProtocolError("connection closed mid-body")
+
+    class _HeadersThenBroken(httpx.AsyncBaseTransport):
+        calls = 0
+
+        async def handle_async_request(self, request):
+            self.calls += 1
+            return httpx.Response(200, stream=_BrokenBody())
+
+    inner = _HeadersThenBroken()
+    async with httpx.AsyncClient(
+        transport=client_metrics.ClosedConnectionRetryTransport(inner)
+    ) as client:
+        with pytest.raises(httpx.RemoteProtocolError):
+            await client.get("http://inference.test/x")
+
+    assert inner.calls == 1
+    assert _retries(collector) == []
