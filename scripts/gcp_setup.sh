@@ -533,7 +533,6 @@ ensure_frontend_deployer_roles() {
         "roles/cloudfunctions.admin"
         "roles/firebaserules.admin"
         "roles/datastore.indexAdmin"
-        "roles/cloudscheduler.admin"  # Firebase scheduled OAuth retries
     )
 
     for role in "${project_roles[@]}"; do
@@ -555,6 +554,7 @@ ensure_frontend_deployer_roles() {
         --project="$PROJECT_ID" > /dev/null
 
     log_info "Frontend deployer roles granted successfully"
+    log_info "Verify scheduled function deployment permissions for $deployer_sa before enabling OAuth retries. See README.md."
 }
 
 setup_secrets() {

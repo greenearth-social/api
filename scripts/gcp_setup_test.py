@@ -175,3 +175,22 @@ def test_session_secret_setup_preserves_existing_key(exists):
                             capture_output=True, text=True, check=True)
     assert "describe OAUTH_SESSION_ENCRYPTION_KEY_STAGE" in result.stderr
     assert ("create OAUTH_SESSION_ENCRYPTION_KEY_STAGE" in result.stderr) == (not exists)
+
+
+def test_session_secret_creation_failure_propagates():
+    harness = r"""
+    source "$1" --environment prod
+    gcloud() {
+        if [ "$2" = describe ]; then return 1; fi
+        if [ "$2" = create ]; then cat >/dev/null; return 17; fi
+        return 99
+    }
+    ensure_oauth_session_key_secret
+    """
+    result = subprocess.run(
+        ["bash", "-c", harness, "test", str(SETUP_SCRIPT)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 17
+    assert "OAuth session encryption key created" not in result.stdout

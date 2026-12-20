@@ -1951,3 +1951,18 @@ greenearth/api/
 ├── Procfile                       # Process definition for buildpacks (prod)
 └── README.md
 ```
+
+## OAuth deployment preflight
+
+Run the environment setup for stage before deploying the OAuth functions.
+Confirm the stage runtime can access `OAUTH_SESSION_ENCRYPTION_KEY_STAGE`
+and production can access `OAUTH_SESSION_ENCRYPTION_KEY`. Preserve existing
+versions until all stored grants are migrated or revoked. The API does
+not need access to either key.
+
+Cloud Scheduler is enabled during setup. Before deploying the retry
+worker, check that the Firebase deployer can list, read, create and update
+its scheduler jobs and use the invocation service account. Review deletion
+permissions if retiring a worker. Configure the required access through
+the project's IAM process. Setup does not grant project-wide Scheduler
+Admin. Verify a successful scheduled invocation in each environment.
