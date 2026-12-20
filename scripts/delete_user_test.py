@@ -1,13 +1,9 @@
 import asyncio
 import os
 
+import delete_user
 import httpx
 import pytest
-from google.api_core.exceptions import FailedPrecondition
-from google.cloud.firestore import FieldFilter
-
-import delete_user
-from app.lib.user_history_cache import USER_HISTORY_CACHE_COLLECTION, _user_history_cache_key
 from delete_user import (
     NOT_DELETED_FROM_CODE,
     RevokeResult,
@@ -17,6 +13,10 @@ from delete_user import (
     run,
     target_line,
 )
+from google.api_core.exceptions import FailedPrecondition
+from google.cloud.firestore import FieldFilter
+
+from app.lib.user_history_cache import USER_HISTORY_CACHE_COLLECTION, _user_history_cache_key
 
 DID = "did:plc:target"
 KEY = "target"
@@ -287,7 +287,7 @@ def test_a_failing_store_returns_nonzero(capsys):
 
     revoker = revoker_returning("no_session")
     assert asyncio.run(run(args(execute=True), seeded_db(), ExplodingAuth(), revoker)) == 1
-    assert "auth down" in capsys.readouterr().err
+    assert "while processing account" in capsys.readouterr().err
 
 
 def test_environment_flag_defaults_to_dev():
@@ -468,7 +468,9 @@ def test_skip_flag_is_refused_when_an_active_grant_exists(capsys):
     db = with_grant(seeded_db())
     before = dict(db.docs)
     revoker = revoker_returning("revoked")
-    code = asyncio.run(run(run_args("--execute", "--skip-oauth-revocation"), db, FakeAuth([DID]), revoker))
+    code = asyncio.run(
+        run(run_args("--execute", "--skip-oauth-revocation"), db, FakeAuth([DID]), revoker)
+    )
     assert code == 1 and db.docs == before and revoker.calls == []
     assert "active" in capsys.readouterr().err
 
@@ -477,7 +479,9 @@ def test_skip_flag_is_refused_when_an_active_grant_exists(capsys):
 def test_skip_flag_allowed_without_an_active_grant_and_makes_no_revoke_call(status):
     db = with_grant(seeded_db(), status) if status else seeded_db()
     revoker = revoker_returning("revoked")
-    code = asyncio.run(run(run_args("--execute", "--skip-oauth-revocation"), db, FakeAuth([DID]), revoker))
+    code = asyncio.run(
+        run(run_args("--execute", "--skip-oauth-revocation"), db, FakeAuth([DID]), revoker)
+    )
     assert code == 0 and revoker.calls == []
     assert ("users", KEY) not in db.docs and ("oauth_grants", DID) not in db.docs
 
@@ -580,7 +584,9 @@ def test_pending_without_active_blocks_skip_and_false_success():
     db = seeded_db()
     db.docs[("oauth_pending", "lost")] = {"did": DID}
     for flags in [("--execute", "--skip-oauth-revocation"), ("--execute",)]:
-        assert asyncio.run(run(run_args(*flags), db, FakeAuth(), revoker_returning("no_session"))) == 1
+        assert (
+            asyncio.run(run(run_args(*flags), db, FakeAuth(), revoker_returning("no_session"))) == 1
+        )
         assert ("users", KEY) in db.docs
 
 
@@ -591,7 +597,12 @@ def test_revoke_checks_response_identity():
 
 
 def test_cli_rejects_mixed_destinations(monkeypatch):
-    for name in (*_FIRESTORE_ENV_VARS, "FIREBASE_AUTH_EMULATOR_HOST", "GOOGLE_CLOUD_PROJECT", "PROJECT_ID"):
+    for name in (
+        *_FIRESTORE_ENV_VARS,
+        "FIREBASE_AUTH_EMULATOR_HOST",
+        "GOOGLE_CLOUD_PROJECT",
+        "PROJECT_ID",
+    ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.delenv("GE_FIRESTORE_EMULATOR_HOST", raising=False)
     with pytest.raises(ValueError, match="emulator"):
@@ -613,10 +624,13 @@ async def test_revoke_only_never_initializes_deletion_clients(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(not os.getenv("OAUTH_TEST_EMULATOR"), reason="isolated Firestore emulator required")
+@pytest.mark.skipif(
+    not os.getenv("OAUTH_TEST_EMULATOR"), reason="isolated Firestore emulator required"
+)
 async def test_deletion_resume_with_emulator(monkeypatch):
     import uuid
     from unittest.mock import AsyncMock
+
     from google.cloud.firestore import AsyncClient
 
     host = os.environ["OAUTH_TEST_EMULATOR"]
@@ -635,12 +649,20 @@ async def test_deletion_resume_with_emulator(monkeypatch):
     ph.status.return_value = "unknown"
     revoke = AsyncMock(return_value=RevokeResult("failed"))
     execute = run_args("--execute", did=did)
-    resume = run_args("--resume", did=did)
+    resume = run_args("--resume", "--wait", "0", did=did)
     monkeypatch.setenv("GE_ADMIN_API_KEY", "fake")
 
+    lock = db.collection("deletion_locks").document(did)
+    await lock.create({"started": "other"})
+    with pytest.raises(ValueError, match="already running"):
+        await delete_user.orchestrate(execute, db, auth, ph, revoke=revoke)
+    assert not (await marker.get()).exists
+    await lock.delete()
     assert await delete_user.orchestrate(execute, db, auth, ph, revoke=revoke) == 1
     assert (await marker.get()).get("paused")
     assert (await user.get()).exists
+    verify = parse_args(["--environment", "prod", "--verify-queued"])
+    assert await delete_user.verify_queued(verify, db, auth, ph) == 0
     assert auth.deleted == []
     ph.submit.assert_not_called()
     revoke.return_value = RevokeResult("no_session")
@@ -652,9 +674,24 @@ async def test_deletion_resume_with_emulator(monkeypatch):
     ph.person.return_value = None
     ph.status.return_value = "completed"
     ph.has_events.return_value = False
-    assert await delete_user.orchestrate(resume, db, auth, ph, revoke=revoke) == 0
+    verify = parse_args(["--environment", "prod", "--verify-queued"])
+    assert await delete_user.verify_queued(verify, db, auth, ph) == 0
     state = (await marker.get()).to_dict()
     assert state["paused"] is False and set(state) == {"phase", "paused", "cutoff"}
     assert await delete_user.orchestrate(resume, db, auth, ph, revoke=revoke) == 0
     ph.submit.assert_awaited_once()
     assert auth.deleted == [did]
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        [],
+        ["--environment", "stage"],
+        ["--environment", "prod", "--did", DID],
+        ["--environment", "prod", "--execute"],
+    ],
+)
+def test_queued_verification_rejects_other_modes(flags):
+    with pytest.raises(SystemExit):
+        parse_args(["--verify-queued", *flags])

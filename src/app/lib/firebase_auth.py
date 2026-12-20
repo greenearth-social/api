@@ -19,17 +19,16 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Annotated, cast
+from typing import Annotated
 
 import firebase_admin  # type: ignore[import-untyped]
-from firebase_admin import auth, credentials  # type: ignore[import-untyped]
 from fastapi import Depends, HTTPException, Request, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from firebase_admin import auth, credentials  # type: ignore[import-untyped]
 
 from .account_deletion import suppressed
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-
-from .firestore import user_doc_id
 from .did import is_valid_did
+from .firestore import user_doc_id
 
 logger = logging.getLogger(__name__)
 
@@ -90,7 +89,7 @@ def uid_from_credentials(authorization: HTTPAuthorizationCredentials | None) -> 
 
 async def verify_firebase_auth(
     authorization: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
-    request: Request = cast(Request, None),
+    request: Request,
 ) -> str:
     """FastAPI dependency: verify a Firebase ID token and return the Firestore
     user-document key.
@@ -107,7 +106,7 @@ async def verify_firebase_auth(
         token's ``uid`` does not start with ``did:plc:``.
     """
     uid, auth_time = verified_identity(authorization)
-    if request is not None and await suppressed(request.app.state.firestore, uid, auth_time):
+    if await suppressed(request.app.state.firestore, uid, auth_time):
         raise HTTPException(status_code=401, detail="Account unavailable or session expired")
     if not uid.startswith("did:plc:"):
         raise HTTPException(status_code=401, detail="Token missing valid DID")

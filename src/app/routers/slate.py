@@ -37,6 +37,7 @@ from ..documents import (
     PipelineItemMeta,
     StoredSlateDocument,
 )
+from ..lib import account_deletion as deletion
 from ..lib.candidates import get_generator
 from ..lib.candidates.supplied import SuppliedCandidatesGenerator
 from ..lib.feed_cache import DEFAULT_TTL_SECONDS
@@ -49,7 +50,6 @@ from ..lib.firestore import (
     save_api_slate,
 )
 from ..lib.metrics import get_metric_collector
-from ..lib import account_deletion as deletion
 from ..lib.posthog_client import get_posthog_client, track_slate_generated
 from ..lib.rankers import get_ranker
 from ..lib.request_context import set_request_shape, set_traffic, start_feed_timing

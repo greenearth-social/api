@@ -12,7 +12,6 @@ Firestore retention is independent of those per-policy ages.
 
 from __future__ import annotations
 
-from .account_deletion import suppressed
 import asyncio
 import hashlib
 import logging
@@ -31,6 +30,7 @@ from google.cloud.firestore import (  # type: ignore[import-untyped]
 )
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
+from .account_deletion import suppressed
 from .elasticsearch import (
     DEFAULT_LIKED_POSTS_LIMIT,
     fetch_post_embeddings_and_metadata,

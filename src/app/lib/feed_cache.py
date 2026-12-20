@@ -7,7 +7,6 @@ backend so it can be swapped (e.g. to Redis) without touching callers.
 
 from __future__ import annotations
 
-from .account_deletion import suppressed
 import logging
 from abc import ABC, abstractmethod
 from datetime import datetime, timedelta, timezone
@@ -18,6 +17,7 @@ from google.cloud.firestore import (  # type: ignore[import-untyped]
 )
 
 from ..documents import FeedCacheDocument, PipelineItemMeta
+from .account_deletion import suppressed
 
 logger = logging.getLogger(__name__)
 
@@ -174,7 +174,8 @@ class FirestoreFeedCache(FeedCache):
         return cache_doc
 
     async def store_document(self, key: str, document: FeedCacheDocument) -> None:
-        if document.user_did and await suppressed(self._db, document.user_did):
+        issued = document.generated_at.timestamp() if document.generated_at else None
+        if document.user_did and await suppressed(self._db, document.user_did, issued):
             return
         await self._db.collection(FEED_CACHE_COLLECTION).document(key).set(
             document.model_dump()

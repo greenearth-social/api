@@ -38,7 +38,6 @@ means the last known follow list.
 
 from __future__ import annotations
 
-from .account_deletion import suppressed
 import asyncio
 import logging
 import os
@@ -53,6 +52,7 @@ from google.cloud.firestore import (  # type: ignore[import-untyped]
     async_transactional,
 )
 
+from .account_deletion import suppressed
 from .bsky import (
     AccountGoneError,
     FollowedUsersLookupError,

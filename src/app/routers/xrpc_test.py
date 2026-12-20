@@ -8066,3 +8066,23 @@ async def test_pause_and_replay_cutoff_precede_interaction_side_effects(account_
         await _record_interactions(MagicMock(), events)
     assert [d.user_did for d in record.call_args.args[1]] == ["did:plc:done", "did:plc:other"]
     assert [call.args[1] for call in track.call_args_list] == ["did:plc:done", "did:plc:other"]
+
+
+@pytest.mark.asyncio
+async def test_background_jobs_check_pause_before_writing(account_states):
+    from app.routers import xrpc
+
+    did = "did:plc:paused"
+    account_states[did] = {"paused": True}
+    db = MagicMock()
+    with (
+        patch.object(xrpc, "merge_feed_snapshot", new_callable=AsyncMock) as snapshot,
+        patch.object(xrpc, "record_discarded_posts", new_callable=AsyncMock) as discard,
+        patch.object(xrpc, "stamp_feed_activity", new_callable=AsyncMock) as stamp,
+    ):
+        await xrpc._write_feed_snapshot_background(db, did, "request", MagicMock(), limit=10)
+        await xrpc._record_discarded(db, did, ["at://post/1"])
+        await xrpc._stamp_feed_activity(db, did, "your-feed", "last_check_at")
+    snapshot.assert_not_called()
+    discard.assert_not_called()
+    stamp.assert_not_called()

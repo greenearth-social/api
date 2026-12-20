@@ -1,6 +1,5 @@
 """Publish committed feed settings state for the presumed-pinned cohort."""
 
-from .account_deletion import suppressed
 import logging
 from datetime import UTC, datetime
 
@@ -8,6 +7,7 @@ from google.cloud.firestore import AsyncClient
 from posthog import Posthog
 
 from ..documents import UserDocument
+from .account_deletion import suppressed
 from .feed_preferences import has_saved_feed_preferences
 from .firestore import get_user
 from .posthog_client import annotate_event_properties, get_posthog_client

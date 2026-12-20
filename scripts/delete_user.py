@@ -27,33 +27,33 @@ needs to revoke (i.e. unless ``--skip-oauth-revocation`` applies):
 If revocation reports outcome ``failed``, no data is deleted and the script
 exits non-zero, printing a secret-free reason (``not_configured: <VAR>``,
 ``status_<code>``, a transport exception class, or ``invalid_response``).
-Re-running is always safe, including after a ``failed`` caused by a
-concurrent login that replaced the grant mid-revoke.
+Check --status and use --resume after resolving any failures.
 
 Use --revoke-only for a standalone disconnect, --status to inspect a deletion
 and --resume to continue a blocked or queued deletion. Production deletion
 requires both PostHog project IDs and a personal API key. See the runbook.
 
-Each run is audited in ``oauth_revocations`` with actor ``admin:<key_id>``,
+Each API revocation attempt is audited in ``oauth_revocations`` with actor ``admin:<key_id>``,
 so who ran it is only recorded if every operator uses their own admin key.
 """
+
 from __future__ import annotations
 
 import argparse
 import asyncio
 import os
-import sys
 import re
+import sys
 import time
-from datetime import UTC, datetime
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import httpx  # noqa: E402
-from google.api_core.exceptions import FailedPrecondition  # noqa: E402
+from google.api_core.exceptions import Conflict, FailedPrecondition  # noqa: E402
+from google.cloud.firestore import DELETE_FIELD, FieldFilter  # noqa: E402
 from posthog_deletion import Analytics, AnalyticsError
-from google.cloud.firestore import FieldFilter, DELETE_FIELD  # noqa: E402
 
 from app.lib.did import is_valid_did  # noqa: E402
 from app.lib.feed_cache import FEED_CACHE_COLLECTION  # noqa: E402
@@ -289,14 +289,16 @@ async def delete_user_data(db, did: str, execute: bool, auth_backend) -> list[St
         StoreResult(
             f"firestore {USER_HISTORY_CACHE_COLLECTION}/{_user_history_cache_key(did)}",
             await _delete_doc(
-                db.collection(USER_HISTORY_CACHE_COLLECTION).document(
-                    _user_history_cache_key(did)
-                ),
+                db.collection(USER_HISTORY_CACHE_COLLECTION).document(_user_history_cache_key(did)),
                 execute,
             ),
         )
     )
-    for name, field in ((INTERACTIONS_COLLECTION, "user_did"), (FEED_CACHE_COLLECTION, "user_did"), ("feedback", "uid")):
+    for name, field in (
+        (INTERACTIONS_COLLECTION, "user_did"),
+        (FEED_CACHE_COLLECTION, "user_did"),
+        ("feedback", "uid"),
+    ):
         query = db.collection(name).where(filter=FieldFilter(field, "==", did))
         results.append(
             StoreResult(f"firestore {name} where {field}", await _delete_query(db, query, execute))
@@ -346,7 +348,7 @@ def format_report(did: str, execute: bool, results: list[StoreResult], grant_lin
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Delete a user's data (dry-run by default).")
-    parser.add_argument("--did", required=True)
+    parser.add_argument("--did")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="report only (default)")
     mode.add_argument("--execute", action="store_true", help="actually delete")
@@ -366,12 +368,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     mode.add_argument("--revoke-only", action="store_true", help="revoke without deleting any data")
     mode.add_argument("--resume", action="store_true", help="continue a pending deletion")
+    mode.add_argument(
+        "--verify-queued",
+        action="store_true",
+        help="check queued PostHog deletions without submitting any new work",
+    )
     mode.add_argument("--status", action="store_true", help="read only")
-    parser.add_argument("--wait", type=int, default=0, help="seconds to poll PostHog before returning pending")
+    parser.add_argument(
+        "--wait", type=int, default=300, help="seconds to poll PostHog before returning pending"
+    )
     args = parser.parse_args(argv)
     if args.wait < 0 or (args.skip_oauth_revocation and (args.resume or args.revoke_only)):
         parser.error("invalid wait or skip option")
-    if not is_valid_did(args.did):
+    if args.verify_queued:
+        if args.did or args.skip_oauth_revocation or args.environment != "prod":
+            parser.error("--verify-queued requires --environment prod and no DID or skip flag")
+        return args
+    if not args.did or not is_valid_did(args.did):
         parser.error(f"--did is not a well-formed DID: {args.did!r}")
     return args
 
@@ -399,7 +412,7 @@ async def run(args: argparse.Namespace, db, auth_backend, revoker=revoke_via_api
             if result.outcome not in SUCCESS_OUTCOMES:
                 print(
                     f"ERROR: OAuth revocation failed (reason: {result.reason or 'unknown'}); "
-                    "no data was deleted. Fix and re-run (re-running is always safe).",
+                    "no data was deleted. Resolve the failure and re-run with --resume.",
                     file=sys.stderr,
                 )
                 return 1
@@ -415,14 +428,14 @@ async def run(args: argparse.Namespace, db, auth_backend, revoker=revoke_via_api
             grant_line = result.outcome
         results = await delete_user_data(db, args.did, args.execute, auth_backend)
     except Exception as exc:  # noqa: BLE001
-        print(f"ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(f"ERROR: {type(exc).__name__} while processing account", file=sys.stderr)
         return 1
     print(format_report(args.did, args.execute, results, grant_line))
     left = [r for r in results if r.left_in_place]
     for r in left:
         print(
             f"ERROR: {r.store} was left in place ({r.left_in_place}, likely a new login); "
-            "it still needs revoking. Re-run with --execute (re-running is safe).",
+            "it still needs revoking. Re-run with --resume.",
             file=sys.stderr,
         )
     return 1 if left else 0
@@ -431,8 +444,18 @@ async def run(args: argparse.Namespace, db, auth_backend, revoker=revoke_via_api
 def configure_target(args: argparse.Namespace) -> None:
     """Reject mismatches before creating clients or sending operator credentials."""
     if args.environment == "dev":
+        if args.revoke_only:
+            if not re.fullmatch(
+                r"http://(localhost|127\.0\.0\.1|api):[0-9]{1,5}/?", revoke_target()
+            ):
+                raise ValueError("Dev requires a local GE_API_URL")
+            if not os.getenv("GE_ADMIN_API_KEY"):
+                raise ValueError("Missing GE_ADMIN_API_KEY")
+            return
         for name in ("GE_FIRESTORE_EMULATOR_HOST", "FIREBASE_AUTH_EMULATOR_HOST"):
-            if not re.fullmatch(r"(localhost|127\.0\.0\.1|firebase):[0-9]{1,5}", os.getenv(name, "")):
+            if not re.fullmatch(
+                r"(localhost|127\.0\.0\.1|firebase):[0-9]{1,5}", os.getenv(name, "")
+            ):
                 raise ValueError(f"{name} must point to a local emulator")
         if os.getenv("GE_FIRESTORE_DATABASE", "(default)") != "(default)":
             raise ValueError("Dev requires the default emulator database")
@@ -442,16 +465,23 @@ def configure_target(args: argparse.Namespace) -> None:
             raise ValueError("Dev requires a local API URL")
     else:
         from apikeys import resolve_destination
+
         target = resolve_destination(args)
         if os.getenv("FIREBASE_AUTH_EMULATOR_HOST"):
             raise ValueError("Cloud Auth cannot use an emulator")
         if os.environ.get("GE_API_URL", target.api_url).rstrip("/") != target.api_url:
             raise ValueError("GE_API_URL conflicts with selected environment")
         if args.environment == "stage" and (args.execute or args.resume):
-            raise ValueError("Stage shares Firebase Auth with production. Use isolated emulators for deletion")
+            raise ValueError(
+                "Stage shares Firebase Auth with production. Use isolated emulators for deletion"
+            )
         os.environ["GE_API_URL"] = target.api_url
         _configure_environment(args.environment)
-    if (args.execute or args.revoke_only) and not args.skip_oauth_revocation and not os.getenv("GE_ADMIN_API_KEY"):
+    if (
+        (args.execute or args.revoke_only)
+        and not args.skip_oauth_revocation
+        and not os.getenv("GE_ADMIN_API_KEY")
+    ):
         raise ValueError("Missing GE_ADMIN_API_KEY")
 
 
@@ -461,11 +491,33 @@ async def pending_count(db, did: str) -> int:
 
 
 async def orchestrate(args, db, auth, analytics, *, revoke=revoke_via_api, poll_seconds=30):
+    """Serialize mutating operator runs, including resumes after a dropped connection."""
+    if not (args.execute or args.resume):
+        return await _process(args, db, auth, analytics, revoke, poll_seconds)
+    lock = db.collection("deletion_locks").document(args.did)
+    try:
+        receipt = await lock.create({"started": datetime.now(UTC)})
+    except Conflict as exc:
+        raise ValueError(
+            "Deletion is already running. Check for a stale lock after a crash"
+        ) from exc
+    try:
+        return await _process(args, db, auth, analytics, revoke, poll_seconds)
+    finally:
+        await lock.delete(option=db.write_option(last_update_time=receipt.update_time))
+
+
+async def _process(args, db, auth, analytics, revoke, poll_seconds):
     """Persist progress outside the user tree. Exit 2 means pending, never success."""
     did = args.did
     marker = db.collection("account_deletions").document(did)
     snap = await marker.get()
     state = snap.to_dict() or {}
+    if args.verify_queued and (
+        not analytics or not state.get("paused") or state.get("phase") != "queued"
+    ):
+        # Recheck under the lock. A stale scheduled run must never initiate deletion.
+        return 0
     if args.status:
         print("Deletion:", state.get("phase", "not requested"))
         if state.get("person") and state.get("submitted"):
@@ -475,9 +527,16 @@ async def orchestrate(args, db, auth, analytics, *, revoke=revoke_via_api, poll_
         return 2 if state.get("paused") else 0
 
     person = await analytics.person(did) if analytics else None
+    # Exercise query access up front, before any irreversible Firebase work.
+    has_events = await analytics.has_events(did) if analytics else False
     pending = await pending_count(db, did)
     print("Pending OAuth grants:", pending)
-    print("PostHog:", f"project {analytics.project}, matched={bool(person)}" if analytics else "off (dev)")
+    print(
+        "PostHog:",
+        f"project {analytics.project}, matched={bool(person)}, events={has_events}"
+        if analytics
+        else "off (dev)",
+    )
     if not args.execute and not args.resume:
         return await run(args, db, auth, revoke)
     project = analytics.project if analytics else None
@@ -487,6 +546,8 @@ async def orchestrate(args, db, auth, analytics, *, revoke=revoke_via_api, poll_
                 print("Already verified")
                 return 0
             raise ValueError("No pending deletion to resume")
+        if state.get("phase") not in ("revoking", "source_deleted", "submitting", "queued"):
+            raise ValueError("Unknown deletion state. Inspect the operation before resuming")
         if project != state["project"]:
             raise ValueError("PostHog project changed")
         if state.get("phase") == "revoking" and not os.getenv("GE_ADMIN_API_KEY"):
@@ -496,10 +557,15 @@ async def orchestrate(args, db, auth, analytics, *, revoke=revoke_via_api, poll_
             raise ValueError("Deletion already pending. Use --resume")
         if args.skip_oauth_revocation and (pending or await grant_state(db, did) == "active"):
             raise ValueError("Cannot skip active or pending grants")
-        if analytics and not person and await analytics.has_events(did):
+        if analytics and not person and has_events:
             raise AnalyticsError("Events exist without a profile. Resolve them before deletion")
-        state = {"paused": True, "phase": "revoking", "project": project, "person": person,
-                 "started": datetime.now(UTC).isoformat()}
+        state = {
+            "paused": True,
+            "phase": "revoking",
+            "project": project,
+            "person": person,
+            "started": datetime.now(UTC).isoformat(),
+        }
 
     # Compare-and-set on every transition. A stale process cannot reopen a finished request.
     version = snap.update_time if snap.exists else None
@@ -515,6 +581,8 @@ async def orchestrate(args, db, auth, analytics, *, revoke=revoke_via_api, poll_
     await save()
     args.execute = True
     if state["phase"] == "revoking":
+        # Verify Auth access before provider operations.
+        await asyncio.to_thread(auth.exists, did)
         if await run(args, db, auth, revoke):
             return 1
         state["phase"] = "source_deleted"
@@ -542,19 +610,65 @@ async def orchestrate(args, db, auth, analytics, *, revoke=revoke_via_api, poll_
                 if await analytics.status(state["person"], state["submitted"]) == "completed":
                     break
             else:
-                print("PostHog pending. Collection remains paused. Run --resume to verify.", file=sys.stderr)
+                print(
+                    "PostHog pending. Collection remains paused. Run --resume to verify.",
+                    file=sys.stderr,
+                )
                 return 2
-        if await analytics.person(did) or await analytics.has_events(did):
+        late_person = await analytics.person(did)
+        if late_person and late_person != state["person"]:
+            # Never silently target a different profile. Require an operator resume.
+            state.update(phase="source_deleted", person=late_person)
+            state.pop("submitted", None)
+            await save()
+            raise AnalyticsError("New PostHog profile. Verify the match before using --resume")
+        if late_person or await analytics.has_events(did):
             raise AnalyticsError("PostHog data remains. Keep paused and reconcile late activity")
     remaining = await delete_user_data(db, did, False, auth)
     if await pending_count(db, did) or any(result.found for result in remaining):
-        raise ValueError("Data reappeared during cleanup. Inspect the pending request")
+        # A late writer may have won a race. Re-enter the guarded path on resume.
+        state.update(phase="revoking", person=None)
+        state.pop("submitted", None)
+        await save()
+        raise ValueError("Late data found. Resume to perform the guarded cleanup again")
     # Replace the operation with a cutoff only. Older feed contexts have no expiry.
-    await marker.update({
-        "phase": "complete", "paused": False, "cutoff": int(time.time()),
-        **{key: DELETE_FIELD for key in state if key not in ("paused", "phase")},
-    }, option=db.write_option(last_update_time=version))
+    await marker.update(
+        {
+            "phase": "complete",
+            "paused": False,
+            "cutoff": int(time.time()),
+            **{key: DELETE_FIELD for key in state if key not in ("paused", "phase")},
+        },
+        option=db.write_option(last_update_time=version),
+    )
     print("Verified. Collection is enabled for fresh activity.")
+    return 0
+
+
+async def verify_queued(args, db, auth, analytics):
+    """Recheck accepted requests only. Alert via nonzero exit on stalled operations."""
+    query = db.collection("account_deletions").where(filter=FieldFilter("paused", "==", True))
+    stalled = 0
+    async for doc in query.stream():
+        try:
+            state = doc.to_dict()
+            if not is_valid_did(doc.id):
+                raise ValueError("Invalid account marker")
+            if state["phase"] == "queued":
+                check = argparse.Namespace(**vars(args))
+                check.did, check.resume, check.wait = doc.id, True, 0
+                if await orchestrate(check, db, auth, analytics) == 0:
+                    continue
+            if (
+                datetime.now(UTC) - datetime.fromisoformat(state["started"])
+            ).total_seconds() > 86400:
+                stalled += 1
+        except Exception as exc:
+            print("Verification failed:", type(exc).__name__, file=sys.stderr)
+            stalled += 1
+    if stalled:
+        print("Account deletions requiring review:", stalled, file=sys.stderr)
+        return 1
     return 0
 
 
@@ -565,7 +679,8 @@ async def operate(args):
         return 0 if result.outcome in SUCCESS_OUTCOMES else 1
     analytics = Analytics.for_environment(args.environment)
     try:
-        return await orchestrate(args, init_firestore_client(), FirebaseAuthBackend(), analytics)
+        handler = verify_queued if args.verify_queued else orchestrate
+        return await handler(args, init_firestore_client(), FirebaseAuthBackend(), analytics)
     finally:
         if analytics:
             await analytics.client.aclose()

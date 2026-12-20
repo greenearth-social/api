@@ -281,3 +281,14 @@ def test_revoked_key_cannot_reuse_cached_admin_permission(scope_client, key_cred
     assert scope_client.get("/admin", headers=headers).status_code == 200
     key_lookup.return_value = key_doc.model_copy(update={"is_active": False})
     assert scope_client.get("/revoke", headers=headers).status_code == 401
+
+
+def test_old_session_cannot_revoke_new_grant(scope_client, account_states):
+    uid = "did:plc:example"
+    account_states[uid] = {"phase": "complete", "paused": False, "cutoff": 10}
+    headers = {"Authorization": "Bearer signed"}
+    for issued, expected in [(9, 401), (10, 401), (11, 200)]:
+        with patch("app.lib.firebase_auth.auth.verify_id_token", return_value={
+            "uid": uid, "auth_time": issued
+        }):
+            assert scope_client.get("/revoke", headers=headers).status_code == expected

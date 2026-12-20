@@ -34,6 +34,7 @@ from collections.abc import AsyncIterator
 
 from google.cloud.firestore import AsyncClient, FieldFilter  # type: ignore[import-untyped]
 
+from ..lib.account_deletion import suppressed
 from ..lib.firestore import (
     USERS_COLLECTION,
     init_firestore_client,
@@ -89,9 +90,11 @@ async def run(
 
     async def refresh(key: str, did: str) -> None:
         async with semaphore:
+            if await suppressed(db, did):
+                return
             outcome = await cache.refresh(key, did, records=True)
         counts[f"outcome:{outcome}"] += 1
-        if outcome == "account_gone":
+        if outcome == "account_gone" and not await suppressed(db, did):
             try:
                 await tombstone_gone_account(db, did)
             except Exception:
