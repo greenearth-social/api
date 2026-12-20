@@ -37,6 +37,7 @@ from ..documents import (
     PipelineItemMeta,
     StoredSlateDocument,
 )
+from ..lib import account_deletion as deletion
 from ..lib.candidates import get_generator
 from ..lib.candidates.supplied import SuppliedCandidatesGenerator
 from ..lib.feed_cache import DEFAULT_TTL_SECONDS
@@ -374,6 +375,8 @@ async def slate_generate(
     if db is None:
         logger.error("Firestore client not initialized")
         raise HTTPException(status_code=500, detail="Firestore unavailable")
+    if await deletion.suppressed(db, body.user_did):
+        raise HTTPException(status_code=409, detail="Account deletion in progress")
     feed_cache = _get_feed_cache(request)
 
     async with timed(
@@ -824,7 +827,8 @@ async def slate_interactions(
         raise HTTPException(status_code=500, detail="Firestore unavailable")
 
     contexts = [decode_feed_context(ix.feed_context or "") for ix in body.interactions]
-    accepted = sum(context is not None for context in contexts)
+    states = {did: await deletion.read_state(db, did) for did in {c.did for c in contexts if c}}
+    accepted = sum(c is not None and not deletion.blocked(states[c.did], c.iat) for c in contexts)
     if any(context is not None and context.lt for context in contexts):
         # The runner can safely clean up after the final interaction response.
         await _record_interactions(db, body.interactions)

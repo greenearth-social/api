@@ -48,6 +48,7 @@ from ..feeds import (
     LOGGED_OUT_POST_URI,
     canonical_feed_name,
 )
+from ..lib import account_deletion as deletion
 from ..lib.atproto_auth import verify_auth_header
 from ..lib.config import set_fail_fast_for_request
 from ..lib.feed_cache import DEFAULT_TTL_SECONDS, FeedCache, prefetch_lease_held
@@ -1138,6 +1139,8 @@ async def _record_discarded(
     exclusion path is exercised without polluting their real discarded set.
     """
     try:
+        if await deletion.suppressed(db, user_did):
+            return
         await record_discarded_posts(db, user_did, post_uris, load_test=load_test)
     except Exception:
         logger.exception("Failed to record discarded posts for user '%s'", user_did)
@@ -1322,6 +1325,8 @@ async def _prefetch_next_batch(
             regenerated=True,
             debug_enabled=debug_enabled,
         )
+        if await deletion.suppressed(db, user_did, generated_snapshot.generated_at.timestamp()):
+            return
         if not load_test:
             await _stamp_feed_activity(db, user_did, feed_name, "last_render_at")
         new_uris = [
@@ -1403,6 +1408,8 @@ async def _stamp_feed_activity(
 ) -> None:
     """Background ``stamp_feed_activity``; failures only lose a shadow-metric sample."""
     try:
+        if await deletion.suppressed(db, user_did):
+            return
         await stamp_feed_activity(db, user_did, feed_name, field)
     except Exception:
         logger.warning(
@@ -1445,6 +1452,7 @@ async def _record_session(
     Explore previews set ``record_feed_activity=False`` to keep identity and
     session analytics without counting a preview as a visit to the feed.
     """
+    started = datetime.now(UTC).timestamp()
     # Handle resolution goes over the network to the PLC directory, so it fails
     # for reasons that have nothing to do with this user existing — a directory
     # blip, a DID document that's briefly unresolvable. Treat it as enrichment:
@@ -1462,6 +1470,8 @@ async def _record_session(
 
     now = datetime.now(UTC)
 
+    if await deletion.suppressed(db, user_did, started):
+        return
     try:
         await upsert_user(db, user_did, username, is_load_test=is_load_test)
     except Exception:
@@ -1470,6 +1480,8 @@ async def _record_session(
     if is_load_test:
         return
 
+    if await deletion.suppressed(db, user_did, started):
+        return
     if record_feed_activity:
         try:
             upsert = await upsert_feed_activity(
@@ -1483,6 +1495,8 @@ async def _record_session(
             )
 
     try:
+        if await deletion.suppressed(db, user_did, started):
+            return
         track_session(
             get_posthog_client(),
             user_did,
@@ -1559,6 +1573,8 @@ async def _write_feed_snapshot_background(
                 posts_returned / generated_posts_requested if generated_posts_requested else 1.0,
                 feed_name=snapshot.feed_name,
             )
+        if await deletion.suppressed(db, user_did, snapshot.generated_at.timestamp()):
+            return
         async with firestore_op(logger, "snapshot_merge"):
             truncated = await merge_feed_snapshot(
                 db,
@@ -1613,7 +1629,8 @@ async def _write_feed_debug(
             expires_at=expires_at,
             author_usernames=author_usernames,
         )
-        await write_feed_debug(db, doc)
+        if not await deletion.suppressed(db, user_did, generated_at.timestamp()):
+            await write_feed_debug(db, doc)
     except Exception:
         logger.exception("Failed to write feed debug record for user '%s'", user_did)
 
@@ -1659,12 +1676,19 @@ async def _record_interactions(db, interactions: list[Interaction]) -> None:
                 handles[user_did] = None
         return handles[user_did]
 
+    deletion_states: dict[str, dict] = {}
+    earliest: dict[str, int] = {}
     for ix in interactions:
         payload = decode_feed_context(ix.feed_context or "")
         if payload is None:
             logger.warning("Dropping interaction with missing/invalid feedContext")
             continue
 
+        if payload.did not in deletion_states:
+            deletion_states[payload.did] = await deletion.read_state(db, payload.did)
+        if deletion.blocked(deletion_states[payload.did], payload.iat):
+            continue
+        earliest[payload.did] = min(earliest.get(payload.did, payload.iat), payload.iat)
         event = _short_event(ix.event)
         if event and event not in INTERACTION_EVENTS:
             logger.warning("Recording interaction with unrecognized event: %s", event)
@@ -1716,6 +1740,9 @@ async def _record_interactions(db, interactions: list[Interaction]) -> None:
         # not inflate real analytics.
         if event and not payload.lt:
             try:
+                username = await _handle_for(payload.did)
+                if await deletion.suppressed(db, payload.did, payload.iat):
+                    continue
                 track_interaction(
                     get_posthog_client(),
                     payload.did,
@@ -1723,7 +1750,7 @@ async def _record_interactions(db, interactions: list[Interaction]) -> None:
                     payload.feed,
                     ix.item,
                     doc.created_at,
-                    username=await _handle_for(payload.did),
+                    username=username,
                     heavy_ranker_score=doc.heavy_ranker_score,
                     author_did=doc.author_did,
                 )
@@ -1736,7 +1763,14 @@ async def _record_interactions(db, interactions: list[Interaction]) -> None:
         if not docs:
             return
         try:
-            await record_interactions(db, docs)
+            latest = {did: await deletion.read_state(db, did) for did in deletion_states}
+            writable = [
+                doc for doc in docs
+                if not deletion.blocked(latest[doc.user_did], doc.feed_generated_at.timestamp()
+                                        if doc.feed_generated_at else 0)
+            ]
+            if writable:
+                await record_interactions(db, writable)
         except Exception:
             logger.exception(
                 "Failed to record %d interaction(s) for %d user(s)",
@@ -1746,7 +1780,8 @@ async def _record_interactions(db, interactions: list[Interaction]) -> None:
 
     async def _write_seen(did: str, load_test: bool, uris: list[str]) -> None:
         try:
-            await record_seen_posts(db, did, uris, load_test=load_test)
+            if not await deletion.suppressed(db, did, earliest[did]):
+                await record_seen_posts(db, did, uris, load_test=load_test)
         except Exception:
             logger.exception("Failed to record seen posts for user '%s'", did)
 
@@ -1758,6 +1793,8 @@ async def _record_interactions(db, interactions: list[Interaction]) -> None:
 
     for did in post_seen_users:
         try:
+            if await deletion.suppressed(db, did, earliest[did]):
+                continue
             if await record_user_post_seen(db, did):
                 await record_feed_settings_state(db, did)
         except Exception:
@@ -1976,6 +2013,14 @@ async def get_feed_skeleton(
     if db is None:
         logger.error("Firestore client not initialized")
         raise HTTPException(status_code=500, detail="Firestore unavailable")
+
+    if not is_anonymous and await deletion.suppressed(db, user_did):
+        # Do not attach identity, personalization, cursor state or tracking while paused.
+        if feed_cfg.logged_out != "serve":
+            return FeedSkeletonResponse(feed=[])
+        is_anonymous = True
+        user_did = ANONYMOUS_DID
+        cursor = None
 
     if not is_anonymous and not is_appview_one_item_check:
         _spawn_background(

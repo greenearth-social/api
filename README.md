@@ -2,6 +2,8 @@
 
 An API server for handling bluesky content recommendation requests.
 
+See the [OAuth revocation and account deletion runbook](docs/oauth-revocation.md) for operator commands, safety checks and recovery.
+
 ## Contributing
 
 Interested in contributing? We'd love to have you! 

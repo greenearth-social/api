@@ -16,8 +16,9 @@ POST  /users/{did}/feeds/{feed}/previews/{id}/accept
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Path, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
 
+from ..lib.account_deletion import suppressed
 from ..lib.user_preferences import get_preferences_for_user, patch_preferences_for_user
 from ..models_feed_transparency import (
     AcceptedFeedPreviewResponse,
@@ -37,10 +38,16 @@ from .feed_transparency import (
     list_feeds_for_user,
 )
 
+
+async def check_account(request: Request, user_did: str) -> None:
+    if await suppressed(request.app.state.firestore, user_did):
+        raise HTTPException(status_code=409, detail="Account deletion in progress")
+
+
 router = APIRouter(
     prefix="/users",
     tags=["user-preferences"],
-    dependencies=[Depends(require_api_scope("user-config"))],
+    dependencies=[Depends(require_api_scope("user-config")), Depends(check_account)],
     responses=scope_responses("user-config"),
 )
 

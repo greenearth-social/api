@@ -36,6 +36,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from dotenv import load_dotenv
 from google.cloud.firestore import AsyncClient
 
+from app.lib.account_deletion import suppressed
 from app.lib.firestore import (
     FEED_ACTIVITY_COLLECTION,
     INTERACTIONS_COLLECTION,
@@ -137,6 +138,8 @@ async def backfill_users(
             if before is not None and first_seen_at >= before:
                 continue
 
+            if await suppressed(db, user_did, first_seen_at.timestamp()):
+                continue
             event_count += 1
             logger.info(
                 "user=%s feed=%s first_seen_at=%s",
@@ -205,6 +208,8 @@ async def backfill_interactions(
         if before is not None and created_at >= before:
             continue
 
+        if await suppressed(db, user_did, created_at.timestamp()):
+            continue
         count += 1
         logger.info("interaction event=%s user=%s ts=%s", event, user_did, created_at)
 

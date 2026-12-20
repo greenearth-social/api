@@ -56,3 +56,12 @@ async def test_backfill_counts_real_pinned_users_without_recent_activity(execute
         assert capture["properties"]["settings_state_version"] == 2
     else:
         client.capture.assert_not_called()
+
+
+@pytest.fixture(autouse=True)
+def account_states(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    lookup = AsyncMock(return_value={})
+    monkeypatch.setattr("app.lib.account_deletion.read_state", lookup)
+    return lookup

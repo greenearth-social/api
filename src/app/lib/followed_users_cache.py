@@ -52,6 +52,7 @@ from google.cloud.firestore import (  # type: ignore[import-untyped]
     async_transactional,
 )
 
+from .account_deletion import suppressed
 from .bsky import (
     AccountGoneError,
     FollowedUsersLookupError,
@@ -458,6 +459,8 @@ class FollowedUsersCache:
     async def _store_cold(self, key: str, user_did: str, fetch: FollowsFetch) -> None:
         """Persist a cold-path result after the response has gone out."""
         try:
+            if await suppressed(self._db, user_did):
+                return
             await self._doc_ref(key).set(self._document(fetch))
         except Exception:
             logger.exception("Failed to store followed-users cache for %s", user_did)
@@ -535,6 +538,8 @@ class FollowedUsersCache:
         """
         outcome = "error"
         try:
+            if await suppressed(self._db, user_did):
+                return "paused"
             if not await self._claim(key, records=records):
                 outcome = "skipped"
                 return outcome
@@ -571,6 +576,8 @@ class FollowedUsersCache:
                 await self._release(key, failed=True)
                 return outcome
 
+            if await suppressed(self._db, user_did):
+                return "paused"
             self._note_drift(previous, fetch, user_did)
             await self._doc_ref(key).set(self._document(fetch))
             outcome = "success" if fetch.complete else "partial"

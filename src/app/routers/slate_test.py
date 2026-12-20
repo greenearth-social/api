@@ -1208,7 +1208,7 @@ class TestInteractions:
 
     def test_counts_accepted_and_dropped_and_records_in_background(self):
         with patch("app.routers.slate.decode_feed_context") as decode:
-            decode.side_effect = lambda token: SimpleNamespace(lt=False) if token == "good" else None
+            decode.side_effect = lambda token: SimpleNamespace(lt=False, did="did:plc:alice", iat=100) if token == "good" else None
             with patch("app.routers.slate._record_interactions", new_callable=AsyncMock) as rec:
                 resp = self._post([
                     {"item": "at://p/1", "event": SEEN, "feedContext": "good"},
@@ -1223,7 +1223,7 @@ class TestInteractions:
 
     def test_load_test_interactions_finish_before_response(self):
         with (
-            patch("app.routers.slate.decode_feed_context", return_value=SimpleNamespace(lt=True)),
+            patch("app.routers.slate.decode_feed_context", return_value=SimpleNamespace(lt=True, did="did:plc:alice", iat=100)),
             patch("app.routers.slate._record_interactions", new_callable=AsyncMock) as record,
             patch("app.routers.slate._spawn_background") as spawn,
         ):

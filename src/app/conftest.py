@@ -82,3 +82,21 @@ def _reset_api_key_state():
     reset_api_key_state()
     yield
     reset_api_key_state()
+
+
+@pytest.fixture(autouse=True)
+def account_states(monkeypatch):
+    """Unit tests use synthetic users. Give their mock databases a deletion-state store."""
+    from .lib import account_deletion
+    from google.cloud.firestore import AsyncClient
+
+    states = {}
+    read = account_deletion.read_state
+
+    async def lookup(db, did):
+        if isinstance(db, AsyncClient):
+            return await read(db, did)
+        return states.get(did, {})
+
+    monkeypatch.setattr(account_deletion, "read_state", lookup)
+    return states

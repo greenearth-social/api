@@ -17,7 +17,7 @@ async def test_verify_firebase_auth_returns_user_doc_id():
     with patch("app.lib.firebase_auth.auth") as mock_auth:
         mock_auth.verify_id_token.return_value = {"uid": "did:plc:abc123"}
 
-        result = await verify_firebase_auth(_cred())
+        result = await verify_firebase_auth(_cred(), MagicMock())
         assert result == "abc123"
 
 
@@ -26,14 +26,14 @@ async def test_verify_firebase_auth_strips_did_plc_prefix():
     with patch("app.lib.firebase_auth.auth") as mock_auth:
         mock_auth.verify_id_token.return_value = {"uid": "did:plc:xyz789"}
 
-        result = await verify_firebase_auth(_cred())
+        result = await verify_firebase_auth(_cred(), MagicMock())
         assert result == "xyz789"
 
 
 @pytest.mark.asyncio
 async def test_verify_firebase_auth_missing_header_raises_401():
     with pytest.raises(HTTPException) as exc_info:
-        await verify_firebase_auth(None)
+        await verify_firebase_auth(None, MagicMock())
 
     assert exc_info.value.status_code == status.HTTP_401_UNAUTHORIZED
     assert "Missing" in exc_info.value.detail
@@ -45,7 +45,7 @@ async def test_verify_firebase_auth_invalid_token_raises_401():
         mock_auth.verify_id_token.side_effect = ValueError("bad token")
 
         with pytest.raises(HTTPException) as exc_info:
-            await verify_firebase_auth(_cred())
+            await verify_firebase_auth(_cred(), MagicMock())
 
     assert exc_info.value.status_code == status.HTTP_401_UNAUTHORIZED
     assert "Invalid" in exc_info.value.detail
@@ -57,7 +57,7 @@ async def test_verify_firebase_auth_token_missing_uid_raises_401():
         mock_auth.verify_id_token.return_value = {}
 
         with pytest.raises(HTTPException) as exc_info:
-            await verify_firebase_auth(_cred())
+            await verify_firebase_auth(_cred(), MagicMock())
 
     assert exc_info.value.status_code == status.HTTP_401_UNAUTHORIZED
 
@@ -68,7 +68,7 @@ async def test_verify_firebase_auth_non_did_uid_raises_401():
         mock_auth.verify_id_token.return_value = {"uid": "not-a-did"}
 
         with pytest.raises(HTTPException) as exc_info:
-            await verify_firebase_auth(_cred())
+            await verify_firebase_auth(_cred(), MagicMock())
 
     assert exc_info.value.status_code == status.HTTP_401_UNAUTHORIZED
 

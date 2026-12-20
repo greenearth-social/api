@@ -22,12 +22,13 @@ import os
 from typing import Annotated
 
 import firebase_admin  # type: ignore[import-untyped]
-from firebase_admin import auth, credentials  # type: ignore[import-untyped]
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from firebase_admin import auth, credentials  # type: ignore[import-untyped]
 
-from .firestore import user_doc_id
+from .account_deletion import suppressed
 from .did import is_valid_did
+from .firestore import user_doc_id
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +50,7 @@ def init_firebase_auth() -> None:
     logger.info("Firebase Admin SDK initialized for project %s", project or "(default)")
 
 
-def uid_from_credentials(authorization: HTTPAuthorizationCredentials | None) -> str:
+def verified_identity(authorization: HTTPAuthorizationCredentials | None) -> tuple[str, int]:
     """Verify a Firebase ID token and return its full DID ``uid``.
 
     Raises
@@ -79,11 +80,16 @@ def uid_from_credentials(authorization: HTTPAuthorizationCredentials | None) -> 
             detail="Token missing valid DID",
         )
 
-    return uid
+    return uid, int(decoded.get("auth_time", 0))
+
+
+def uid_from_credentials(authorization: HTTPAuthorizationCredentials | None) -> str:
+    return verified_identity(authorization)[0]
 
 
 async def verify_firebase_auth(
     authorization: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+    request: Request,
 ) -> str:
     """FastAPI dependency: verify a Firebase ID token and return the Firestore
     user-document key.
@@ -99,7 +105,9 @@ async def verify_firebase_auth(
         When the header is missing, the token is invalid/expired, or the
         token's ``uid`` does not start with ``did:plc:``.
     """
-    uid = uid_from_credentials(authorization)
+    uid, auth_time = verified_identity(authorization)
+    if await suppressed(request.app.state.firestore, uid, auth_time):
+        raise HTTPException(status_code=401, detail="Account unavailable or session expired")
     if not uid.startswith("did:plc:"):
         raise HTTPException(status_code=401, detail="Token missing valid DID")
     return user_doc_id(uid)

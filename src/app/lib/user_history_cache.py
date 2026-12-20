@@ -30,6 +30,7 @@ from google.cloud.firestore import (  # type: ignore[import-untyped]
 )
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
+from .account_deletion import suppressed
 from .elasticsearch import (
     DEFAULT_LIKED_POSTS_LIMIT,
     fetch_post_embeddings_and_metadata,
@@ -430,6 +431,8 @@ class FirestoreUserHistoryCache(UserHistoryCache):
         # being fetched survives the write (invalidated_at is never written
         # here); it is later than fetched_at, so the entry stays stale. Arrays
         # such as items are replaced wholesale by a merge.
+        if await suppressed(self._db, user_did, fetched_at.timestamp()):
+            return
         await self._document(user_did).set(
             document.model_dump(exclude={"invalidated_at"}), merge=True
         )
@@ -438,6 +441,8 @@ class FirestoreUserHistoryCache(UserHistoryCache):
         self, user_did: str, *, policy: UserHistoryPolicy = "normal"
     ) -> bool:
         """Claim one refresh unless its policy is already satisfied or leased."""
+        if await suppressed(self._db, user_did):
+            return False
         ref = self._document(user_did)
         lease_seconds = USER_HISTORY_CACHE_LEASE_SEC
         cooldown_seconds = USER_HISTORY_CACHE_RETRY_COOLDOWN_SEC
@@ -489,7 +494,8 @@ class FirestoreUserHistoryCache(UserHistoryCache):
         update: dict = {"refresh_started_at": None}
         if failed:
             update["refresh_failed_at"] = datetime.now(UTC)
-        await self._document(user_did).set(update, merge=True)
+        if not await suppressed(self._db, user_did):
+            await self._document(user_did).set(update, merge=True)
 
 
 _user_history_cache: UserHistoryCache | None = None

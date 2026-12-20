@@ -7,6 +7,7 @@ from google.cloud.firestore import AsyncClient
 from posthog import Posthog
 
 from ..documents import UserDocument
+from .account_deletion import suppressed
 from .feed_preferences import has_saved_feed_preferences
 from .firestore import get_user
 from .posthog_client import annotate_event_properties, get_posthog_client
@@ -43,7 +44,7 @@ async def record_feed_settings_state(db: AsyncClient, user_did: str) -> None:
 
     try:
         user = await get_user(db, user_did)
-        if user is not None and user.presumed_pinned and not user.created_by_load_test:
+        if user is not None and user.presumed_pinned and not user.created_by_load_test and not await suppressed(db, user_did):
             track_feed_settings_state(client, user, datetime.now(UTC))
     except Exception:
         logger.exception("Failed to track Settings state for user '%s'", user_did)

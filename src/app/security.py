@@ -1,13 +1,14 @@
-from dataclasses import dataclass
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials
 
 from .documents import ApiKeyDocument
+from .lib.account_deletion import suppressed
 from .lib.api_keys import authenticate_api_key
-from .lib.firebase_auth import bearer_scheme, uid_from_credentials
+from .lib.firebase_auth import bearer_scheme, verified_identity
 
 API_KEY_HEADER_NAME = "X-API-Key"
 
@@ -109,7 +110,13 @@ async def verify_admin_or_user(
                 detail="Admin API key required",
             )
         return Caller("admin", doc.key_id)
-    return Caller("user", uid_from_credentials(authorization))
+    uid, auth_time = verified_identity(authorization)
+    db = getattr(request.app.state, "firestore", None)
+    if db is None:
+        raise HTTPException(status_code=503, detail="Firestore unavailable")
+    if await suppressed(db, uid, auth_time):
+        raise HTTPException(status_code=401, detail="Account unavailable or session expired")
+    return Caller("user", uid)
 
 
 RequireAdminOrUser = Annotated[Caller, Depends(verify_admin_or_user)]

@@ -12,6 +12,7 @@ from google.cloud.firestore import AsyncClient, FieldFilter
 from posthog import Posthog
 
 from app.documents import UserDocument
+from app.lib.account_deletion import suppressed
 from app.lib.feed_settings_analytics import track_feed_settings_state
 from app.lib.firestore import USERS_COLLECTION, init_firestore_client
 
@@ -26,7 +27,7 @@ async def backfill_feed_settings_state(
     count = 0
     async for snapshot in query.stream():
         user = UserDocument.model_validate(snapshot.to_dict())
-        if user.created_by_load_test:
+        if user.created_by_load_test or await suppressed(db, user.user_did, observed_at.timestamp()):
             continue
         count += 1
         if client is not None:
