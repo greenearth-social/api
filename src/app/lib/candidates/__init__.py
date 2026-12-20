@@ -17,6 +17,7 @@ from ...models import (
     GeneratorSpec,
 )
 from .generate import (
+    DetailHydrationError,
     GeneratorError,
     GeneratorNotFoundError,
     run_generate,
@@ -26,6 +27,7 @@ from .random_posts import RandomPostsCandidateGenerator
 from .followed_users import FollowedUsersCandidateGenerator
 from .network_likes import NetworkLikesCandidateGenerator
 from .two_tower import TwoTowerCandidateGenerator
+from .llm_query_vector import LlmQueryVectorCandidateGenerator
 
 # Register built-in generators
 _popularity = PopularityCandidateGenerator()
@@ -52,8 +54,12 @@ _two_tower_empty_history = TwoTowerCandidateGenerator(
 )
 register_generator(_two_tower_empty_history)
 
+_llm_query_vector = LlmQueryVectorCandidateGenerator()
+register_generator(_llm_query_vector)
+
 __all__ = [
     "CandidateGenerator",
+    "DetailHydrationError",
     "CandidateGenerateRequest",
     "CandidateGenerateResult",
     "CandidateResult",
@@ -69,4 +75,5 @@ __all__ = [
     "FollowedUsersCandidateGenerator",
     "NetworkLikesCandidateGenerator",
     "TwoTowerCandidateGenerator",
+    "LlmQueryVectorCandidateGenerator",
 ]

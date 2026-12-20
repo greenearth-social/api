@@ -65,6 +65,36 @@ def test_resolver_uses_source_weight_defaults_without_a_user():
     resolved = resolve_feed_preferences(None, "your-feed")
 
     assert resolved.source_weights == DEFAULT_SOURCE_WEIGHTS
+    assert resolved.author_penalty == 0.7
+    assert resolved.topic_penalty == 0.7
+
+
+def test_resolver_keeps_penalties_independent_and_feed_scoped():
+    user = UserDocument(
+        user_did="did:plc:test",
+        feed_preferences={
+            "your-feed": FeedPreferencesDocument(author_penalty=0.2, topic_penalty=0.8),
+            "best-of-friends": FeedPreferencesDocument(author_penalty=0.9, topic_penalty=0.1),
+        },
+    )
+
+    assert resolve_feed_preferences(user, "your-feed").author_penalty == 0.2
+    assert resolve_feed_preferences(user, "your-feed").topic_penalty == 0.8
+    assert resolve_feed_preferences(user, "best-of-friends").author_penalty == 0.9
+    assert resolve_feed_preferences(user, "best-of-friends").topic_penalty == 0.1
+
+
+@pytest.mark.parametrize("field", ["author_penalty", "topic_penalty"])
+@pytest.mark.parametrize("value", [0.0, 1.0])
+def test_feed_preferences_accept_penalty_boundaries(field, value):
+    assert getattr(FeedPreferencesDocument(**{field: value}), field) == value
+
+
+@pytest.mark.parametrize("field", ["author_penalty", "topic_penalty"])
+@pytest.mark.parametrize("value", [-0.01, 1.01])
+def test_feed_preferences_reject_penalties_outside_boundaries(field, value):
+    with pytest.raises(ValidationError):
+        FeedPreferencesDocument(**{field: value})
 
 
 def test_resolver_prefers_feed_scoped_politics_over_legacy_value():
@@ -81,8 +111,12 @@ def test_resolver_prefers_feed_scoped_politics_over_legacy_value():
     assert resolved.politics == 0.0
 
 
-def test_resolver_uses_neutral_politics_default_without_a_user():
-    assert resolve_feed_preferences(None, "your-feed").politics == 1.0
+@pytest.mark.parametrize(
+    "feed_name", ["your-feed", "best-of-friends", "cutoff-preview", "unranked-your-feed"]
+)
+@pytest.mark.parametrize("user", [None, UserDocument(user_did="did:plc:test")])
+def test_resolver_uses_default_politics_for_new_users(feed_name, user):
+    assert resolve_feed_preferences(user, feed_name).politics == 0.5
 
 
 @pytest.mark.parametrize("politics", [0.0, 2.0])
@@ -94,3 +128,15 @@ def test_feed_preferences_document_accepts_politics_boundaries(politics):
 def test_feed_preferences_document_rejects_politics_outside_boundaries(politics):
     with pytest.raises(ValidationError):
         FeedPreferencesDocument(politics=politics)
+
+
+def test_resolver_ignores_a_saved_normalize_toggle():
+    # Saved while this was a team-only toggle: the document still loads, the value is unused.
+    user = UserDocument(
+        user_did="did:plc:test",
+        feed_preferences={
+            "your-feed": FeedPreferencesDocument(normalize_rank_by_generator=False),
+        },
+    )
+
+    assert resolve_feed_preferences(user, "your-feed").normalize_rank_by_generator is None

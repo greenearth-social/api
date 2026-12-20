@@ -352,3 +352,76 @@ async def test_search_records_in_flight_count(monkeypatch):
 
     in_flight = sorted(v for n, v, _ in collector.records if n == "es.client.in_flight")
     assert in_flight == [1, 2]
+
+
+@pytest.fixture
+def retry_counter(monkeypatch):
+    collector = _RecordingCollector()
+    monkeypatch.setattr(es_client_module, "get_metric_collector", lambda: collector)
+    es_client_module.install_retry_counter()
+    yield collector
+    logging.getLogger("elastic_transport.transport").removeFilter(es_client_module._retry_counter)
+
+
+def _retries(collector):
+    return [attrs for name, _, attrs in collector.records if name == "es.client.retry_count"]
+
+
+@pytest.mark.asyncio
+async def test_retry_after_failure_is_counted_with_the_searchs_op(retry_counter):
+    transport_logger = logging.getLogger("elastic_transport.transport")
+
+    class _RetryingES:
+        async def search(self, **kwargs):
+            # What the transport logs when a reused connection is reset and it retries.
+            transport_logger.warning(
+                "Retrying request after failure (attempt %d of %d)",
+                0,
+                3,
+                exc_info=EsConnectionError("Connection reset by peer"),
+            )
+            return {"took": 1, "hits": {"hits": []}}
+
+    await SlowQueryLoggingES(_RetryingES()).search(index="likes", op="likes")
+
+    assert _retries(retry_counter) == [{"op": "likes", "error": "ConnectionError"}]
+
+
+@pytest.mark.asyncio
+async def test_retry_after_status_is_counted(retry_counter):
+    transport_logger = logging.getLogger("elastic_transport.transport")
+
+    class _RetryingES:
+        async def search(self, **kwargs):
+            transport_logger.warning(
+                "Retrying request after non-successful status %d (attempt %d of %d)", 503, 0, 3
+            )
+            return {"took": 1, "hits": {"hits": []}}
+
+    await SlowQueryLoggingES(_RetryingES()).search(index="posts", op="knn")
+
+    assert _retries(retry_counter) == [{"op": "knn", "error": "status_503"}]
+
+
+def test_retry_outside_a_search_is_unlabeled(retry_counter):
+    logging.getLogger("elastic_transport.transport").warning(
+        "Retrying request after failure (attempt %d of %d)",
+        0,
+        3,
+        exc_info=EsConnectionError("reset"),
+    )
+
+    assert _retries(retry_counter) == [{"op": "unlabeled", "error": "ConnectionError"}]
+
+
+def test_other_transport_warnings_are_not_counted(retry_counter):
+    logging.getLogger("elastic_transport.transport").warning("Node %s has failed", "x")
+
+    assert _retries(retry_counter) == []
+
+
+def test_install_retry_counter_is_idempotent(retry_counter):
+    es_client_module.install_retry_counter()
+
+    filters = logging.getLogger("elastic_transport.transport").filters
+    assert filters.count(es_client_module._retry_counter) == 1

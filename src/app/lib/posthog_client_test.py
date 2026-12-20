@@ -4,25 +4,29 @@ from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
 
 import pytest
+from posthog import Posthog
+from posthog.feature_flag_evaluations import FeatureFlagEvaluations
 
 from app.lib.posthog_client import (
     EVENT_SCHEMA_VERSION,
     EVENT_SURFACE,
     FAIL_FAST_FLAG,
-    NETWORK_LIKES_FLAG,
     annotate_event_properties,
     evaluate_feature_flags,
     get_posthog_client,
     init_posthog_client,
+    llm_cg_enabled,
     set_posthog_client,
     track_interaction,
     track_redirect,
     track_session,
+    track_slate_generated,
     user_identity_properties,
 )
 
 NOW = datetime(2025, 1, 1, 12, 0, 0, tzinfo=UTC)
 USER_DID = "did:plc:abc123"
+SECONDARY_TEST_FLAG = "test-secondary-flag"
 ANNOTATIONS = {"surface": EVENT_SURFACE, "schema_version": EVENT_SCHEMA_VERSION}
 
 
@@ -56,6 +60,16 @@ def test_init_posthog_client_creates_posthog():
         assert client is MockPosthog.return_value
 
 
+def test_init_posthog_client_enables_local_flag_evaluation_with_a_secret_key():
+    with patch("app.lib.posthog_client.Posthog") as MockPosthog:
+        init_posthog_client("phc_key", "https://us.i.posthog.com", secret_key="phs_key")
+        MockPosthog.assert_called_once_with(
+            project_api_key="phc_key",
+            host="https://us.i.posthog.com",
+            secret_key="phs_key",
+        )
+
+
 def test_track_session_none_client_is_noop():
     track_session(
         None, USER_DID, "alice.bsky.app", "your-feed", NOW, requested_limit=30, has_cursor=False
@@ -74,7 +88,7 @@ def test_track_session_captures_feed_loaded():
             "feed_name": "your-feed",
             "requested_limit": 30,
             "has_cursor": False,
-            "$set": {"username": "alice.bsky.app"},
+            "$set": {"is_internal": False, "username": "alice.bsky.app"},
             "user_handle": "alice.bsky.app",
             **ANNOTATIONS,
         },
@@ -107,6 +121,7 @@ def test_track_session_without_a_handle_still_captures_the_event():
             "feed_name": "your-feed",
             "requested_limit": 30,
             "has_cursor": False,
+            "$set": {"is_internal": False},
             **ANNOTATIONS,
         },
         timestamp=NOW,
@@ -118,7 +133,8 @@ def test_track_session_without_a_handle_leaves_the_person_property_alone():
     mock = MagicMock()
     track_session(mock, USER_DID, None, "your-feed", NOW, requested_limit=30, has_cursor=False)
     properties = mock.capture.call_args.kwargs["properties"]
-    assert "$set" not in properties
+    # The handle is left out; is_internal is always set.
+    assert properties["$set"] == {"is_internal": False}
 
 
 def test_track_interaction_none_client_is_noop():
@@ -134,6 +150,40 @@ def test_track_interaction_captures_event_with_uri():
         properties={
             "feed_name": "your-feed",
             "item_uri": "at://did/post/1",
+            "heavy_ranker_score": None,
+            "author_did": None,
+            "$set": {"is_internal": False},
+            **ANNOTATIONS,
+        },
+        timestamp=NOW,
+    )
+
+
+@pytest.mark.parametrize("score", [0.75, 0.0, None])
+@pytest.mark.parametrize("author_did", ["did:plc:author", None])
+def test_track_interaction_carries_nullable_post_metadata(score, author_did):
+    mock = MagicMock()
+    track_interaction(
+        mock,
+        USER_DID,
+        "interactionLike",
+        "your-feed",
+        "at://did/post/1",
+        NOW,
+        username="alice.bsky.app",
+        heavy_ranker_score=score,
+        author_did=author_did,
+    )
+    mock.capture.assert_called_once_with(
+        distinct_id=USER_DID,
+        event="interactionLike",
+        properties={
+            "feed_name": "your-feed",
+            "item_uri": "at://did/post/1",
+            "$set": {"is_internal": False, "username": "alice.bsky.app"},
+            "user_handle": "alice.bsky.app",
+            "heavy_ranker_score": score,
+            "author_did": author_did,
             **ANNOTATIONS,
         },
         timestamp=NOW,
@@ -148,15 +198,21 @@ def test_track_interaction_captures_event_with_uri():
 def test_identity_properties_set_the_handle_for_display_and_breakdown():
     # $set drives the PostHog person display name; user_handle lets an insight
     # break down by handle without joining to the person.
-    assert user_identity_properties("alice.bsky.app") == {
-        "$set": {"username": "alice.bsky.app"},
+    assert user_identity_properties(USER_DID, "alice.bsky.app") == {
+        "$set": {"is_internal": False, "username": "alice.bsky.app"},
         "user_handle": "alice.bsky.app",
     }
 
 
-def test_identity_properties_are_empty_without_a_handle():
+def test_identity_properties_leave_out_an_unknown_handle():
     # Never write a null over a handle PostHog already knows.
-    assert user_identity_properties(None) == {}
+    assert user_identity_properties(USER_DID, None) == {"$set": {"is_internal": False}}
+
+
+def test_identity_properties_mark_team_accounts_internal():
+    # Persons carry is_internal so flag conditions and insights can select it.
+    team_did = "did:plc:s4tl2ajfsnstzuxtegl7r33g"  # caterpie-internal
+    assert user_identity_properties(team_did, None)["$set"] == {"is_internal": True}
 
 
 def test_track_interaction_carries_the_handle():
@@ -176,8 +232,10 @@ def test_track_interaction_carries_the_handle():
         properties={
             "feed_name": "your-feed",
             "item_uri": "at://did/post/1",
-            "$set": {"username": "alice.bsky.app"},
+            "$set": {"is_internal": False, "username": "alice.bsky.app"},
             "user_handle": "alice.bsky.app",
+            "heavy_ranker_score": None,
+            "author_did": None,
             **ANNOTATIONS,
         },
         timestamp=NOW,
@@ -188,7 +246,8 @@ def test_track_interaction_without_a_handle_still_captures_the_event():
     mock = MagicMock()
     track_interaction(mock, USER_DID, "interactionLike", "your-feed", None, NOW, username=None)
     properties = mock.capture.call_args.kwargs["properties"]
-    assert "$set" not in properties
+    # The handle is left out; is_internal is always set.
+    assert properties["$set"] == {"is_internal": False}
     assert "user_handle" not in properties
     assert properties["feed_name"] == "your-feed"
 
@@ -211,11 +270,11 @@ def test_feature_flags_are_still_evaluated_on_the_did():
     # A rename must not re-roll a user's flag bucket, so flag evaluation stays
     # keyed on the DID even though the handle now rides along on every event.
     mock = MagicMock()
-    mock.get_all_flags.return_value = {FAIL_FAST_FLAG: True, NETWORK_LIKES_FLAG: True}
-    evaluate_feature_flags(mock, USER_DID, [FAIL_FAST_FLAG, NETWORK_LIKES_FLAG])
-    mock.get_all_flags.assert_called_once_with(
+    evaluate_feature_flags(mock, USER_DID, [FAIL_FAST_FLAG, SECONDARY_TEST_FLAG])
+    mock.evaluate_flags.assert_called_once_with(
         USER_DID,
-        flag_keys_to_evaluate=[FAIL_FAST_FLAG, NETWORK_LIKES_FLAG],
+        flag_keys=[FAIL_FAST_FLAG, SECONDARY_TEST_FLAG],
+        person_properties={"is_internal": False},
     )
 
 
@@ -225,7 +284,13 @@ def test_track_interaction_captures_event_without_uri():
     mock.capture.assert_called_once_with(
         distinct_id=USER_DID,
         event="requestMore",
-        properties={"feed_name": "your-feed", **ANNOTATIONS},
+        properties={
+            "feed_name": "your-feed",
+            "heavy_ranker_score": None,
+            "author_did": None,
+            "$set": {"is_internal": False},
+            **ANNOTATIONS,
+        },
         timestamp=NOW,
     )
 
@@ -309,48 +374,218 @@ def test_real_posthog_client_is_disabled_in_tests():
     assert client.disabled is True
 
 
-def test_evaluate_feature_flags_none_client_returns_false_values():
+def test_evaluate_feature_flags_none_client_returns_no_snapshot():
     assert evaluate_feature_flags(
         None,
         "did:plc:abc123",
-        [FAIL_FAST_FLAG, NETWORK_LIKES_FLAG],
-    ) == {
-        FAIL_FAST_FLAG: False,
-        NETWORK_LIKES_FLAG: False,
-    }
+        [FAIL_FAST_FLAG, SECONDARY_TEST_FLAG],
+    ) is None
 
 
-def test_evaluate_feature_flags_uses_one_sdk_request():
+def test_evaluate_feature_flags_uses_one_sdk_request_without_accessing_flags():
     mock = MagicMock()
-    mock.get_all_flags.return_value = {
-        FAIL_FAST_FLAG: False,
-        NETWORK_LIKES_FLAG: True,
-    }
+    flags = MagicMock(spec=FeatureFlagEvaluations)
+    mock.evaluate_flags.return_value = flags
 
     result = evaluate_feature_flags(
         mock,
         "did:plc:abc123",
-        [FAIL_FAST_FLAG, NETWORK_LIKES_FLAG],
+        [FAIL_FAST_FLAG, SECONDARY_TEST_FLAG],
     )
 
-    assert result == {
-        FAIL_FAST_FLAG: False,
-        NETWORK_LIKES_FLAG: True,
-    }
-    mock.get_all_flags.assert_called_once_with(
+    assert result is flags
+    flags.get_flag.assert_not_called()
+    flags.is_enabled.assert_not_called()
+    mock.evaluate_flags.assert_called_once_with(
         "did:plc:abc123",
-        flag_keys_to_evaluate=[FAIL_FAST_FLAG, NETWORK_LIKES_FLAG],
+        flag_keys=[FAIL_FAST_FLAG, SECONDARY_TEST_FLAG],
+        person_properties={"is_internal": False},
     )
 
 
-def test_evaluate_feature_flags_sdk_exception_returns_false_values():
+def test_evaluate_feature_flags_sdk_exception_returns_no_snapshot():
     mock = MagicMock()
-    mock.get_all_flags.side_effect = RuntimeError("network error")
+    mock.evaluate_flags.side_effect = RuntimeError("network error")
     assert evaluate_feature_flags(
         mock,
         "did:plc:abc123",
-        [FAIL_FAST_FLAG, NETWORK_LIKES_FLAG],
-    ) == {
-        FAIL_FAST_FLAG: False,
-        NETWORK_LIKES_FLAG: False,
-    }
+        [FAIL_FAST_FLAG, SECONDARY_TEST_FLAG],
+    ) is None
+
+
+@pytest.mark.parametrize("value", [True, False, "variant", "", None])
+def test_evaluated_flags_emit_exposure_only_when_accessed(value):
+    # Exercise the real SDK snapshot while mocking both HTTP and event capture.
+    client = Posthog("phc_test", send=False)
+    response = {"featureFlags": {SECONDARY_TEST_FLAG: True}}
+    if value is not None:
+        response["featureFlags"][FAIL_FAST_FLAG] = value
+    with (
+        patch("posthog.client.flags", return_value=response) as request,
+        patch.object(client, "capture") as capture,
+        patch.object(client, "disabled", False),
+    ):
+        flags = evaluate_feature_flags(client, USER_DID, [FAIL_FAST_FLAG, SECONDARY_TEST_FLAG])
+        assert flags is not None
+        request.assert_called_once()
+        capture.assert_not_called()
+
+        assert bool(flags.get_flag(FAIL_FAST_FLAG)) is bool(value)
+
+    capture.assert_called_once()
+    assert capture.call_args.args == ("$feature_flag_called",)
+    assert capture.call_args.kwargs["distinct_id"] == USER_DID
+    properties = capture.call_args.kwargs["properties"]
+    assert properties["$feature_flag"] == FAIL_FAST_FLAG
+    assert properties["$feature_flag_response"] == value
+
+
+def test_llm_cg_enabled_is_closed_without_posthog_client(monkeypatch):
+    monkeypatch.delenv("GE_LLM_CG_OPEN", raising=False)
+    assert llm_cg_enabled(None, USER_DID) is False
+
+
+def test_llm_cg_enabled_local_override_opens_it(monkeypatch):
+    monkeypatch.setenv("GE_LLM_CG_OPEN", "true")
+    assert llm_cg_enabled(None, USER_DID) is True
+    mock = MagicMock()
+    assert llm_cg_enabled(mock, USER_DID) is True
+    mock.evaluate_flags.assert_not_called()
+
+
+@pytest.mark.parametrize("value", [True, False, "variant", "", None])
+def test_llm_cg_enabled_follows_the_flag(monkeypatch, value):
+    monkeypatch.delenv("GE_LLM_CG_OPEN", raising=False)
+    mock = MagicMock()
+    flags = MagicMock(spec=FeatureFlagEvaluations)
+    flags.get_flag.return_value = value
+    mock.evaluate_flags.return_value = flags
+    assert llm_cg_enabled(mock, USER_DID) is bool(value)
+    mock.evaluate_flags.assert_called_once_with(
+        USER_DID, flag_keys=["llm-cg"], person_properties={"is_internal": False}
+    )
+    flags.get_flag.assert_called_once_with("llm-cg")
+
+
+def test_llm_cg_enabled_is_closed_when_evaluation_fails(monkeypatch):
+    monkeypatch.delenv("GE_LLM_CG_OPEN", raising=False)
+    mock = MagicMock()
+    mock.evaluate_flags.side_effect = RuntimeError("quota")
+    assert llm_cg_enabled(mock, USER_DID) is False
+
+
+def test_annotate_stamps_endpoint_only_on_a_request_path():
+    from app.lib.request_context import reset_endpoint, set_endpoint
+
+    token = set_endpoint("slate_generate")
+    try:
+        assert annotate_event_properties({"feed_name": "partner"}) == {
+            "feed_name": "partner",
+            "endpoint": "slate_generate",
+            **ANNOTATIONS,
+        }
+    finally:
+        reset_endpoint(token)
+    assert "endpoint" not in annotate_event_properties({"feed_name": "partner"})
+
+
+def test_track_slate_generated_captures_keyed_on_user_did():
+    client = MagicMock()
+    track_slate_generated(
+        client,
+        user_did=USER_DID,
+        feed_name="partner-feed",
+        api_key_id="abcd1234",
+        requested_limit=20,
+        has_cursor=False,
+        generators=["external", "popularity"],
+        rankers=["heavy_ranker"],
+        external_candidate_count=12,
+        item_count=20,
+        served_from="preview",
+        preview=False,
+        timestamp=NOW,
+    )
+    client.capture.assert_called_once_with(
+        distinct_id=USER_DID,
+        event="slateGenerated",
+        properties={
+            "feed_name": "partner-feed",
+            "api_key_id": "abcd1234",
+            "requested_limit": 20,
+            "has_cursor": False,
+            "generators": ["external", "popularity"],
+            "rankers": ["heavy_ranker"],
+            "external_candidate_count": 12,
+            "item_count": 20,
+            "served_from": "preview",
+            "preview": False,
+            **ANNOTATIONS,
+        },
+        timestamp=NOW,
+    )
+
+
+def test_track_slate_generated_is_a_noop_without_a_client():
+    track_slate_generated(
+        None,
+        user_did=USER_DID,
+        feed_name="partner-feed",
+        api_key_id="abcd1234",
+        requested_limit=20,
+        has_cursor=True,
+        generators=[],
+        rankers=None,
+        external_candidate_count=0,
+        item_count=0,
+        served_from="generated",
+        preview=True,
+        timestamp=NOW,
+    )
+
+
+TEAM_DID = "did:plc:s4tl2ajfsnstzuxtegl7r33g"  # caterpie-internal, in internal_users.json
+
+
+def test_team_accounts_are_sent_as_internal():
+    mock = MagicMock()
+    evaluate_feature_flags(mock, TEAM_DID, [FAIL_FAST_FLAG])
+    assert mock.evaluate_flags.call_args.kwargs["person_properties"] == {"is_internal": True}
+
+
+def test_a_flag_targeting_is_internal_evaluates_locally():
+    # The targeting this change expects in PostHog: a release condition on the
+    # is_internal person property. With the definitions loaded, the SDK must
+    # decide it without a /flags request (only_evaluate_locally would omit it).
+    client = Posthog("phc_test", host="https://posthog.invalid", secret_key="phs_test", send=False)
+    # conftest disables every client; this one is offline (no host, no sending).
+    client.disabled = False
+    client.feature_flags = [
+        {
+            "id": 1,
+            "key": FAIL_FAST_FLAG,
+            "active": True,
+            "filters": {
+                "groups": [
+                    {
+                        "properties": [
+                            {"key": "is_internal", "operator": "exact", "value": ["true"],
+                             "type": "person"}
+                        ],
+                        "rollout_percentage": 100,
+                    }
+                ]
+            },
+        }
+    ]
+    with patch.object(client, "_get_flags_decision", side_effect=AssertionError("remote call")):
+        for did, expected in ((TEAM_DID, True), (USER_DID, False)):
+            snapshot = client.evaluate_flags(
+                did,
+                flag_keys=[FAIL_FAST_FLAG],
+                person_properties={"is_internal": did == TEAM_DID},
+                only_evaluate_locally=True,
+            )
+            assert FAIL_FAST_FLAG in snapshot.keys
+            assert snapshot.get_flag(FAIL_FAST_FLAG) is expected
+    client.shutdown()

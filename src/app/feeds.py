@@ -29,8 +29,12 @@ DEFAULT_SOCIAL_RADIUS: int = 3
 # ranking or cutoffs cannot make the two UI choices drift apart.
 FOLLOWED_USERS_ONLY_GENERATORS = [GeneratorSpec(name="followed_users", weight=1.0)]
 PERSONALIZED_MAX_RENDER_SHARE = 0.5
-PERSONALIZED_MIN_RANK_SCORE = 0.425
+PERSONALIZED_MIN_RANK_SCORE = 0.15
 PERSONALIZED_MIN_MMR_SCORE = -0.05
+# Grade each candidate generator's rank scores on its own 0..1 curve before MMR,
+# so a source the heavy ranker scores low still reaches the feed (issue #572).
+# False serves the raw rank order again.
+NORMALIZE_RANK_BY_GENERATOR = True
 PERSONALIZED_RANK_REQUEST_TEMPLATE = RankPredictRequest.model_construct(
     models=[
         RankModelSpec(name="heavy_ranker", weight=1.0),
@@ -47,7 +51,7 @@ LOGGED_OUT_POST_URI: str | None = ux_post_uri(ux_posts.LOGGED_OUT)
 # Social-radius preset generator weights for your-feed.
 # Index 3 (balanced) matches the default weights defined in the "your-feed"
 # FeedConfig below — keep them in sync when tuning.
-SOCIAL_RADIUS_PRESETS_WITH_NETWORK_LIKES: dict[int, list[GeneratorSpec]] = {
+SOCIAL_RADIUS_PRESETS: dict[int, list[GeneratorSpec]] = {
     0: [  # Friends — only from people you follow
         *FOLLOWED_USERS_ONLY_GENERATORS,
     ],
@@ -77,32 +81,6 @@ SOCIAL_RADIUS_PRESETS_WITH_NETWORK_LIKES: dict[int, list[GeneratorSpec]] = {
     ],
 }
 
-SOCIAL_RADIUS_PRESETS_NO_NETWORK_LIKES: dict[int, list[GeneratorSpec]] = {
-    0: [  # Friends — only from people you follow
-        GeneratorSpec(name="followed_users", weight=1.00),
-    ],
-    1: [  # Closer
-        GeneratorSpec(name="followed_users", weight=0.80),
-        GeneratorSpec(name="two_tower", weight=0.10),
-        GeneratorSpec(name="popularity", weight=0.10),
-    ],
-    2: [
-        GeneratorSpec(name="followed_users", weight=0.60),
-        GeneratorSpec(name="two_tower", weight=0.20),
-        GeneratorSpec(name="popularity", weight=0.20),
-    ],
-    3: [  # Balanced — same as your-feed defaults
-        GeneratorSpec(name="followed_users", weight=0.40),
-        GeneratorSpec(name="two_tower", weight=0.30),
-        GeneratorSpec(name="popularity", weight=0.30),
-    ],
-    4: [  # Everyone — mostly discovery
-        GeneratorSpec(name="followed_users", weight=0.20),
-        GeneratorSpec(name="two_tower", weight=0.40),
-        GeneratorSpec(name="popularity", weight=0.40),
-    ],
-}
-
 # NOTE: published display names are limited to 24 graphemes. Internal ("debug")
 # feeds are published as "GE <internal_display_name> <git_sha>" (see issue #228),
 # so keep internal_display_name to 13 chars or fewer. feeds_test.py enforces this.
@@ -124,7 +102,7 @@ FEEDS: dict[str, FeedConfig] = {
         avatar="assets/icons/unranked-your-feed.png",
         preference_source="your-feed",
         gen_request_template=CandidateGenerateRequest.model_construct(
-            generators=SOCIAL_RADIUS_PRESETS_WITH_NETWORK_LIKES.get(DEFAULT_SOCIAL_RADIUS),
+            generators=SOCIAL_RADIUS_PRESETS.get(DEFAULT_SOCIAL_RADIUS),
             infill="popularity",
             num_candidates=30,
             video_only=False,
@@ -152,6 +130,25 @@ FEEDS: dict[str, FeedConfig] = {
             exclude_uris=[],
         ),
     ),
+    "llm-qv-dev": FeedConfig(
+        display_name="LLM QV dev",
+        description=(
+            "Development feed: only the llm_query_vector generator (ingex#484), unranked, "
+            "so a fitted query vector's retrieval can be inspected on its own."
+        ),
+        internal_rkey="e9-qv",
+        internal_display_name="e9 QV",
+        logged_out="deny",
+        diversify=False,
+        exclude_seen_posts=False,
+        gen_request_template=CandidateGenerateRequest.model_construct(
+            generators=[GeneratorSpec(name="llm_query_vector", weight=1.0)],
+            infill=None,
+            num_candidates=30,
+            video_only=False,
+            exclude_uris=[],
+        ),
+    ),
     "your-feed": FeedConfig(
         display_name="MySky",
         description="Own your algorithm.\nA personalized feed with a control panel.",
@@ -159,23 +156,29 @@ FEEDS: dict[str, FeedConfig] = {
         internal_rkey="a0-yf",
         internal_display_name="a0 YF",
         avatar="assets/icons/mysky.png",
-        controls=("source_weights", "freshness", "purpose", "politics"),
+        controls=(
+            "source_weights",
+            "freshness",
+            "purpose",
+            "politics",
+            "author_penalty",
+            "topic_penalty",
+        ),
         pinned_post_uri=ux_post_uri(ux_posts.PIN_YOUR_FEED),
+        explore_pinned_post_uri=ux_post_uri(ux_posts.PIN_YOUR_FEED_EXPLORE),
+        returning_pinned_post_uri=ux_post_uri(ux_posts.PIN_YOUR_FEED_RETURNING),
         survey_post_uri=ux_post_uri(ux_posts.SURVEY_YOUR_FEED),
+        favorite_video_post_uri=ux_post_uri(ux_posts.FAVORITE_YOUR_FEED),
         # Slate-cutoff starting points — tune further from the feed.slate.kept_share
         # and feed.slate.cutoff_count metrics once live (see issue #248).
-        # min_rank_score=0.425 maps the old -0.15 floor into the current [0, 1]
-        # combined rank-score range. That value was calibrated from stage
-        # feed_debug records for this feed (242 ranked candidates across 4 real
-        # loads), where it sat at ~p12-13 and trimmed only the clear tail,
-        # leaving max_render_share as the dominant lever on render volume.
         # See "cutoff-preview" below for the live preview of this feed's pipeline
         # with the same thresholds.
         max_render_share=PERSONALIZED_MAX_RENDER_SHARE,
         min_rank_score=PERSONALIZED_MIN_RANK_SCORE,
-        min_mmr_score=PERSONALIZED_MIN_MMR_SCORE,
+        min_mmr_score=None,
+        normalize_rank_by_generator=NORMALIZE_RANK_BY_GENERATOR,
         gen_request_template=CandidateGenerateRequest.model_construct(
-            generators=SOCIAL_RADIUS_PRESETS_WITH_NETWORK_LIKES.get(DEFAULT_SOCIAL_RADIUS),
+            generators=SOCIAL_RADIUS_PRESETS.get(DEFAULT_SOCIAL_RADIUS),
             infill=None,
             num_candidates=30,
             video_only=False,
@@ -190,7 +193,7 @@ FEEDS: dict[str, FeedConfig] = {
         internal_rkey="fd-bof",
         internal_display_name="fd BOF",
         avatar="assets/icons/best-of-friends.png",
-        controls=("freshness", "purpose", "politics"),
+        controls=("freshness", "purpose", "politics", "author_penalty", "topic_penalty"),
         pinned_post_uri=ux_post_uri(ux_posts.PIN_BEST_OF_FRIENDS),
         # Slate-cutoff starting points — tune from the feed.slate.kept_share and
         # feed.slate.cutoff_count metrics once live (see issue #248). min_rank_score
@@ -200,7 +203,7 @@ FEEDS: dict[str, FeedConfig] = {
         # once its own metrics are live.
         max_render_share=PERSONALIZED_MAX_RENDER_SHARE,
         min_rank_score=PERSONALIZED_MIN_RANK_SCORE,
-        min_mmr_score=PERSONALIZED_MIN_MMR_SCORE,
+        min_mmr_score=None,
         gen_request_template=CandidateGenerateRequest.model_construct(
             generators=FOLLOWED_USERS_ONLY_GENERATORS,
             infill=None,
@@ -221,7 +224,7 @@ FEEDS: dict[str, FeedConfig] = {
         # Same generator mix as your-feed, so cutoff behavior here previews what
         # real users would see.
         gen_request_template=CandidateGenerateRequest.model_construct(
-            generators=SOCIAL_RADIUS_PRESETS_WITH_NETWORK_LIKES.get(DEFAULT_SOCIAL_RADIUS),
+            generators=SOCIAL_RADIUS_PRESETS.get(DEFAULT_SOCIAL_RADIUS),
             infill=None,
             num_candidates=30,
             video_only=False,
@@ -233,21 +236,11 @@ FEEDS: dict[str, FeedConfig] = {
                 RankModelSpec(name="perspective", weight=1.0),
             ],
         ),
-        # Values below are calibrated from real combined rank_score and MMR
-        # pick_score distributions pulled from stage feed_debug records (242
-        # ranked candidates across 4 real "your-feed" loads from 2 debug-enabled
-        # stage users, 2026-07-14 to 2026-07-21). Those records used the old
-        # [-1, 1] combined rank-score range, so the rank-score numbers below
-        # are mapped into the current [0, 1] range.
-        #
-        # Empirically the old combined score skewed below the old midpoint
-        # (old p10=-0.21, p25=-0.07, p50=+0.07; current p10=0.395,
-        # p25=0.465, p50=0.535). A floor at the current midpoint (0.5) would
-        # cut roughly half of all candidates by itself, before MMR or the share
-        # cap get a say. min_rank_score=0.425 is the old -0.15 floor mapped via
-        # (score + 1) / 2; it sits at ~p12-13, trimming only the clearly-bad
-        # tail and leaving max_render_share as the dominant lever on render
-        # volume, matching the issue's 10-50% band.
+        # As of 2026-10-30, using a ranker trained with BCE loss and with the
+        # inference-service outputting sigmoid(logits), empirically a min_rank_score
+        # of 0.15 matches the old cutoff of 0.425 in that it sits at about the
+        # 12-13th percentile of combined rank scores, just before applying the
+        # cutoff. So it trims about the bottom 15%, only the clearly bad posts.
         #
         # MMR pick_score is a post-diversification penalized score, not a rank
         # score, so it can still be negative. The old observed p10=+0.01 and
@@ -255,8 +248,9 @@ FEEDS: dict[str, FeedConfig] = {
         # almost all real picks; keep it as the starting point until fresh
         # post-migration debug records are available.
         max_render_share=0.5,
-        min_rank_score=0.425,
+        min_rank_score=0.15,
         min_mmr_score=-0.05,
+        normalize_rank_by_generator=NORMALIZE_RANK_BY_GENERATOR,
     ),
     ### (Private) Pure Candidate Generator Feeds, mostly for testing and debugging ###
     "followed-users": FeedConfig(
@@ -352,7 +346,8 @@ FEEDS: dict[str, FeedConfig] = {
     "cold-start": FeedConfig(
         display_name="Cold Start",
         description=(
-            "Main MySky feed by GreenEarth for a user with no like history and no followed accounts."
+            "Main MySky feed by GreenEarth for a user with no like history and no "
+            "followed accounts."
         ),
         public=False,
         internal_rkey="mf-cs",
@@ -360,12 +355,18 @@ FEEDS: dict[str, FeedConfig] = {
         logged_out="deny",
         avatar="assets/icons/mysky.png",
         max_render_share=0.5,
-        min_rank_score=0.425,
+        min_rank_score=0.15,
         min_mmr_score=-0.05,
         gen_request_template=CandidateGenerateRequest.model_construct(
+            # Simulate cold start regardless of the requesting DID: the empty
+            # variant searches the prior without loading that user's history.
+            # Weights split candidate allocation; ranking can change display shares.
             generators=[
-                GeneratorSpec(name="popularity", weight=1.0),
+                GeneratorSpec(name="popularity", weight=0.5),
+                GeneratorSpec(name="two_tower_empty_history", weight=0.5),
             ],
+            # A missing prior may leave only popularity's allocation. Do not
+            # silently fill its missing half with another generator.
             infill=None,
             num_candidates=30,
             video_only=False,

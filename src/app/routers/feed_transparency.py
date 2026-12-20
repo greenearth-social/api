@@ -1,7 +1,15 @@
-"""Feed-transparency API endpoints.
+"""Feed-transparency API endpoints, authenticated with a Firebase ID token.
 
-GET  /api/feeds              — list recent feed snapshots (summary)
-GET  /api/feeds/{request_id} — full detail with pipeline metadata + hydrated posts
+GET   /api/feeds                     — recent feed snapshots (summary)
+GET   /api/feeds/{request_id}        — one load's pipeline detail + hydrated posts
+POST  /api/feeds/settings-visit      — record the user's first Settings visit
+GET   /api/feeds/preferences         — the user's feed preferences
+PATCH /api/feeds/preferences/{feed}  — update one feed's controls
+GET   /api/feeds/presets             — preset definitions per feed
+POST  /api/feeds/{feed}/preview      — preview a feed with unsaved settings
+GET   /api/feeds/previews/{id}       — one preview's detail
+POST  /api/feeds/{feed}/previews/{id}/accept
+                                     — save a preview's settings; next load shows it
 """
 
 from __future__ import annotations
@@ -10,26 +18,27 @@ import logging
 import re
 from datetime import UTC, datetime, timedelta
 
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, HTTPException, Request, Response, status
 from google.cloud.firestore import AsyncClient
 
 from ..documents import FeedPreferencesDocument, FeedSnapshotDocument, PipelineItemMeta
+from ..feed_presets import feed_presets, preset_definition
 from ..feeds import FEEDS, canonical_feed_name
 from ..lib.feed_cache import DEFAULT_TTL_SECONDS
-from ..lib.feed_preferences import resolve_feed_preferences
+from ..lib.feed_settings_analytics import record_feed_settings_state
 from ..lib.firebase_auth import FirebaseUser
 from ..lib.firestore import (
     StaleFeedPreviewError,
     accept_feed_preview,
-    delete_most_recent_seen_bucket,
     get_feed_snapshot,
     get_recent_feed_snapshots,
-    get_user,
-    patch_user_feed_preferences,
+    mark_settings_visited,
 )
 from ..lib.metrics import get_metric_collector
+from ..lib.post_blocks import get_author_block_statuses
 from ..lib.post_hydration import hydrate_posts
 from ..lib.request_context import set_traffic
+from ..lib.user_preferences import get_preferences_for_user, patch_preferences_for_user
 from ..models_feed_transparency import (
     AcceptedFeedPreviewResponse,
     AcceptFeedPreviewRequest,
@@ -40,6 +49,7 @@ from ..models_feed_transparency import (
     FeedItemView,
     FeedListResponse,
     FeedPreferences,
+    FeedPresetView,
     FeedPreviewResponse,
     FeedSummary,
     GeneratorDiagnosticView,
@@ -48,6 +58,7 @@ from ..models_feed_transparency import (
     ModelScoreView,
     PoliticsAdjustmentView,
     PreferencesResponse,
+    PresetsResponse,
 )
 from .xrpc import generate_feed_preview
 
@@ -57,6 +68,7 @@ router = APIRouter(tags=["feed-transparency"], prefix="/api/feeds")
 
 CACHE_WINDOW_HOURS = 24
 DEFAULT_LIST_LIMIT = 100
+POST_URI = re.compile(r"^at://([^/]+)/app\.bsky\.feed\.post/([^/]+)$")
 PUBLIC_MODERATION_LABELS = frozenset(
     {
         "porn",
@@ -73,7 +85,7 @@ PUBLIC_MODERATION_LABELS = frozenset(
 
 
 def _at_uri_to_bsky_url(at_uri: str, handle: str | None = None) -> str | None:
-    match = re.match(r"^at://([^/]+)/app\.bsky\.feed\.post/([^/]+)$", at_uri)
+    match = POST_URI.fullmatch(at_uri)
     if match is None:
         return None
     did, post_id = match.groups()
@@ -124,11 +136,6 @@ def _build_items(
             else None
         )
         hyd = hydrated.get(meta.at_uri, {})
-        # The AppView applies user-specific moderation after this generator
-        # returns skeleton URIs, so that exact state is not available here.
-        # Missing hydration does reliably indicate a deleted or unavailable
-        # post, which should remain in the stored audit but not render as a
-        # recurring blank observability row.
         if not _has_usable_hydration(hyd):
             unavailable_count += 1
             if include_unavailable:
@@ -152,6 +159,11 @@ def _build_items(
                             score=meta.diversification.score,
                             author_penalty=meta.diversification.author_penalty,
                             content_penalty=meta.diversification.content_penalty,
+                            author_penalty_setting=meta.diversification.author_penalty_setting,
+                            topic_penalty_setting=meta.diversification.topic_penalty_setting,
+                            relevance_weight=meta.diversification.relevance_weight,
+                            author_penalty_weight=meta.diversification.author_penalty_weight,
+                            topic_penalty_weight=meta.diversification.topic_penalty_weight,
                         )
                         if meta.diversification
                         else None,
@@ -191,6 +203,11 @@ def _build_items(
                     score=meta.diversification.score,
                     author_penalty=meta.diversification.author_penalty,
                     content_penalty=meta.diversification.content_penalty,
+                    author_penalty_setting=meta.diversification.author_penalty_setting,
+                    topic_penalty_setting=meta.diversification.topic_penalty_setting,
+                    relevance_weight=meta.diversification.relevance_weight,
+                    author_penalty_weight=meta.diversification.author_penalty_weight,
+                    topic_penalty_weight=meta.diversification.topic_penalty_weight,
                 )
                 if meta.diversification
                 else None,
@@ -202,18 +219,108 @@ def _build_items(
     return items, publicly_filtered_count, unavailable_count, partial_item_count
 
 
+async def _hydrate_snapshot(
+    db: AsyncClient,
+    snapshot: FeedSnapshotDocument,
+    viewer_did: str,
+    *,
+    include_unavailable: bool = False,
+) -> FeedDetailResponse:
+    metadata_authors = {meta.at_uri: meta.author_did for meta in snapshot.items_meta}
+    authors: dict[str, str] = {}
+    for uri in snapshot.items:
+        if match := POST_URI.fullmatch(uri):
+            authority = match[1]
+            did = authority if authority.startswith("did:") else metadata_authors.get(uri)
+            if did and did.startswith("did:"):
+                authors[uri] = did
+
+    statuses = await get_author_block_statuses(viewer_did, list(authors.values()))
+    visible_uris: list[str] = []
+    blocked = unchecked = unavailable = 0
+    for uri in snapshot.items:
+        did = authors.get(uri)
+        relationship = statuses.get(did) if did else "unavailable"
+        if relationship == "clear":
+            visible_uris.append(uri)
+        elif relationship == "blocked":
+            blocked += 1
+        elif relationship == "unavailable":
+            unavailable += 1
+        else:
+            unchecked += 1
+
+    hydrated = await hydrate_posts(db, visible_uris)
+    items, publicly_filtered, missing_hydration, partial = _build_items(
+        snapshot.model_copy(update={"items": visible_uris}),
+        hydrated,
+        include_unavailable=include_unavailable,
+    )
+    return FeedDetailResponse(
+        request_id=snapshot.request_id,
+        generated_at=snapshot.generated_at,
+        api_release_sha=snapshot.api_release_sha,
+        items=items,
+        stored_item_count=len(snapshot.items),
+        displayed_item_count=len(items),
+        publicly_filtered_count=publicly_filtered,
+        blocked_item_count=blocked,
+        block_check_unavailable_count=unchecked,
+        unavailable_count=unavailable + missing_hydration,
+        partial_item_count=partial,
+        generator_diagnostics=[
+            GeneratorDiagnosticView(**diagnostic.model_dump())
+            for diagnostic in snapshot.generator_diagnostics
+        ],
+    )
+
+
 # ---------------------------------------------------------------------------
-# Endpoints
+# ---------------------------------------------------------------------------
+# Operations shared with the scoped service routes in ``user_preferences``
 # ---------------------------------------------------------------------------
 
 
-@router.get("", response_model=FeedListResponse)
-async def list_feeds(
-    request: Request,
-    user_doc_id: FirebaseUser,
-) -> FeedListResponse:
-    """Return recent feed snapshots within the cache window."""
-    db: AsyncClient = request.app.state.firestore
+def _validate_controls(feed_name: str, preferences: FeedPreferences, *, require_one: bool) -> None:
+    """Reject an unknown feed, null values, or controls the feed doesn't offer."""
+    feed = FEEDS.get(feed_name)
+    if feed is None or not feed.public or not feed.controls:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown feed")
+
+    # The preset is not a control: null is allowed, and it alone is not a change.
+    supplied = preferences.model_fields_set - {"preset"}
+    if require_one and not supplied:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="At least one control is required",
+        )
+    if any(getattr(preferences, control) is None for control in supplied):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Control values cannot be null",
+        )
+    unsupported = supplied.difference(feed.controls)
+    if unsupported:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Unsupported controls for {feed_name}: {', '.join(sorted(unsupported))}",
+        )
+    if preferences.preset is not None and preset_definition(feed_name, preferences.preset) is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Unsupported preset for {feed_name}: {preferences.preset}",
+        )
+
+
+def _generation_patch(preferences: FeedPreferences) -> FeedPreferencesDocument:
+    """The controls only: the preset never reaches generation, caches or fingerprints."""
+    return FeedPreferencesDocument.model_validate(
+        preferences.model_dump(exclude_none=True, exclude={"preset"})
+    )
+
+
+async def list_feeds_for_user(db: AsyncClient, user_did: str) -> FeedListResponse:
+    """Recent feed snapshots within the cache window."""
     cutoff = datetime.now(UTC) - timedelta(hours=CACHE_WINDOW_HOURS)
 
     # Query all recent loads without a feed-name index, then expose only the
@@ -221,7 +328,7 @@ async def list_feeds(
     # legacy snapshots written with a stage/internal published rkey visible.
     docs = await get_recent_feed_snapshots(
         db,
-        user_doc_id,
+        user_did,
         cutoff=cutoff,
         limit=DEFAULT_LIST_LIMIT,
         raise_on_error=True,
@@ -254,7 +361,6 @@ async def list_feeds(
                 generated_at=doc.generated_at,
                 feed_name=resolved_feed_name,
                 api_release_sha=doc.api_release_sha,
-                applied_social_radius=doc.applied_social_radius,
                 generator_diagnostics=[
                     GeneratorDiagnosticView(**diagnostic.model_dump())
                     for diagnostic in doc.generator_diagnostics
@@ -265,123 +371,14 @@ async def list_feeds(
     return FeedListResponse(feeds=summaries)
 
 
-# ---------------------------------------------------------------------------
-# GET/PATCH /api/feeds/preferences  (must precede /{request_id})
-# ---------------------------------------------------------------------------
-
-
-@router.get(
-    "/preferences",
-    response_model=PreferencesResponse,
-    response_model_exclude_none=True,
-)
-async def get_preferences(
-    request: Request,
-    user_doc_id: FirebaseUser,
-) -> PreferencesResponse:
-    """Return configured controls and values for every public feed."""
-    db: AsyncClient = request.app.state.firestore
-    user_doc = await get_user(db, f"did:plc:{user_doc_id}")
-    return PreferencesResponse(
-        feeds={
-            feed_name: FeedPreferences.model_validate(
-                resolve_feed_preferences(user_doc, feed_name).model_dump(exclude_none=True)
-            )
-            for feed_name, feed in FEEDS.items()
-            if feed.public and feed.controls
-        }
-    )
-
-
-@router.patch(
-    "/preferences/{feed_name}",
-    response_model=FeedPreferences,
-    response_model_exclude_none=True,
-)
-async def patch_preferences(
-    request: Request,
-    feed_name: str,
-    body: FeedPreferences,
-    user_doc_id: FirebaseUser,
-) -> FeedPreferences:
-    """Update only the supplied controls for one configured public feed.
-
-    Also clears today's seen-posts bucket so the user sees fresh candidates
-    after adjusting their feed controls. The delete is idempotent.
-    """
-    feed = FEEDS.get(feed_name)
-    if feed is None or not feed.public or not feed.controls:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown feed")
-
-    supplied = body.model_fields_set
-    if not supplied:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="At least one control is required",
-        )
-    if any(getattr(body, control) is None for control in supplied):
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Control values cannot be null",
-        )
-    unsupported = supplied.difference(feed.controls)
-    if unsupported:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Unsupported controls for {feed_name}: {', '.join(sorted(unsupported))}",
-        )
-
-    db: AsyncClient = request.app.state.firestore
-    user_did = f"did:plc:{user_doc_id}"
-    patch = FeedPreferencesDocument.model_validate(body.model_dump(exclude_none=True))
-    updated = await patch_user_feed_preferences(
-        db,
-        user_did,
-        feed_name,
-        patch,
-    )
-    try:
-        await delete_most_recent_seen_bucket(db, user_did)
-    except Exception:
-        # Preference persistence has already committed. Seen-history cleanup is
-        # best-effort and must not make the client roll back a successful save.
-        logger.exception("Failed to clear seen-post history for user '%s'", user_did)
-    return FeedPreferences.model_validate(updated.model_dump(exclude_none=True))
-
-
-@router.post("/{feed_name}/preview", response_model=FeedPreviewResponse)
-async def create_feed_preview(
-    request: Request,
-    feed_name: str,
-    body: FeedPreferences,
-    user_doc_id: FirebaseUser,
+async def create_preview_for_user(
+    request: Request, user_did: str, feed_name: str, body: FeedPreferences
 ) -> FeedPreviewResponse:
     """Generate a hypothetical feed from unsaved settings and cache it briefly."""
-    feed = FEEDS.get(feed_name)
-    if feed is None or not feed.public or not feed.controls:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown feed")
-
-    supplied = body.model_fields_set
-    if any(getattr(body, control) is None for control in supplied):
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Control values cannot be null",
-        )
-    unsupported = supplied.difference(feed.controls)
-    if unsupported:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Unsupported controls for {feed_name}: {', '.join(sorted(unsupported))}",
-        )
-
+    _validate_controls(feed_name, body, require_one=False)
     set_traffic("preview")
-    patch = FeedPreferencesDocument.model_validate(body.model_dump(exclude_none=True))
-    snapshot = await generate_feed_preview(
-        request,
-        f"did:plc:{user_doc_id}",
-        feed_name,
-        patch,
-    )
+    patch = _generation_patch(body)
+    snapshot = await generate_feed_preview(request, user_did, feed_name, patch)
     return FeedPreviewResponse(
         request_id=snapshot.request_id,
         feed_name=feed_name,
@@ -390,22 +387,19 @@ async def create_feed_preview(
     )
 
 
-@router.get("/previews/{request_id}", response_model=FeedDetailResponse)
-async def get_feed_preview(
-    request: Request,
-    request_id: str,
-    user_doc_id: FirebaseUser,
+async def get_preview_for_user(
+    request: Request, user_did: str, request_id: str
 ) -> FeedDetailResponse:
     """Hydrate an owned, unexpired settings-preview cache entry."""
     cache = getattr(request.app.state, "feed_cache", None)
     if cache is None:
         raise HTTPException(status_code=500, detail="Feed cache unavailable")
-
     cache_doc = await cache.retrieve_document(request_id)
-    user_did = f"did:plc:{user_doc_id}"
     if (
         cache_doc is None
-        or cache_doc.mode != "preview"
+        or cache_doc.mode not in {"preview", "accepted"}
+        # Slate API previews belong to the partner that made them.
+        or cache_doc.api_key_id is not None
         or cache_doc.user_did != user_did
         or cache_doc.feed_name is None
         or cache_doc.generated_at is None
@@ -420,36 +414,28 @@ async def get_feed_preview(
         api_release_sha=cache_doc.api_release_sha,
         expires_at=cache_doc.expires_at,
         generator_diagnostics=cache_doc.generator_diagnostics,
-        applied_social_radius=cache_doc.applied_social_radius,
         items_meta=cache_doc.items_meta,
     )
     db: AsyncClient = request.app.state.firestore
-    hydrated = await hydrate_posts(db, snapshot.items)
-    items, publicly_filtered_count, unavailable_count, partial_item_count = _build_items(
-        snapshot,
-        hydrated,
-        include_unavailable=True,
-    )
-    diagnostics = [
-        GeneratorDiagnosticView(**diagnostic.model_dump())
-        for diagnostic in snapshot.generator_diagnostics
-    ]
+    detail = await _hydrate_snapshot(db, snapshot, user_did, include_unavailable=True)
     logger.info(
         "Hydrated settings preview",
         extra={
             "request_id": request_id,
             "feed_name": snapshot.feed_name,
             "stored_item_count": len(snapshot.items),
-            "displayed_item_count": len(items),
-            "partial_item_count": partial_item_count,
-            "unavailable_count": unavailable_count,
-            "generator_diagnostics": [diagnostic.model_dump() for diagnostic in diagnostics],
+            "displayed_item_count": detail.displayed_item_count,
+            "partial_item_count": detail.partial_item_count,
+            "unavailable_count": detail.unavailable_count,
+            "blocked_item_count": detail.blocked_item_count,
+            "block_check_unavailable_count": detail.block_check_unavailable_count,
+            "generator_diagnostics": [d.model_dump() for d in detail.generator_diagnostics],
         },
     )
     if collector := get_metric_collector():
         collector.record(
             "feed.preview.partial_hydration_count",
-            partial_item_count,
+            detail.partial_item_count,
             feed_name=snapshot.feed_name,
         )
         failed_generator = any(
@@ -458,12 +444,14 @@ async def get_feed_preview(
             if diagnostic.weight > 0
         )
         outcome = (
-            "partial_hydration"
-            if partial_item_count
+            "partial_block_check"
+            if detail.block_check_unavailable_count
+            else "partial_hydration"
+            if detail.partial_item_count
             else "generator_failure"
-            if not items and failed_generator
+            if not detail.stored_item_count and failed_generator
             else "empty"
-            if not items
+            if not detail.items
             else "success"
         )
         collector.record(
@@ -472,72 +460,35 @@ async def get_feed_preview(
             feed_name=snapshot.feed_name,
             outcome=outcome,
         )
-    return FeedDetailResponse(
-        request_id=request_id,
-        generated_at=snapshot.generated_at,
-        api_release_sha=snapshot.api_release_sha,
-        items=items,
-        stored_item_count=len(snapshot.items),
-        displayed_item_count=len(items),
-        publicly_filtered_count=publicly_filtered_count,
-        unavailable_count=unavailable_count,
-        partial_item_count=partial_item_count,
-        generator_diagnostics=diagnostics,
-    )
+    return detail
 
 
-@router.post(
-    "/{feed_name}/previews/{request_id}/accept",
-    response_model=AcceptedFeedPreviewResponse,
-    response_model_exclude_none=True,
-)
-async def accept_preview(
+async def accept_preview_for_user(
     request: Request,
+    user_did: str,
     feed_name: str,
     request_id: str,
     body: AcceptFeedPreviewRequest,
-    user_doc_id: FirebaseUser,
 ) -> AcceptedFeedPreviewResponse:
     """Persist a preview's settings and stage its visible slate for one feed session."""
-
-    feed = FEEDS.get(feed_name)
-    if feed is None or not feed.public or not feed.controls:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown feed")
-
-    supplied = body.preferences.model_fields_set
-    if not supplied:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="At least one control is required",
-        )
-    if any(getattr(body.preferences, control) is None for control in supplied):
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Control values cannot be null",
-        )
-    unsupported = supplied.difference(feed.controls)
-    if unsupported:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Unsupported controls for {feed_name}: {', '.join(sorted(unsupported))}",
-        )
+    _validate_controls(feed_name, body.preferences, require_one=True)
 
     cache = getattr(request.app.state, "feed_cache", None)
     if cache is None:
         raise HTTPException(status_code=500, detail="Feed cache unavailable")
 
-    user_did = f"did:plc:{user_doc_id}"
     cache_doc = await cache.retrieve_document(request_id)
     if (
         cache_doc is None
         or cache_doc.mode not in {"preview", "accepted"}
+        or cache_doc.api_key_id is not None
         or cache_doc.user_did != user_did
         or cache_doc.feed_name != feed_name
         or cache_doc.generated_at is None
     ):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Feed preview not found")
 
-    patch = FeedPreferencesDocument.model_validate(body.preferences.model_dump(exclude_none=True))
+    patch = _generation_patch(body.preferences)
     cached_patch = (
         cache_doc.preference_patch.model_dump(exclude_none=True)
         if cache_doc.preference_patch is not None
@@ -575,39 +526,161 @@ async def accept_preview(
     )
 
 
-@router.get("/{request_id}", response_model=FeedDetailResponse)
-async def get_feed_detail(
-    request: Request,
-    request_id: str,
-    user_doc_id: FirebaseUser,
+async def get_feed_detail_for_user(
+    db: AsyncClient, user_did: str, request_id: str
 ) -> FeedDetailResponse:
-    """Return full feed-debug detail with hydrated post data for one feed load."""
-    db: AsyncClient = request.app.state.firestore
-
-    snapshot = await get_feed_snapshot(db, user_doc_id, request_id)
+    """Full feed-debug detail with hydrated post data for one feed load."""
+    snapshot = await get_feed_snapshot(db, user_did, request_id)
     if snapshot is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Feed snapshot not found",
         )
+    return await _hydrate_snapshot(db, snapshot, user_did)
 
-    hydrated = await hydrate_posts(db, snapshot.items)
-    items, publicly_filtered_count, unavailable_count, partial_item_count = _build_items(
-        snapshot, hydrated
+
+# ---------------------------------------------------------------------------
+# Endpoints
+# ---------------------------------------------------------------------------
+
+
+@router.get("", response_model=FeedListResponse)
+async def list_feeds(
+    request: Request,
+    user_doc_id: FirebaseUser,
+) -> FeedListResponse:
+    """Return recent feed snapshots within the cache window."""
+    return await list_feeds_for_user(request.app.state.firestore, f"did:plc:{user_doc_id}")
+
+
+# ---------------------------------------------------------------------------
+# GET/PATCH /api/feeds/preferences  (must precede /{request_id})
+# ---------------------------------------------------------------------------
+
+
+@router.post("/settings-visit", status_code=status.HTTP_204_NO_CONTENT)
+async def record_settings_visit(
+    request: Request,
+    user_doc_id: FirebaseUser,
+) -> None:
+    """Idempotently record the user's first authenticated Settings visit."""
+    db: AsyncClient = request.app.state.firestore
+    user_did = f"did:plc:{user_doc_id}"
+    if await mark_settings_visited(db, user_did):
+        await record_feed_settings_state(db, user_did)
+
+
+@router.get(
+    "/preferences",
+    response_model=PreferencesResponse,
+    response_model_exclude_none=True,
+)
+async def get_preferences(
+    request: Request,
+    user_doc_id: FirebaseUser,
+) -> PreferencesResponse:
+    """Return configured controls and values for every public feed."""
+    db: AsyncClient = request.app.state.firestore
+    return await get_preferences_for_user(db, f"did:plc:{user_doc_id}")
+
+
+@router.patch(
+    "/preferences/{feed_name}",
+    response_model=FeedPreferences,
+    response_model_exclude_none=True,
+)
+async def patch_preferences(
+    request: Request,
+    feed_name: str,
+    body: FeedPreferences,
+    user_doc_id: FirebaseUser,
+) -> FeedPreferences:
+    """Update one feed's controls using the shared save behavior and side effects."""
+    db: AsyncClient = request.app.state.firestore
+    return await patch_preferences_for_user(db, f"did:plc:{user_doc_id}", feed_name, body)
+
+
+@router.get(
+    "/presets",
+    response_model=PresetsResponse,
+    response_model_exclude_none=True,
+)
+async def get_presets(response: Response, user_doc_id: FirebaseUser) -> PresetsResponse:
+    """Return the current preset definitions for every public feed that has presets.
+
+    Definitions live in backend config and may be retuned at any time, so the
+    response is not cached.
+    """
+    response.headers["Cache-Control"] = "private, no-store"
+    return PresetsResponse(
+        feeds={
+            feed_name: [
+                FeedPresetView(
+                    key=key,
+                    preferences=FeedPreferences.model_validate(
+                        definition.model_dump(exclude_none=True)
+                    ),
+                )
+                for key, definition in feed_presets(feed_name)
+            ]
+            for feed_name, feed in FEEDS.items()
+            if feed.public and feed.controls and feed_presets(feed_name)
+        }
     )
 
-    return FeedDetailResponse(
-        request_id=request_id,
-        generated_at=snapshot.generated_at,
-        api_release_sha=snapshot.api_release_sha,
-        items=items,
-        stored_item_count=len(snapshot.items),
-        displayed_item_count=len(items),
-        publicly_filtered_count=publicly_filtered_count,
-        unavailable_count=unavailable_count,
-        partial_item_count=partial_item_count,
-        generator_diagnostics=[
-            GeneratorDiagnosticView(**diagnostic.model_dump())
-            for diagnostic in snapshot.generator_diagnostics
-        ],
+
+@router.post("/{feed_name}/preview", response_model=FeedPreviewResponse)
+async def create_feed_preview(
+    request: Request,
+    feed_name: str,
+    body: FeedPreferences,
+    user_doc_id: FirebaseUser,
+) -> FeedPreviewResponse:
+    """Generate a hypothetical feed from unsaved settings and cache it briefly."""
+    return await create_preview_for_user(request, f"did:plc:{user_doc_id}", feed_name, body)
+
+
+@router.get("/previews/{request_id}", response_model=FeedDetailResponse)
+async def get_feed_preview(
+    request: Request,
+    response: Response,
+    request_id: str,
+    user_doc_id: FirebaseUser,
+) -> FeedDetailResponse:
+    """Hydrate an owned, unexpired settings-preview cache entry."""
+    detail = await get_preview_for_user(request, f"did:plc:{user_doc_id}", request_id)
+    response.headers["Cache-Control"] = "private, no-store"
+    return detail
+
+
+@router.post(
+    "/{feed_name}/previews/{request_id}/accept",
+    response_model=AcceptedFeedPreviewResponse,
+    response_model_exclude_none=True,
+)
+async def accept_preview(
+    request: Request,
+    feed_name: str,
+    request_id: str,
+    body: AcceptFeedPreviewRequest,
+    user_doc_id: FirebaseUser,
+) -> AcceptedFeedPreviewResponse:
+    """Persist a preview's settings and stage its visible slate for one feed session."""
+    return await accept_preview_for_user(
+        request, f"did:plc:{user_doc_id}", feed_name, request_id, body
     )
+
+
+@router.get("/{request_id}", response_model=FeedDetailResponse)
+async def get_feed_detail(
+    request: Request,
+    response: Response,
+    request_id: str,
+    user_doc_id: FirebaseUser,
+) -> FeedDetailResponse:
+    """Return full feed-debug detail with hydrated post data for one feed load."""
+    detail = await get_feed_detail_for_user(
+        request.app.state.firestore, f"did:plc:{user_doc_id}", request_id
+    )
+    response.headers["Cache-Control"] = "private, no-store"
+    return detail
