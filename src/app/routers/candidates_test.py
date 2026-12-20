@@ -8,9 +8,10 @@ from fastapi import HTTPException, status
 from fastapi.testclient import TestClient
 
 from ..lib.embeddings import MINILM_L12_EMBEDDING_FIELD, MINILM_L12_EMBEDDING_KEY
+from ..lib.inference import UserEmbeddingResult
+from ..lib.user_history_cache import UserHistory, UserHistoryItem
 from ..main import app
 from ..security import verify_api_key
-
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -25,21 +26,34 @@ def stub_inference():
     branch (and so returns a single, distinct candidate), which is what the
     routing cases below need; stubbing inference keeps them off the network.
     """
+    # Use actual-only retrieval with a known model pair. Router tests should not
+    # depend on a prior loaded by another test or the local development environment.
     with (
         patch(
             "app.lib.candidates.two_tower.get_inference_settings",
             return_value=("https://inference", "api-key"),
         ),
         patch(
-            "app.lib.candidates.two_tower.get_cached_post_tower_uuid",
+            "app.lib.candidates.two_tower.fetch_user_history_features",
             new_callable=AsyncMock,
-            return_value="post-tower-uuid",
+            return_value=UserHistory(items=[
+                UserHistoryItem(
+                    at_uri="at://liked/1", liked_at="2026-01-01T00:00:00Z", embedding=[1.0]
+                ),
+            ], raw_like_count=1),
         ),
         patch(
-            "app.lib.candidates.two_tower.compute_user_embedding",
+            "app.lib.candidates.two_tower.predict_user_embedding",
             new_callable=AsyncMock,
-            return_value=[0.1, 0.2],
+            return_value=UserEmbeddingResult(
+                history_like_count=1,
+                history_embedding_count=1,
+                embedding=[0.1, 0.2],
+                user_model_uuid="1" * 32,
+                post_model_uuid="2" * 32,
+            ),
         ),
+        patch("app.lib.candidates.two_tower.get_average_user_embedding", return_value=None),
     ):
         yield
 
@@ -270,7 +284,8 @@ def test_generate_dedup_keeps_first():
     assert len(at_uris) == len(set(at_uris))
 
 
-def test_infill_tops_up_when_primary_returns_few():
+@patch("app.lib.metrics._metric_collector")
+def test_infill_tops_up_when_primary_returns_few(collector):
     """Infill generator fills remaining slots when primaries fall short."""
     client = TestClient(app, headers=HEADERS)
     # two_tower fake returns only 1 result; requesting 5 with infill
@@ -291,6 +306,13 @@ def test_infill_tops_up_when_primary_returns_few():
     assert "popularity" in gen_names
     # Should have de-duplicated mix, capped at num_candidates
     assert len(data["candidates"]) <= 5
+
+    metric_calls = [
+        call for call in collector.record.call_args_list
+        if call.args[0].startswith("candidates.generate.")
+    ]
+    assert {call.kwargs["generator_name"] for call in metric_calls} == {"two_tower", "popularity"}
+    assert all(call.kwargs["feed_name"] == "candidates_api" for call in metric_calls)
 
 
 def test_infill_not_called_when_enough_results():
@@ -447,3 +469,68 @@ def test_generate_default_num_candidates():
         },
     )
     assert resp.status_code == 200
+
+
+def test_generate_complete_detail_returns_perspective_scores():
+    client = TestClient(app, headers=HEADERS)
+    scores = {"at://popular/1": {"toxicity": 0.1, "reasoning_experimental": 0.7}}
+    with patch(
+        "app.lib.candidates.generate.fetch_post_perspective_scores",
+        AsyncMock(return_value=scores),
+    ):
+        resp = client.post(
+            "/candidates/generate",
+            json={
+                "generators": [{"name": "popularity"}],
+                "user_did": "did:plc:user1",
+                "num_candidates": 2,
+                "detail": "complete",
+            },
+        )
+    assert resp.status_code == 200
+    by_uri = {c["at_uri"]: c for c in resp.json()["candidates"]}
+    assert by_uri["at://popular/1"]["perspective_scores"] == scores["at://popular/1"]
+    assert by_uri["at://popular/2"]["perspective_scores"] is None
+
+
+def test_generate_essential_detail_omits_perspective_scores():
+    client = TestClient(app, headers=HEADERS)
+    fetch = AsyncMock(return_value={})
+    with patch("app.lib.candidates.generate.fetch_post_perspective_scores", fetch):
+        resp = client.post(
+            "/candidates/generate",
+            json={"generators": [{"name": "popularity"}], "user_did": "did:plc:user1"},
+        )
+    assert resp.status_code == 200
+    fetch.assert_not_called()
+    assert all(c["perspective_scores"] is None for c in resp.json()["candidates"])
+
+
+def test_generate_complete_detail_fetch_failure_returns_502():
+    client = TestClient(app, headers=HEADERS)
+    with patch(
+        "app.lib.candidates.generate.fetch_post_perspective_scores",
+        AsyncMock(side_effect=RuntimeError("es down")),
+    ):
+        resp = client.post(
+            "/candidates/generate",
+            json={
+                "generators": [{"name": "popularity"}],
+                "user_did": "did:plc:user1",
+                "detail": "complete",
+            },
+        )
+    assert resp.status_code == 502
+
+
+def test_generate_rejects_unknown_detail_level():
+    client = TestClient(app, headers=HEADERS)
+    resp = client.post(
+        "/candidates/generate",
+        json={
+            "generators": [{"name": "popularity"}],
+            "user_did": "did:plc:user1",
+            "detail": "everything",
+        },
+    )
+    assert resp.status_code == 422

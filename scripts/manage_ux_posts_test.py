@@ -10,25 +10,44 @@ import pytest
 from app import ux_posts
 
 
-def _record(uri: str, text: str, links: tuple[str, ...] = (), created: str | None = None) -> dict:
+def _record(
+    uri: str,
+    text: str,
+    links: tuple[str, ...] = (),
+    created: str | None = None,
+    video_cid: str | None = None,
+) -> dict:
     """Build a listRecords-shaped post record with link facets."""
     facets = [
         {"index": {"byteStart": 0, "byteEnd": 1}, "features": [{"uri": link}]} for link in links
     ]
+    value = {
+        "text": text,
+        "facets": facets,
+        "createdAt": created or datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+    }
+    if video_cid:
+        value["embed"] = {
+            "$type": "app.bsky.embed.video",
+            "video": {
+                "$type": "blob",
+                "ref": {"$link": video_cid},
+                "mimeType": "video/mp4",
+                "size": 123,
+            },
+        }
     return {
         "uri": uri,
-        "value": {
-            "text": text,
-            "facets": facets,
-            "createdAt": created or datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        },
+        "value": value,
     }
 
 
 def _record_for(name: str, uri: str, created: str | None = None) -> dict:
     """Build a record that exactly matches a managed post's content."""
-    text, links = managed_posts.content_signature(ux_posts.read_content(name))
-    return _record(uri, text, links, created)
+    text, links, video_cid = manage_ux_posts.managed_content_signature(
+        name, ux_posts.read_content(name)
+    )
+    return _record(uri, text, links, created, video_cid)
 
 
 @pytest.fixture
@@ -48,18 +67,22 @@ class TestContent:
     EXPECTED_PINS = {
         "pin-your-feed.md": (
             "your-feed",
-            "Click SETTINGS to personalize your MySky feed.\n\n"
-            "A feed you control, designed for constructive conversation.",
+            "You're missing out on most of what MySky can do for you! Log in to your "
+            "Settings to customize your algorithm.",
+        ),
+        "pin-your-feed-returning.md": (
+            "your-feed",
+            "Click Settings to customize your MySky feed.",
         ),
         "pin-best-of-friends.md": (
             "best-of-friends",
-            "Click SETTINGS to personalize your feed.\n\n"
+            "Click Settings to personalize your feed.\n\n"
             "The best posts from your mutuals and people you follow. "
             "Part of the GreenEarth Family.",
         ),
         "pin-random.md": (
             "random",
-            "Click SETTINGS to personalize your feed.\n\n"
+            "Click Settings to personalize your feed.\n\n"
             "A random slice of the ATProto universe. Still applies your moderation "
             "settings. Part of the GreenEarth Family.",
         ),
@@ -71,10 +94,43 @@ class TestContent:
             assert text == expected
             assert links == (f"https://app.greenearth.social/#/settings/{feed_name}",)
 
+    def test_explore_post_renders_the_expected_text_without_a_link(self):
+        text, links = managed_posts.content_signature(
+            ux_posts.read_content(ux_posts.PIN_YOUR_FEED_EXPLORE)
+        )
+        assert text == (
+            "The posts below are personalized for you by MySky.\n"
+            "Don't like them? That's fine, you can change the settings!\n"
+            "Own your algorithm!\n\n"
+            "To try it, click the 📌 just above this post."
+        )
+        assert links == ()
+
+    def test_favorite_video_post_renders_the_expected_text_with_its_video(self):
+        text, links = managed_posts.content_signature(
+            ux_posts.read_content(ux_posts.FAVORITE_YOUR_FEED)
+        )
+        assert text == (
+            "📌 Want MySky every time you open Bluesky?\n\n"
+            "Watch how to pin it and make it your default feed."
+        )
+        assert links == ()
+        assert ux_posts.video_path(ux_posts.FAVORITE_YOUR_FEED) == (
+            ux_posts.CONTENT_DIR / "favorite-your-feed.mp4"
+        )
+
     def test_every_post_is_within_the_length_limit(self):
         for name in ux_posts.MANAGED_POSTS:
             text, _ = managed_posts.content_signature(ux_posts.read_content(name))
             assert len(text) <= ux_posts.MAX_POST_GRAPHEMES, name
+
+    def test_stage_settings_copy_has_no_public_links(self, monkeypatch):
+        monkeypatch.setenv(ux_posts.PUBLISHER_DID_ENV_VAR, "did:plc:stage")
+
+        for name, (_feed_name, expected) in self.EXPECTED_PINS.items():
+            text, links = managed_posts.content_signature(ux_posts.read_content(name))
+            assert text == expected
+            assert links == ()
 
     def test_check_passes_on_the_real_content(self):
         assert manage_ux_posts.check_content() == []
@@ -114,6 +170,11 @@ class TestContent:
 
 
 class TestMatching:
+    def test_blob_cid_matches_the_known_empty_raw_blob_cid(self):
+        assert managed_posts.blob_cid(b"") == (
+            "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"
+        )
+
     def test_exact_content_match_is_reused(self):
         """The whole point: unchanged content must not republish."""
         records = [_record_for(ux_posts.PIN_RANDOM, "at://existing")]
@@ -134,6 +195,20 @@ class TestMatching:
         _resolved, missing = manage_ux_posts.match_content(records)
         assert ux_posts.PIN_RANDOM in missing
 
+    def test_video_post_requires_the_registered_video(self):
+        content = ux_posts.read_content(ux_posts.PIN_YOUR_FEED)
+        text, links = managed_posts.content_signature(content)
+        records = [_record("at://text-only", text, links)]
+        _resolved, missing = manage_ux_posts.match_content(records)
+        assert ux_posts.PIN_YOUR_FEED in missing
+
+    def test_video_post_requires_the_exact_video_blob(self):
+        content = ux_posts.read_content(ux_posts.PIN_YOUR_FEED)
+        text, links = managed_posts.content_signature(content)
+        records = [_record("at://wrong-video", text, links, video_cid="bafkwrong")]
+        _resolved, missing = manage_ux_posts.match_content(records)
+        assert ux_posts.PIN_YOUR_FEED in missing
+
     def test_later_duplicate_wins(self):
         records = [
             _record_for(ux_posts.PIN_RANDOM, "at://older"),
@@ -153,6 +228,14 @@ class TestManifest:
         assert list(payload["posts"]) == ["a.md", "b.md"]
         assert payload["publisher"] == ux_posts.PUBLISHER_DID
         assert payload["schema_version"] == ux_posts.MANIFEST_SCHEMA_VERSION
+
+    def test_manifest_records_the_selected_stage_publisher(self, manifest_path, monkeypatch):
+        monkeypatch.setenv(ux_posts.PUBLISHER_DID_ENV_VAR, "did:plc:stage")
+
+        manage_ux_posts.write_manifest({"a.md": "at://a"})
+
+        payload = json.loads(manifest_path.read_text())
+        assert payload["publisher"] == "did:plc:stage"
 
     def test_manifest_round_trips_into_the_registry(self, manifest_path, monkeypatch):
         """Ties the deploy-time producer to the runtime consumer."""
@@ -179,6 +262,7 @@ class TestSync:
 
         with (
             patch.object(manage_ux_posts, "fetch_repo_posts", return_value=existing),
+            patch.object(manage_ux_posts, "misgated_posts", return_value=[]),
             patch.object(managed_posts, "login", return_value=client),
         ):
             assert manage_ux_posts.cmd_sync(self._args()) == 0
@@ -193,11 +277,38 @@ class TestSync:
         client = MagicMock()
         with (
             patch.object(manage_ux_posts, "fetch_repo_posts", return_value=existing),
+            patch.object(manage_ux_posts, "misgated_posts", return_value=[]),
             patch.object(managed_posts, "login", return_value=client),
         ):
             assert manage_ux_posts.cmd_sync(self._args()) == 0
         client.send_post.assert_not_called()
+        client.send_video.assert_not_called()
         assert len(json.loads(manifest_path.read_text())["posts"]) == len(ux_posts.MANAGED_POSTS)
+
+    def test_sync_publishes_a_missing_native_video_post(self, manifest_path):
+        video_name = ux_posts.PIN_YOUR_FEED_EXPLORE
+        existing = [
+            _record_for(name, f"at://{name}")
+            for name in ux_posts.MANAGED_POSTS
+            if name != video_name
+        ]
+        client = MagicMock()
+        client.send_video.return_value = SimpleNamespace(uri="at://fresh-video")
+
+        with (
+            patch.object(manage_ux_posts, "fetch_repo_posts", return_value=existing),
+            patch.object(manage_ux_posts, "misgated_posts", return_value=[]),
+            patch.object(managed_posts, "login", return_value=client),
+        ):
+            assert manage_ux_posts.cmd_sync(self._args()) == 0
+
+        client.send_post.assert_not_called()
+        client.send_video.assert_called_once()
+        args, kwargs = client.send_video.call_args
+        assert len(args[1]) == ux_posts.video_path(video_name).stat().st_size
+        assert kwargs["video_alt"] == ux_posts.VIDEO_POSTS[video_name].alt
+        posts = json.loads(manifest_path.read_text())["posts"]
+        assert posts[video_name] == "at://fresh-video"
 
     def test_dry_run_publishes_nothing(self, manifest_path):
         client = MagicMock()
@@ -216,6 +327,18 @@ class TestSync:
         with patch.object(manage_ux_posts, "fetch_repo_posts") as fetch:
             assert manage_ux_posts.cmd_sync(self._args()) == 1
         fetch.assert_not_called()
+
+
+class TestLogin:
+    def test_client_allows_slow_video_uploads(self):
+        """A large video blob must not trip httpx's 5-second default on a slow uplink."""
+        with patch.object(managed_posts.Client, "login") as login:
+            client = managed_posts.login("did:plc:publisher", "app-password")
+
+        login.assert_called_once_with("did:plc:publisher", "app-password")
+        timeout = client.request._client.timeout
+        assert timeout.write is not None and timeout.write >= managed_posts.UPLOAD_TIMEOUT_SECONDS
+        assert timeout.read is not None and timeout.read >= managed_posts.UPLOAD_TIMEOUT_SECONDS
 
 
 class TestResolve:
@@ -363,8 +486,9 @@ class TestGates:
 
     def test_sync_gates_a_newly_published_post(self, manifest_path):
         client = MagicMock()
-        client.send_post.return_value = SimpleNamespace(
-            uri="at://did:plc:x/app.bsky.feed.post/new"
+        client.send_post.return_value = SimpleNamespace(uri="at://did:plc:x/app.bsky.feed.post/new")
+        client.send_video.return_value = SimpleNamespace(
+            uri="at://did:plc:x/app.bsky.feed.post/new-video"
         )
         with (
             patch.object(manage_ux_posts, "fetch_repo_posts", return_value=[]),

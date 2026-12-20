@@ -120,6 +120,7 @@ them after any capacity change (instance sizing, ES cluster shape, pool caps).
 
 | Row / chart | Threshold | Source measurement |
 |---|---|---|
+| 0 — `feed.request` p50/p95/p99, getFeedSkeleton and slate API | **350 ms** | The mysky share of BridgEU's 500 ms p95 (api#601): 150 ms is reserved for the EU–US round trip and BridgEU's own work. 350 is an exact bucket edge of `FEED_REQUEST_MS_BOUNDARIES`. |
 | 1 — `feed.render` p50/p95 by traffic | **2500 ms** | Healthy steady-state probe p95 is 1.6–2.2 s; a saturated instance pins at the 10 s client ceiling. 2,500 ms sits just above healthy and well below broken. |
 | 1 — Failure, degradation and 5xx rate | **1%** | Expressed as a share of renders rather than a count per minute, so the goal is comparable between a quiet night and a load test. |
 | 3 — `eventloop.lag_ms` p95 per instance | **100 ms** | A healthy asyncio loop lags <10 ms; a saturated instance lags into the seconds. 100 ms is an order of magnitude above healthy and an order below saturated. |
@@ -146,15 +147,19 @@ Cloud Monitoring enforces these; each one fails silently or at deploy time:
 
 ## Chart inventory
 
-Six rows, 20 charts, one section header per row.
+Eight rows, 26 charts, one section header per row.
 
 p50 is charted alongside p95 only where the shape of the distribution is the
-question — feed render latency and Perspective scoring. Everywhere else the
+question — the BridgEU latency target (with p99 as well), feed render latency
+and Perspective scoring. Everywhere else the
 tail is the signal (a saturation threshold, a pool cap, a slow generator) and
 a median line would only add series to read past.
 
 | Row | Chart | Series | Query |
 |---|---|---|---|
+| 0 | Feed request latency: getFeedSkeleton | 4 | PromQL |
+| 0 | Feed request latency: slate API (BridgEU) | 4 | PromQL |
+| 0 | Feed requests per minute by endpoint and shape | 1 | PromQL |
 | 1 | Feed renders per minute by traffic class | 2 | PromQL |
 | 1 | Feed render latency by traffic class | 2 | PromQL |
 | 1 | Failure, degradation and 5xx rate (% of renders) | 3 | PromQL |
@@ -175,6 +180,60 @@ a median line would only add series to read past.
 | 6 | Ingest freshness by source | 1 | builder |
 | 6 | Ingest bulk-index latency by index | 5 | builder |
 | 6 | Cluster health: JVM GC, circuit breakers and disk latency | 3 | mixed |
+| 7 | Firestore operation latency by op (p50 / p95) | 2 | PromQL |
+| 7 | PostHog flag call and inference HTTP latency (p50 / p95) | 4 | PromQL |
+| 7 | Age of the user's previous render at a first-page load | 3 | PromQL |
+
+Row 0 reads `feed.request.duration_ms`, not `feed.render.duration_ms`. It is
+recorded by the request middleware from the moment the handler finishes
+authenticating the caller to the start of the response, so it also covers the
+user lookup, PostHog flag evaluation and response serialization that sit
+outside the render timer. It carries the request-shape labels the feed
+endpoints set: `page` (`first` | `cursor` | `check`, the last being AppView's
+one-item reachability check), `surface` on getFeedSkeleton (`feed` | `explore`)
+and `status` (`2xx` | `4xx` | `5xx`). Its buckets are 10 ms wide from 50 to
+600 ms, so a 10–20 ms shift in p50 or p95 shows. Row 0 uses longer windows
+than the 5-minute ones below, because its population is small: about 73% of
+getFeedSkeleton calls are Explore prefetches, leaving roughly 170 first-page
+feed loads an hour in prod. p50 and p95 use 1-hour windows; p99 uses a 1-day
+window, since a 1-hour p99 rests on one or two requests.
+
+Row 7 breaks down an established user's first page (real traffic,
+`surface=feed`, `page=first`) for issue #602. `firestore.op.duration_ms` is
+labelled by `op`: `get_user`, `seen_posts_get`, `discarded_posts_get`,
+`accepted_slate_claim`, `feed_cache_get`, `feed_cache_set`,
+`feed_cache_append`, `feed_activity_get`, `snapshot_merge`, `snapshot_prune`,
+`follows_cache_get` and `popularity_cache_get`. Slate API requests
+(`endpoint=slate_generate`, `surface=slate`) add `slate_preview_claim` and
+`slate_last_load_get`.
+`auth.jwt.duration_ms{outcome}` is the AT Protocol JWT check, including any
+DID-document fetch; it runs before the feed's request timing starts, so
+`feed.request.duration_ms` does not include it. `auth.api_key.duration_ms`
+is the same for API keys (`outcome=cached|fetched|rejected`).
+`es.client.retry_count{op,error}` counts attempts the ES transport retried
+(e.g. `error=ConnectionError` for a reset keep-alive connection). A retried
+attempt that then succeeds never reaches `es.query.error_count`, so this is
+the only place it shows.
+`candidates.popularity.direct_query_count{reason}` (not charted) counts renders
+that ran the popularity query inline instead of using the shared pool;
+`es.query` with `op=popularity` cannot show that, because it also counts the
+pool's background refreshes. `posthog.flags.duration_ms`
+is the per-request feature-flag evaluation. `inference.http.duration_ms` is
+the api's wall time for one inference call by `model` (`ranker` |
+`user_tower`); its gap to `inference.predict.duration_ms` is transport and
+serialization. `feed.ready_slate.shadow_age_seconds` is how long ago this
+user's previous render of the feed was (`basis=renders`), or the newer of
+that and their last AppView check (`basis=renders_or_checks`). The share of
+loads under a threshold is the hit rate a ready slate with that freshness
+limit would get (api#633). Loads with no earlier render are counted in
+`feed.ready_slate.shadow_no_prior_count` instead. Its buckets have exact
+edges at 5, 10, 20, 30 and 60 minutes and at 2 hours, so read the hit rate
+for one of those thresholds from the bucket counts:
+
+```promql
+sum by (basis)(rate({__name__="custom.googleapis.com/greenearth-api/feed.ready_slate.shadow_age_seconds_bucket", namespace="prod", le="1800"}[1d]))
+/ sum by (basis)(rate({__name__="custom.googleapis.com/greenearth-api/feed.ready_slate.shadow_age_seconds_count", namespace="prod"}[1d]))
+```
 
 Row 2's ranking gap chart pairs series across repos by `model_name`: api's
 `rank.model.duration_ms` value `heavy_ranker` corresponds to inference-service's

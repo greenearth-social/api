@@ -152,6 +152,8 @@ def seeded_db(interactions=2):
     db.docs[("users", KEY, "seen_posts", "2026-01-01")] = {"x": 1}
     db.docs[("users", KEY, "feed_snapshots", "s1")] = {"x": 1}
     db.docs[("followed_users_cache", KEY)] = {"x": 1}
+    db.docs[("feedback", "a")] = {"uid": DID}
+    db.docs[("feedback", "b")] = {"uid": OTHER}
     db.docs[("feed_cache", "c1")] = {"user_did": DID}
     db.docs[("feed_cache", "c2")] = {"user_did": OTHER}
     db.docs[(USER_HISTORY_CACHE_COLLECTION, _user_history_cache_key(DID))] = {"x": 1}
@@ -182,6 +184,8 @@ def test_execute_deletes_only_the_target_users_data():
     assert asyncio.run(run(args(execute=True), db, auth)) == 0
     assert not [p for p in db.docs if p[:2] == ("users", KEY)]
     assert ("followed_users_cache", KEY) not in db.docs
+    assert ("feedback", "a") not in db.docs
+    assert ("feedback", "b") in db.docs
     assert ("feed_cache", "c1") not in db.docs
     assert not [p for p in db.docs if p[0] == "interactions" and db.docs[p]["user_did"] == DID]
     assert (USER_HISTORY_CACHE_COLLECTION, _user_history_cache_key(DID)) not in db.docs
@@ -204,7 +208,7 @@ def test_execute_is_idempotent(capsys):
 def test_large_interaction_sets_are_deleted_in_batches_of_500():
     db, auth = seeded_db(interactions=1203), FakeAuth()
     asyncio.run(run(args(execute=True), db, auth))
-    assert db.commits == [500, 500, 203, 1]
+    assert db.commits == [500, 500, 203, 1, 1]
     assert not [p for p in db.docs if p[0] == "interactions" and db.docs[p]["user_did"] == DID]
 
 

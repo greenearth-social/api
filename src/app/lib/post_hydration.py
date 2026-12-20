@@ -24,7 +24,7 @@ BSKY_GET_POSTS_URL = "https://public.api.bsky.app/xrpc/app.bsky.feed.getPosts"
 BSKY_BATCH_LIMIT = 25
 HYDRATION_CACHE_TTL_HOURS = 1
 HYDRATED_POSTS_COLLECTION = "hydrated_posts"
-HYDRATION_CACHE_VERSION = 2
+HYDRATION_CACHE_VERSION = 3
 
 _GET_POSTS_TIMEOUT = httpx.Timeout(5.0, connect=1.0, read=5.0, write=2.0, pool=1.0)
 
@@ -105,6 +105,7 @@ def _parse_bsky_post(post: dict) -> tuple[str, dict]:
 
     image_urls: list[str] = []
     video_url: str | None = None
+    video_thumbnail_url: str | None = None
     link_card_url: str | None = None
     link_card_title: str | None = None
     link_card_description: str | None = None
@@ -129,6 +130,7 @@ def _parse_bsky_post(post: dict) -> tuple[str, dict]:
         labels.append("link")
     elif "Playlist" in embed_type or "video" in embed_type.lower():
         video_url = embed.get("playlist")
+        video_thumbnail_url = embed.get("thumbnail")
         labels.append("video")
 
     engagement = {
@@ -153,6 +155,7 @@ def _parse_bsky_post(post: dict) -> tuple[str, dict]:
         "media": {
             "image_urls": image_urls,
             "video_url": video_url,
+            "video_thumbnail_url": video_thumbnail_url,
             "link_card_url": link_card_url,
             "link_card_title": link_card_title,
             "link_card_description": link_card_description,
@@ -171,6 +174,7 @@ def _empty_hydration() -> dict:
         "media": {
             "image_urls": [],
             "video_url": None,
+            "video_thumbnail_url": None,
             "link_card_url": None,
             "link_card_title": None,
             "link_card_description": None,

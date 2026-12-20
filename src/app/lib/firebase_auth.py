@@ -27,6 +27,7 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from .firestore import user_doc_id
+from .did import is_valid_did
 
 logger = logging.getLogger(__name__)
 
@@ -72,7 +73,7 @@ def uid_from_credentials(authorization: HTTPAuthorizationCredentials | None) -> 
         )
 
     uid: str = decoded.get("uid", "")
-    if not uid or not uid.startswith("did:plc:"):
+    if not is_valid_did(uid) or not uid.startswith(("did:plc:", "did:web:")):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token missing valid DID",
@@ -98,7 +99,10 @@ async def verify_firebase_auth(
         When the header is missing, the token is invalid/expired, or the
         token's ``uid`` does not start with ``did:plc:``.
     """
-    return user_doc_id(uid_from_credentials(authorization))
+    uid = uid_from_credentials(authorization)
+    if not uid.startswith("did:plc:"):
+        raise HTTPException(status_code=401, detail="Token missing valid DID")
+    return user_doc_id(uid)
 
 
 async def verify_firebase_uid(

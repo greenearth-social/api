@@ -1,50 +1,46 @@
 """LLM query vector candidate generator.
 
-Reads a precomputed query vector from Firestore (written by the prompt
-ingestion service) and runs a kNN search in Elasticsearch using the
-MiniLM-L12 embedding field.
+Reads the user's active fitted query vector from Firestore and runs a kNN
+search over the quality corpus using the MiniLM-L12 embedding field.
 """
 
-import logging
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
 
 from ...models import MaxAgeHours
+from ..elasticsearch import POSTS_QUALITY_KNN_INDEX
 from ..embeddings import MINILM_L12_EMBEDDING_FIELD
-from ..firestore import get_latest_llm_query_vector
 from .base import CandidateGenerator, CandidateResult
 from .es_candidates import knn_search_posts
 
-logger = logging.getLogger(__name__)
+if TYPE_CHECKING:
+    from google.cloud.firestore import AsyncClient  # type: ignore[import-untyped]
 
-# ---------------------------------------------------------------------------
-# Db singleton — injected by main.py at startup, same pattern as
-# popularity_cache.py's set_popularity_cache / get_popularity_cache.
-# ---------------------------------------------------------------------------
-# TODO: register this generator in candidates/__init__.py and wire
-# set_llm_query_vector_db(app.state.firestore) in main.py's lifespan handler.
-
-_db = None
+# Candidate generators are constructed at import time and ``generate`` only
+# receives the Elasticsearch client, so the Firestore client is reached the
+# same way the popularity and followed-users caches are: a process-level
+# handle installed during app startup. An unset client is a configuration
+# failure, distinct from a user who has not fitted a query vector.
+_db: AsyncClient | None = None
 
 
-def set_llm_query_vector_db(db) -> None:
+def set_llm_query_vector_db(db: AsyncClient | None) -> None:
     global _db
     _db = db
 
 
-def get_llm_query_vector_db():
+def get_llm_query_vector_db() -> AsyncClient | None:
     return _db
 
-
-# ---------------------------------------------------------------------------
-# Generator
-# ---------------------------------------------------------------------------
 
 class LlmQueryVectorCandidateGenerator(CandidateGenerator):
     """Candidate generator driven by a user's LLM-generated query vector.
 
-    Reads the most recently updated query vector from Firestore and searches
-    Elasticsearch using the MiniLM-L12 embedding field.  If no vector is
-    found the generator returns an empty result so the pipeline can fall back
-    to other sources.
+    Reads the active query vector from Firestore and searches
+    Elasticsearch using the MiniLM-L12 embedding field. Users without an
+    active prompt are skipped so the pipeline can fall back to other sources.
+    Missing configuration or a missing referenced vector raises an error.
     """
 
     @property
@@ -62,15 +58,14 @@ class LlmQueryVectorCandidateGenerator(CandidateGenerator):
     ) -> CandidateResult:
         db = get_llm_query_vector_db()
         if db is None:
-            logger.warning("llm_query_vector generator called before db was configured")
-            return CandidateResult(
-                generator_name=self.name,
-                candidates=[],
-                status="not_run",
-                reason="db_not_configured",
-            )
+            raise RuntimeError("llm_query_vector Firestore client is not configured")
 
-        latest = await get_latest_llm_query_vector(db, user_did)
+        # Imported here (not at module top) to avoid an import cycle:
+        # documents -> candidates.base -> candidates -> llm_query_vector
+        # -> lib.llm_prompt_state -> lib.firestore -> documents.
+        from ..llm_prompt_state import get_current_llm_query_vector
+
+        latest = await get_current_llm_query_vector(db, user_did, raise_on_missing_active=True)
         if latest is None:
             return CandidateResult(
                 generator_name=self.name,
@@ -88,6 +83,11 @@ class LlmQueryVectorCandidateGenerator(CandidateGenerator):
             video_only=video_only,
             exclude_uris=exclude_uris,
             max_age_hours=max_age_hours,
+            index=POSTS_QUALITY_KNN_INDEX,
         )
 
-        return CandidateResult(generator_name=self.name, candidates=candidates)
+        reason = None
+        if not candidates:
+            reason = "no_posts_match_query_vector"
+
+        return CandidateResult(generator_name=self.name, candidates=candidates, reason=reason)

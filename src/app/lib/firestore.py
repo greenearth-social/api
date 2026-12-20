@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import logging
 import os
-from datetime import UTC, datetime, timedelta
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+from typing import Literal
 
 from google.cloud.firestore import (  # type: ignore[import-untyped]
     ArrayUnion,
@@ -31,10 +33,13 @@ from ..documents import (
     InteractionDocument,
     LlmQueryVectorDocument,
     RedirectDocument,
+    StoredSlateDocument,
     UserDocument,
 )
+from ..feed_presets import reported_preset
 from .feed_cache import FEED_CACHE_COLLECTION
 from .feed_preferences import preference_source, resolve_feed_preferences
+from .telemetry import firestore_op
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +54,7 @@ ACCEPTED_FEED_SLATES_COLLECTION = "accepted_feed_slates"
 MAX_FEED_SNAPSHOT_ITEMS = 500
 MAX_FEED_SNAPSHOT_DOCUMENTS = 100
 FIRESTORE_WRITE_BATCH_LIMIT = 500
+POST_SEEN_WINDOW_DAYS = 7
 
 # Suffix appended to a daily-bucket document ID (``YYYY-MM-DD``) for load-test
 # traffic. Test buckets live in the same subcollection as real ones so the
@@ -233,6 +239,213 @@ async def set_user_debug_flag(db: AsyncClient, user_did: str, enabled: bool) -> 
     await ref.update({"debug_feeds": enabled, "updated_at": datetime.now(UTC)})
 
 
+def _parse_post_seen_days(values: object) -> set[date]:
+    """Return valid ISO calendar dates from a legacy/untrusted Firestore value."""
+    if not isinstance(values, list):
+        return set()
+    parsed: set[date] = set()
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        try:
+            parsed.add(datetime.strptime(value, "%Y-%m-%d").date())
+        except ValueError:
+            continue
+    return parsed
+
+
+def _has_two_post_seen_days_within_window(days: set[date]) -> bool:
+    """Whether two distinct dates occur in one inclusive seven-day window."""
+    ordered = sorted(days)
+    return any(
+        (later - earlier).days <= POST_SEEN_WINDOW_DAYS - 1
+        for earlier, later in zip(ordered, ordered[1:], strict=False)
+    )
+
+
+def _post_seen_classification_update(
+    existing: dict | None,
+    observed_days: set[date],
+    *,
+    last_seen_at: datetime,
+) -> dict[str, object]:
+    """Build the PostSeen-derived user fields for live updates and historical backfills.
+
+    Monotonic, except for an account tombstoned as gone: PostSeen activity only
+    revives it (clearing ``account_gone_at`` and setting ``precompute_artifacts``
+    again) when it happened after the tombstone, so a historical backfill never
+    re-flags a dead account.
+    """
+    data = existing or {}
+    stored_days = _parse_post_seen_days(data.get("post_seen_days_utc"))
+    all_days = stored_days | observed_days
+    existing_last_seen = data.get("last_post_seen_at")
+    if isinstance(existing_last_seen, datetime):
+        if existing_last_seen.tzinfo is None:
+            existing_last_seen = existing_last_seen.replace(tzinfo=UTC)
+        existing_last_seen = existing_last_seen.astimezone(UTC)
+    effective_last_seen = max(
+        (timestamp for timestamp in (existing_last_seen, last_seen_at) if timestamp is not None),
+    )
+    latest_day = effective_last_seen.date()
+    cutoff = latest_day - timedelta(days=POST_SEEN_WINDOW_DAYS - 1)
+    recent_days = sorted(day for day in all_days if cutoff <= day <= latest_day)
+
+    gone_at = data.get("account_gone_at")
+    revived: dict[str, object] = {}
+    if isinstance(gone_at, datetime):
+        if gone_at.tzinfo is None:
+            gone_at = gone_at.replace(tzinfo=UTC)
+        if last_seen_at <= gone_at:
+            # Activity from before the account went away: record it, but leave
+            # the tombstone (and the cleared flag) in place.
+            observed_days = set()
+        else:
+            revived = {"account_gone_at": None}
+
+    return {
+        **revived,
+        "precompute_artifacts": bool(data.get("precompute_artifacts")) or bool(observed_days),
+        "presumed_pinned": bool(data.get("presumed_pinned"))
+        or _has_two_post_seen_days_within_window(all_days),
+        "post_seen_days_utc": [day.isoformat() for day in recent_days],
+        "last_post_seen_at": effective_last_seen,
+        "updated_at": datetime.now(UTC),
+    }
+
+
+async def record_user_post_seen(
+    db: AsyncClient,
+    user_did: str,
+    *,
+    seen_at: datetime | None = None,
+) -> bool:
+    """Record daily PostSeen activity and return whether the user just qualified as pinned."""
+    observed_at = seen_at or datetime.now(UTC)
+    if observed_at.tzinfo is None:
+        observed_at = observed_at.replace(tzinfo=UTC)
+    observed_at = observed_at.astimezone(UTC)
+    today = observed_at.date()
+    ref = db.collection(USERS_COLLECTION).document(user_doc_id(user_did))
+    transaction = db.transaction()
+
+    @async_transactional
+    async def _record(transaction) -> bool:
+        snapshot = await ref.get(transaction=transaction)
+        data = snapshot.to_dict() if snapshot.exists else None
+        existing = data or {}
+        if (
+            today in _parse_post_seen_days(existing.get("post_seen_days_utc"))
+            and bool(existing.get("precompute_artifacts"))
+        ):
+            return False
+        update = _post_seen_classification_update(existing, {today}, last_seen_at=observed_at)
+        transaction.set(
+            ref,
+            {
+                "user_did": user_did,
+                "created_by_load_test": False,
+                **update,
+            },
+            merge=True,
+        )
+        return not existing.get("presumed_pinned") and update["presumed_pinned"] is True
+
+    return await _record(transaction)
+
+
+async def backfill_user_post_seen(
+    db: AsyncClient,
+    user_did: str,
+    observed_days: set[date],
+    *,
+    last_seen_at: datetime,
+) -> None:
+    """Merge historical PostSeen dates without clobbering concurrent live activity."""
+    if not observed_days:
+        return
+    ref = db.collection(USERS_COLLECTION).document(user_doc_id(user_did))
+    transaction = db.transaction()
+
+    @async_transactional
+    async def _backfill(transaction) -> None:
+        snapshot = await ref.get(transaction=transaction)
+        data = snapshot.to_dict() if snapshot.exists else None
+        update = _post_seen_classification_update(
+            data,
+            observed_days,
+            last_seen_at=last_seen_at,
+        )
+        transaction.set(
+            ref,
+            {
+                "user_did": user_did,
+                "created_by_load_test": False,
+                **update,
+            },
+            merge=True,
+        )
+
+    await _backfill(transaction)
+
+
+async def tombstone_gone_account(db: AsyncClient, user_did: str) -> None:
+    """Stop all precompute work for an account that no longer exists on Bluesky.
+
+    Clears ``precompute_artifacts`` (the refresh job and jetstream follow
+    tracking both select on it) and stamps ``account_gone_at``, keeping the
+    user's settings for a reactivation.  The followed-users cache entry is
+    deleted: a reactivated account starts that cache over.
+    """
+    # Deferred: followed_users_cache imports this module.
+    from .followed_users_cache import FOLLOWED_USERS_CACHE_COLLECTION
+
+    now = datetime.now(UTC)
+    doc_id = user_doc_id(user_did)
+    batch = db.batch()
+    batch.set(
+        db.collection(USERS_COLLECTION).document(doc_id),
+        {"precompute_artifacts": False, "account_gone_at": now, "updated_at": now},
+        merge=True,
+    )
+    batch.delete(db.collection(FOLLOWED_USERS_CACHE_COLLECTION).document(doc_id))
+    await batch.commit()
+
+
+async def mark_settings_visited(
+    db: AsyncClient,
+    user_did: str,
+    *,
+    visited_at: datetime | None = None,
+) -> bool:
+    """Record the first authenticated Settings visit and return whether it was new."""
+    now = visited_at or datetime.now(UTC)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=UTC)
+    now = now.astimezone(UTC)
+    ref = db.collection(USERS_COLLECTION).document(user_doc_id(user_did))
+    transaction = db.transaction()
+
+    @async_transactional
+    async def _mark(transaction) -> bool:
+        snapshot = await ref.get(transaction=transaction)
+        data = snapshot.to_dict() if snapshot.exists else None
+        if data and data.get("settings_visited_at") is not None:
+            return False
+        values: dict[str, object] = {
+            "user_did": user_did,
+            "settings_visited_at": now,
+            "created_by_load_test": False,
+            "updated_at": now,
+        }
+        if not snapshot.exists:
+            values.update({"created_at": now, "last_seen_at": now})
+        transaction.set(ref, values, merge=True)
+        return True
+
+    return await _mark(transaction)
+
+
 async def set_user_social_radius(db: AsyncClient, user_did: str, social_radius: int) -> None:
     """Set the ``social_radius`` preference on a user document.
 
@@ -285,7 +498,16 @@ async def patch_user_feed_preferences(
     feed_name: str,
     patch: FeedPreferencesDocument,
 ) -> FeedPreferencesDocument:
-    """Atomically patch and materialize one feed without replacing siblings."""
+    """Atomically patch and materialize one feed without replacing siblings.
+
+    User and service saves both upsert a missing user and clear the load-test
+    deletion flag. These writes and preview invalidation also happen when the
+    supplied values already match the stored preferences.
+
+    The preset key is stored as sent; a patch without one clears a stored key.
+    The returned document carries the preset only while the saved controls
+    still match its current definition.
+    """
     ref = db.collection(USERS_COLLECTION).document(user_doc_id(user_did))
     accepted_ref = ref.collection(ACCEPTED_FEED_SLATES_COLLECTION).document(feed_name)
     transaction = db.transaction()
@@ -295,16 +517,23 @@ async def patch_user_feed_preferences(
         snapshot = await ref.get(transaction=transaction)
         data = snapshot.to_dict() if snapshot.exists else None
         user = UserDocument.model_validate(data) if data is not None else None
+        source = preference_source(feed_name)
         resolved = resolve_feed_preferences(user, feed_name)
         values = resolved.model_dump(exclude_none=True)
         values.update(patch.model_dump(exclude_none=True))
         updated = FeedPreferencesDocument.model_validate(values)
+        stored_values = updated.model_dump(exclude_none=True)
+        stored = user.feed_preferences.get(source) if user is not None else None
+        if updated.preset is None and stored is not None and stored.preset is not None:
+            # The merge keeps any field left out, so clearing needs an explicit
+            # null. Users who never picked a preset get no preset field at all.
+            stored_values["preset"] = None
         transaction.set(
             ref,
             {
                 "user_did": user_did,
                 "feed_preferences": {
-                    preference_source(feed_name): updated.model_dump(exclude_none=True),
+                    source: stored_values,
                 },
                 "created_by_load_test": False,
                 "updated_at": datetime.now(UTC),
@@ -315,7 +544,7 @@ async def patch_user_feed_preferences(
         # this write. Removing it in the same transaction closes the race where
         # an older Preview finishes accepting while a newer save is in flight.
         transaction.delete(accepted_ref)
-        return updated
+        return updated.model_copy(update={"preset": reported_preset(feed_name, updated)})
 
     return await _patch(transaction)
 
@@ -386,6 +615,7 @@ async def accept_feed_preview(
         requested_patch = preference_patch.model_dump(exclude_none=True)
         if (
             cache_doc.mode not in {"preview", "accepted"}
+            or cache_doc.api_key_id is not None
             or cache_doc.user_did != user_did
             or cache_doc.feed_name != feed_name
             or cache_expires_at <= now
@@ -443,7 +673,18 @@ async def accept_feed_preview(
                 slate=accepted_cache,
             ).model_dump(exclude_none=True),
         )
-        return current, None
+        # Controls only were compared above; the stored preset is reported,
+        # never written, here.
+        stored = (
+            user.feed_preferences.get(preference_source(feed_name)) if user is not None else None
+        )
+        with_preset = current.model_copy(
+            update={"preset": stored.preset if stored is not None else None}
+        )
+        return (
+            current.model_copy(update={"preset": reported_preset(feed_name, with_preset)}),
+            None,
+        )
 
     return await _accept(transaction)
 
@@ -546,6 +787,160 @@ async def claim_accepted_feed_slate(
 
 
 # ---------------------------------------------------------------------------
+# Slate API: last feed load and settings preview
+# ---------------------------------------------------------------------------
+#
+# The partner-facing equivalent of the Settings preview handoff. A partner's
+# settings UI calls /slate/generate with preview=true as the user edits their
+# configuration. A preview whose settings match the user's last feed load
+# re-shows that load; otherwise it generates, and the result is kept as the
+# most recent preview. The next feed load whose settings match the preview is
+# served it, so the feed opens on what the user last previewed.
+#
+# The two slates are separate documents (each the size of a feed-cache entry)
+# so the write on every feed load never rewrites the preview.
+
+SLATE_API_SLATES_COLLECTION = "slate_api_slates"
+
+StoredSlateKind = Literal["last_load", "preview"]
+PreviewClaimOutcome = Literal["served", "none", "settings_changed", "consumed", "invalid"]
+
+
+def api_slate_doc_id(api_key_id: str, feed_name: str, kind: StoredSlateKind) -> str:
+    """Document ID of one stored slate for one API key's feed for one user."""
+    return f"{api_key_id}:{feed_name}:{kind}"
+
+
+def _api_slate_ref(
+    db: AsyncClient, user_did: str, api_key_id: str, feed_name: str, kind: StoredSlateKind
+):
+    return (
+        db.collection(USERS_COLLECTION)
+        .document(user_doc_id(user_did))
+        .collection(SLATE_API_SLATES_COLLECTION)
+        .document(api_slate_doc_id(api_key_id, feed_name, kind))
+    )
+
+
+async def get_api_slate(
+    db: AsyncClient,
+    user_did: str,
+    *,
+    api_key_id: str,
+    feed_name: str,
+    kind: StoredSlateKind,
+) -> StoredSlateDocument | None:
+    """The stored slate of *kind*, or ``None`` when there is none (or it is unreadable)."""
+    snapshot = await _api_slate_ref(db, user_did, api_key_id, feed_name, kind).get()
+    if not snapshot.exists:
+        return None
+    try:
+        return StoredSlateDocument.model_validate(snapshot.to_dict())
+    except Exception:
+        logger.warning("Invalid stored %s slate for feed '%s'", kind, feed_name)
+        return None
+
+
+async def save_api_slate(
+    db: AsyncClient,
+    user_did: str,
+    *,
+    api_key_id: str,
+    feed_name: str,
+    kind: StoredSlateKind,
+    stored: StoredSlateDocument,
+) -> None:
+    """Replace the stored slate of *kind*."""
+    await _api_slate_ref(db, user_did, api_key_id, feed_name, kind).set(
+        stored.model_dump(exclude_none=True)
+    )
+
+
+async def delete_api_slate(
+    db: AsyncClient,
+    user_did: str,
+    *,
+    api_key_id: str,
+    feed_name: str,
+    kind: StoredSlateKind,
+) -> None:
+    await _api_slate_ref(db, user_did, api_key_id, feed_name, kind).delete()
+
+
+async def claim_api_preview(
+    db: AsyncClient,
+    user_did: str,
+    *,
+    api_key_id: str,
+    feed_name: str,
+    settings_fingerprint: str,
+    claim_grace_seconds: int = 5,
+    cache_ttl_seconds: int = 600,
+) -> tuple[str | None, PreviewClaimOutcome]:
+    """Claim the most recent preview for one feed load.
+
+    Returns ``(request_id, "served")`` when the preview was materialized into
+    the feed cache under ``request_id`` for paging. As with the Settings
+    handoff, parallel requests within a short grace period receive the same
+    slate, and a later request consumes the preview.
+
+    A preview with different settings is discarded (``"settings_changed"``):
+    the user saved something other than what they last previewed, so the load
+    generates normally.
+    """
+    ref = _api_slate_ref(db, user_did, api_key_id, feed_name, "preview")
+    transaction = db.transaction()
+
+    @async_transactional
+    async def _claim(transaction) -> tuple[str | None, PreviewClaimOutcome]:
+        snapshot = await ref.get(transaction=transaction)
+        if not snapshot.exists:
+            return None, "none"
+        try:
+            preview = StoredSlateDocument.model_validate(snapshot.to_dict())
+        except Exception:
+            transaction.delete(ref)
+            return None, "invalid"
+
+        slate = preview.slate
+        if (
+            slate.api_key_id != api_key_id
+            or slate.user_did != user_did
+            or slate.feed_name != feed_name
+        ):
+            transaction.delete(ref)
+            return None, "invalid"
+        if preview.settings_fingerprint != settings_fingerprint:
+            transaction.delete(ref)
+            return None, "settings_changed"
+
+        now = datetime.now(UTC)
+        claimed_at = preview.claimed_at
+        if claimed_at is not None:
+            if claimed_at.tzinfo is None:
+                claimed_at = claimed_at.replace(tzinfo=UTC)
+            if (now - claimed_at).total_seconds() <= claim_grace_seconds:
+                return preview.request_id, "served"
+            transaction.delete(ref)
+            return None, "consumed"
+
+        materialized = slate.model_copy(
+            update={
+                "mode": "api",
+                "served_from": "preview",
+                "generated_at": now,
+                "expires_at": now + timedelta(seconds=cache_ttl_seconds),
+            }
+        )
+        cache_ref = db.collection(FEED_CACHE_COLLECTION).document(preview.request_id)
+        transaction.set(cache_ref, materialized.model_dump())
+        transaction.set(ref, {"claimed_at": now}, merge=True)
+        return preview.request_id, "served"
+
+    return await _claim(transaction)
+
+
+# ---------------------------------------------------------------------------
 # Feed activity
 # ---------------------------------------------------------------------------
 
@@ -569,15 +964,27 @@ async def get_feed_activity(
     return FeedActivityDocument.model_validate(data)
 
 
+@dataclass(frozen=True)
+class FeedActivityUpsert:
+    """A feed-activity write and the state it replaced (``None`` on first visit)."""
+
+    activity: FeedActivityDocument
+    previous: FeedActivityDocument | None
+
+
 async def upsert_feed_activity(
     db: AsyncClient, user_did: str, feed_name: str, *, is_initial_load: bool = True
-) -> FeedActivityDocument:
+) -> FeedActivityUpsert:
     """Record that a user loaded a feed.
 
     On first visit creates the document with both timestamps set to now.
     On subsequent visits updates only ``last_seen_at``; ``first_seen_at`` is
     never overwritten.  When ``is_initial_load`` is True (no pagination cursor),
-    ``load_count`` is also incremented so survey-post eligibility can be checked.
+    ``load_count`` is also incremented so survey-post eligibility can be checked,
+    and ``last_render_at`` is stamped, since a first page renders the feed.
+
+    The document is read before it is written, so the previous state comes back
+    with the new one at no extra cost (it feeds the ready-slate shadow metric).
     """
     ref = (
         db.collection(USERS_COLLECTION)
@@ -596,23 +1003,48 @@ async def upsert_feed_activity(
                 "Firestore feed_activity document exists but to_dict() returned "
                 f"None for {user_did}/{feed_name}"
             )
+        previous = FeedActivityDocument.model_validate(data)
         update: dict = {"last_seen_at": now}
         if is_initial_load:
             update["load_count"] = Increment(1)
+            update["last_render_at"] = now
         await ref.update(update)
         data["last_seen_at"] = now
         if is_initial_load:
             data["load_count"] = (data.get("load_count") or 0) + 1
-        return FeedActivityDocument.model_validate(data)
+            data["last_render_at"] = now
+        return FeedActivityUpsert(FeedActivityDocument.model_validate(data), previous)
 
     activity = FeedActivityDocument(
         feed_name=feed_name,
         first_seen_at=now,
         last_seen_at=now,
         load_count=1 if is_initial_load else 0,
+        last_render_at=now if is_initial_load else None,
     )
     await ref.set(activity.model_dump())
-    return activity
+    return FeedActivityUpsert(activity, None)
+
+
+async def stamp_feed_activity(
+    db: AsyncClient,
+    user_did: str,
+    feed_name: str,
+    field: Literal["last_render_at", "last_check_at"],
+) -> None:
+    """Set one feed-activity timestamp to now without reading the document.
+
+    Used where no upsert already runs: cursor sessions that regenerate
+    (``last_render_at``) and AppView one-item checks (``last_check_at``). A
+    merge write, so a missing document is created with just this field.
+    """
+    ref = (
+        db.collection(USERS_COLLECTION)
+        .document(user_doc_id(user_did))
+        .collection(FEED_ACTIVITY_COLLECTION)
+        .document(feed_name)
+    )
+    await ref.set({"feed_name": feed_name, field: datetime.now(UTC)}, merge=True)
 
 
 async def update_survey_post_seen(db: AsyncClient, user_did: str) -> None:
@@ -626,13 +1058,23 @@ async def update_survey_post_seen(db: AsyncClient, user_did: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-async def record_interaction(db: AsyncClient, interaction: InteractionDocument) -> None:
-    """Append an interaction event as a new auto-ID document.
+async def record_interactions(db: AsyncClient, interactions: list[InteractionDocument]) -> None:
+    """Append interaction events as new auto-ID documents.
 
     Each interaction is its own document in the top-level ``interactions``
     collection so the data is easy to query and export (e.g. to Elasticsearch).
+
+    They are written in batches, one commit for up to ``FIRESTORE_WRITE_BATCH_LIMIT``,
+    rather than one request each: an AppView or a load test can report a
+    hundred at once, and writing them one after another took seconds. A
+    batch is atomic, so a failed commit records none of its interactions.
     """
-    await db.collection(INTERACTIONS_COLLECTION).add(interaction.model_dump())
+    collection = db.collection(INTERACTIONS_COLLECTION)
+    for start in range(0, len(interactions), FIRESTORE_WRITE_BATCH_LIMIT):
+        batch = db.batch()
+        for interaction in interactions[start : start + FIRESTORE_WRITE_BATCH_LIMIT]:
+            batch.set(collection.document(), interaction.model_dump())
+        await batch.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -764,10 +1206,9 @@ async def delete_most_recent_seen_bucket(db: AsyncClient, user_did: str) -> None
 async def record_discarded_posts(
     db: AsyncClient, user_did: str, post_uris: list[str], *, load_test: bool = False
 ) -> None:
-    """Append low-ranker-score post URIs to the user's bucket for the current UTC day.
+    """Append unusable or low-scoring post URIs to the user's current UTC-day bucket.
 
-    Discarded posts scored below a feed's ``min_rank_score`` and will never be
-    displayed, so future candidate generation excludes them.
+    Future candidate generation excludes these posts until the bucket expires.
     """
     await _record_daily_bucket_uris(
         db,
@@ -854,7 +1295,11 @@ def _merge_feed_snapshots(
     incoming: FeedSnapshotDocument,
 ) -> tuple[FeedSnapshotDocument, bool]:
     """Merge two batches for one feed session in chronological order."""
-    incoming_is_earlier = incoming.generated_at < existing.generated_at
+    if incoming.generated_at != existing.generated_at:
+        incoming_is_earlier = incoming.generated_at < existing.generated_at
+    else:
+        # Two pages of one batch: their background writes can land out of order.
+        incoming_is_earlier = incoming.page_offset < existing.page_offset
     earlier, later = (incoming, existing) if incoming_is_earlier else (existing, incoming)
 
     ordered_items = list(dict.fromkeys([*earlier.items, *later.items]))
@@ -967,7 +1412,8 @@ async def merge_feed_snapshot(
 
     truncated, created = await _merge(transaction)
     if created and enforce_document_cap:
-        await prune_feed_snapshots(db, user_did)
+        async with firestore_op(logger, "snapshot_prune"):
+            await prune_feed_snapshots(db, user_did)
     return truncated
 
 

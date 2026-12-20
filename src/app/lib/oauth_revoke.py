@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 OAUTH_REVOCATIONS_COLLECTION = "oauth_revocations"
 OUTCOMES = frozenset({"revoked", "already_revoked", "no_session", "failed"})
-REQUEST_TIMEOUT_SECONDS = 20.0
+REQUEST_TIMEOUT_SECONDS = 45.0
 
 
 def _fetch_id_token(audience: str) -> str:
@@ -49,7 +49,7 @@ async def _call_function(did: str, client: httpx.AsyncClient | None) -> tuple[st
         outcome = response.json().get("outcome")
         if outcome not in OUTCOMES:
             return "failed", "invalid_response"
-        return outcome, None
+        return outcome, "provider_failed" if outcome == "failed" else None
     except Exception as exc:  # noqa: BLE001
         return "failed", type(exc).__name__
 

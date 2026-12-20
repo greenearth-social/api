@@ -27,6 +27,14 @@ GE_ELASTICSEARCH_URL="INTERNAL_LB_PLACEHOLDER"
 # (ingex ingest/cmd/backfill_quality_index).
 GE_TWO_TOWER_KNN_INDEX="${GE_TWO_TOWER_KNN_INDEX:-posts_recent_quality}"
 
+# Resolve the promoted artifact before deployment, then pin its immutable URI
+# on the revision. An explicit URI overrides the environment's default pointer.
+GE_AVERAGE_USER_EMBEDDING_URI="${GE_AVERAGE_USER_EMBEDDING_URI:-}"
+# Track CLI selection separately: disabling may override an inherited environment
+# value, but providing both selection and disable flags is an input error.
+AVERAGE_USER_EMBEDDING_URI_EXPLICIT=false
+WITHOUT_AVERAGE_USER_EMBEDDING=false
+
 # Inference configuration
 GE_INFERENCE_BASE_URL=""
 
@@ -74,15 +82,34 @@ NOTIFY_BSKY_SECRET="bsky-app-password-notify-prod"
 GE_POSTHOG_HOST="https://us.i.posthog.com"
 
 # Service configuration
-API_INSTANCES_MIN="1"
-# Sized from prod telemetry (issue #389): a CPU-vs-concurrency regression over
-# two load tests puts this 1-vCPU instance's saturation point at ~25 concurrent
-# requests; --concurrency below is set well under that. Cutting concurrency
-# from its previous 80 quarters the per-instance capacity, so the ceiling here
-# is raised to compensate -- CPU-throughput math (~0.34 CPU-s/request) says the
-# already-observed peak (460 req/min) needs only ~4 instances at a sane
-# per-instance utilization target, so 20 leaves several times that headroom.
-API_INSTANCES_MAX="20"
+#
+# Instance limits are set on the service, not the revision, and every deploy
+# writes them, so these values are authoritative: a temporary
+# `gcloud run services update --min=N` lasts only until the next deploy.
+# --min-instances / --max-instances override them for one deploy.
+#
+# Prod floor (issue #602): with CPU always allocated, every floor instance is
+# billed around the clock (~$50/month at 1 vCPU). The prod peak is ~1.25 req/s,
+# using ~0.5 vCPU including post-response work, so two instances run at
+# ~25-30% CPU each, and either can carry the peak alone while the other is
+# replaced. Background work now counts toward the CPU the autoscaler watches,
+# so a busier hour adds instances for it too. Don't drop to 1: a replacement
+# takes ~20 s to start, past the AppView's 10 s feed timeout.
+#
+# Ceilings: a CPU-vs-concurrency regression over two load tests (issue #389)
+# puts this 1-vCPU instance's saturation point at ~25 concurrent requests, and
+# ~0.34 CPU-s/request means 8 instances cover ~10x today's prod peak. Stage
+# keeps 20 for load tests.
+API_INSTANCES_MIN_PROD="2"
+API_INSTANCES_MAX_PROD="8"
+API_INSTANCES_MIN_STAGE="1"
+API_INSTANCES_MAX_STAGE="20"
+# One-deploy overrides from --min-instances / --max-instances.
+API_INSTANCES_MIN=""
+API_INSTANCES_MAX=""
+# 512Mi ran at ~65% median and was OOM-killed three times on 2026-11-28/29, and
+# the smaller prod floor sends each instance twice the traffic (issue #602).
+API_MEMORY="1Gi"
 API_REQUEST_TIMEOUT="60"
 
 # Colors for output
@@ -106,6 +133,98 @@ log_error() {
 
 log_build() {
     echo -e "${BLUE}[BUILD]${NC} $1"
+}
+
+# Announce deploys and rollbacks in Discord #oncall so two people don't change
+# the same service at once (greenearth-social/internal-tools#98). Posts with the oncall bot's own token
+# and channel secrets, which live in the main project whatever --project-id
+# says. Strictly best-effort: a failure here warns and never stops the deploy.
+# GE_DEPLOY_NOTIFY=false turns it off.
+DEPLOY_NOTIFY_SECRETS_PROJECT="greenearth-471522"
+DEPLOY_NOTIFY_TOKEN=""
+DEPLOY_NOTIFY_CHANNEL=""
+DEPLOY_NOTIFY_SUBJECT=""
+DEPLOY_NOTIFY_WHO=""
+DEPLOY_NOTIFY_STARTED_AT=0
+
+_deploy_notify_post() {
+    local content="$1"
+    content=${content//\\/\\\\}
+    content=${content//\"/\\\"}
+    if ! curl -fsS -o /dev/null --max-time 10 -X POST \
+        -H "Authorization: $DEPLOY_NOTIFY_TOKEN" \
+        -H "Content-Type: application/json" \
+        -d "{\"content\":\"$content\",\"allowed_mentions\":{\"parse\":[]}}" \
+        "https://discord.com/api/v10/channels/$DEPLOY_NOTIFY_CHANNEL/messages"; then
+        log_warn "Could not post the deploy notification to Discord #oncall."
+    fi
+}
+
+# Usage: deploy_notify_start ENVIRONMENT TARGET [KIND] [DETAIL]
+# TARGET says what is changing, e.g. "api" or "ingex ingest (jetstream only)".
+# KIND is "deploy" (the default) or "rollback". DETAIL defaults to the checkout's
+# git sha and branch. Call once the script is about to change something; it also
+# arms an EXIT trap that reports how it ended.
+deploy_notify_start() {
+    local environment="$1" target="$2" kind="${3:-deploy}" detail="${4:-}"
+    if [ "${GE_DEPLOY_NOTIFY:-true}" = false ] || [ "$environment" = local ]; then
+        return 0
+    fi
+
+    if ! DEPLOY_NOTIFY_TOKEN=$(gcloud secrets versions access latest \
+            --secret=discord-oncall-bot-token \
+            --project="$DEPLOY_NOTIFY_SECRETS_PROJECT" 2>/dev/null) \
+        || ! DEPLOY_NOTIFY_CHANNEL=$(gcloud secrets versions access latest \
+            --secret=discord-oncall-channel-id \
+            --project="$DEPLOY_NOTIFY_SECRETS_PROJECT" 2>/dev/null); then
+        DEPLOY_NOTIFY_TOKEN=""
+        log_warn "Could not read the Discord #oncall secrets; not announcing this $kind."
+        return 0
+    fi
+
+    local name account sha branch
+    name=$(git config user.name 2>/dev/null) || name="${USER:-someone}"
+    account=$(gcloud config get-value account 2>/dev/null) || account=""
+    if [ -z "$detail" ]; then
+        sha=$(git rev-parse --short=7 HEAD 2>/dev/null) || sha="unknown"
+        branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null) || branch="unknown"
+        detail="\`$sha\` on \`$branch\`"
+    fi
+
+    DEPLOY_NOTIFY_SUBJECT="**$target** · **$environment** $kind"
+    DEPLOY_NOTIFY_WHO="$name"
+    DEPLOY_NOTIFY_STARTED_AT=$(date +%s)
+    trap deploy_notify_finish EXIT
+    # A signal would otherwise reach the EXIT trap with the status of whatever
+    # command happened to run last, and an interrupted deploy would read as done.
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    local icon="🚀"
+    if [ "$kind" = rollback ]; then
+        icon="⏪"
+    fi
+    _deploy_notify_post "$icon $DEPLOY_NOTIFY_SUBJECT started: $detail — by $name${account:+ ($account)}"
+}
+
+# EXIT trap armed by deploy_notify_start. A function that sets its own EXIT
+# trap must call this first in it, so it still sees the script's exit status.
+deploy_notify_finish() {
+    local status=$?
+    if [ -z "$DEPLOY_NOTIFY_TOKEN" ]; then
+        return 0
+    fi
+
+    local elapsed=$(( $(date +%s) - DEPLOY_NOTIFY_STARTED_AT ))
+    local took="$((elapsed / 60))m$((elapsed % 60))s"
+    local outcome
+    case "$status" in
+        0) outcome="✅ $DEPLOY_NOTIFY_SUBJECT finished after $took" ;;
+        130|143) outcome="⚠️ $DEPLOY_NOTIFY_SUBJECT was interrupted after $took" ;;
+        *) outcome="❌ $DEPLOY_NOTIFY_SUBJECT failed after $took (exit $status)" ;;
+    esac
+    _deploy_notify_post "$outcome — by $DEPLOY_NOTIFY_WHO"
+    DEPLOY_NOTIFY_TOKEN=""
 }
 
 default_inference_domain() {
@@ -186,6 +305,40 @@ validate_config() {
     resolve_oauth_revoke_url
 
     log_info "Configuration validation complete."
+}
+
+resolve_average_user_embedding() {
+    if [ "$WITHOUT_AVERAGE_USER_EMBEDDING" = true ]; then
+        # Clear even an inherited URI so this revision deliberately runs without
+        # a prior instead of retaining an earlier deployment's selection.
+        GE_AVERAGE_USER_EMBEDDING_URI=""
+        log_warn "Deploying without an average user embedding (--without-average-user-embedding)."
+        return
+    fi
+
+    log_info "Resolving the average user embedding for $ENVIRONMENT..."
+    local resolver_args=(--environment "$ENVIRONMENT" --project-id "$PROJECT_ID")
+    # Precedence: explicit CLI URI, inherited environment URI, promoted default.
+    if [ -n "$GE_AVERAGE_USER_EMBEDDING_URI" ]; then
+        resolver_args+=(--artifact-uri "$GE_AVERAGE_USER_EMBEDDING_URI")
+    fi
+
+    # Fail deployment if selection cannot be verified. This differs intentionally
+    # from runtime fallback, which keeps an existing API available after load errors.
+    local artifact_uri
+    if ! artifact_uri=$(pipenv run python scripts/resolve_average_user_embedding.py "${resolver_args[@]}"); then
+        log_error "Average user embedding selection failed; Cloud Run was not changed."
+        log_error "Promote a valid artifact first, or explicitly use --without-average-user-embedding."
+        exit 1
+    fi
+    # The resolver validates the artifact; this also protects the eval-built
+    # deployment command from unexpected output or unsafe URI characters.
+    if [[ ! "$artifact_uri" =~ ^gs://[A-Za-z0-9._-]+/[A-Za-z0-9/_.-]+$ ]]; then
+        log_error "Average user embedding resolver did not return a single valid GCS URI."
+        exit 1
+    fi
+    GE_AVERAGE_USER_EMBEDDING_URI="$artifact_uri"
+    log_info "Pinned average user embedding: $GE_AVERAGE_USER_EMBEDDING_URI"
 }
 
 configure_kubectl() {
@@ -295,6 +448,7 @@ deploy_api_service() {
     local probe_secret="probe-secret-stage"
     local load_test_secret="load-test-secret-stage"
     local perspective_api_key_secret="perspective-api-key-stage"
+    local anthropic_api_key_secret="anthropic-api-key-stage"
     local posthog_api_key_secret="posthog-api-key-stage"
     local firestore_database="greenearth-stage"
     if [ "$ENVIRONMENT" = "prod" ]; then
@@ -305,6 +459,7 @@ deploy_api_service() {
         probe_secret="probe-secret-prod"
         load_test_secret="load-test-secret-prod"
         perspective_api_key_secret="perspective-api-key-prod"
+        anthropic_api_key_secret="anthropic-api-key-prod"
         posthog_api_key_secret="posthog-api-key-prod"
         firestore_database="greenearth-prod"
     fi
@@ -330,6 +485,9 @@ deploy_api_service() {
     deploy_cmd="$deploy_cmd --set-env-vars=GE_ELASTICSEARCH_URL=$GE_ELASTICSEARCH_URL"
     deploy_cmd="$deploy_cmd --set-env-vars=GE_ELASTICSEARCH_VERIFY_SSL=false"
     deploy_cmd="$deploy_cmd --set-env-vars=GE_TWO_TOWER_KNN_INDEX=$GE_TWO_TOWER_KNN_INDEX"
+    # Always send the setting: an empty value is the explicit opt-out above.
+    # Pin an artifact object, never default.json, so promotion cannot change it.
+    deploy_cmd="$deploy_cmd --set-env-vars=GE_AVERAGE_USER_EMBEDDING_URI=$GE_AVERAGE_USER_EMBEDDING_URI"
     deploy_cmd="$deploy_cmd --set-env-vars=GE_FIRESTORE_PROJECT=$PROJECT_ID"
     deploy_cmd="$deploy_cmd --set-env-vars=GE_FIRESTORE_DATABASE=$firestore_database"
     deploy_cmd="$deploy_cmd --set-env-vars=GE_PROBE_USER_DID=did:plc:s4tl2ajfsnstzuxtegl7r33g"
@@ -358,20 +516,45 @@ deploy_api_service() {
     deploy_cmd="$deploy_cmd --set-secrets=GE_PROBE_SECRET=$probe_secret:latest"
     deploy_cmd="$deploy_cmd --set-secrets=GE_LOAD_TEST_SECRET=$load_test_secret:latest"
     deploy_cmd="$deploy_cmd --set-secrets=GE_PERSPECTIVE_API_KEY=$perspective_api_key_secret:latest"
+    deploy_cmd="$deploy_cmd --set-secrets=GE_ANTHROPIC_API_KEY=$anthropic_api_key_secret:latest"
     deploy_cmd="$deploy_cmd --set-secrets=GE_POSTHOG_API_KEY=$posthog_api_key_secret:latest"
+    # Project secret API key: lets the api evaluate feature flags in process
+    # instead of calling PostHog on every feed request (issue #602).
+    deploy_cmd="$deploy_cmd --set-secrets=GE_POSTHOG_SECRET_KEY=posthog-secret-key-$ENVIRONMENT:latest"
 
-    # Resource and scaling configuration
-    deploy_cmd="$deploy_cmd --min-instances=$API_INSTANCES_MIN"
-    deploy_cmd="$deploy_cmd --max-instances=$API_INSTANCES_MAX"
+    # Resource and scaling configuration. Limits are service-level (see the
+    # comment on API_INSTANCES_MIN_PROD). Revision-level limits are cleared so a
+    # leftover per-revision value can't cap or pad them.
+    local min_instances="$API_INSTANCES_MIN_STAGE"
+    local max_instances="$API_INSTANCES_MAX_STAGE"
+    if [ "$ENVIRONMENT" = "prod" ]; then
+        min_instances="$API_INSTANCES_MIN_PROD"
+        max_instances="$API_INSTANCES_MAX_PROD"
+    fi
+    min_instances="${API_INSTANCES_MIN:-$min_instances}"
+    max_instances="${API_INSTANCES_MAX:-$max_instances}"
+    log_info "Instances: min $min_instances, max $max_instances (service-level)"
+    deploy_cmd="$deploy_cmd --min=$min_instances"
+    deploy_cmd="$deploy_cmd --max=$max_instances"
+    deploy_cmd="$deploy_cmd --min-instances=default"
+    deploy_cmd="$deploy_cmd --max-instances=default"
     deploy_cmd="$deploy_cmd --cpu=1"
-    deploy_cmd="$deploy_cmd --memory=512Mi"
+    deploy_cmd="$deploy_cmd --memory=$API_MEMORY"
     deploy_cmd="$deploy_cmd --timeout=$API_REQUEST_TIMEOUT"
-    # See the API_INSTANCES_MAX comment above (issue #389): 80 let far more
+    # See the instance-ceiling comment above (issue #389): 80 let far more
     # requests pile onto this 1-vCPU instance than it could actually run
     # concurrently, so the autoscaler didn't add instances until CPU was
     # already saturated. 20 keeps typical per-instance utilization ~75%,
     # comfortably under the ~25-concurrency point where CPU saturates.
     deploy_cmd="$deploy_cmd --concurrency=20"
+    # Keep CPU allocated between requests (instance-based billing). Much of the
+    # serving work finishes after the response: feed snapshot and session
+    # writes, and stale-while-revalidate refreshes of the user-history, follows
+    # and popularity caches. With request-based CPU an idle instance is
+    # throttled, so that work stalls until the instance's next request, and
+    # with ~1 qps spread over the instance floor most instances are idle most
+    # of the time (issue #602).
+    deploy_cmd="$deploy_cmd --no-cpu-throttling"
 
     # Tag the service/revision with the git sha so past deployments are
     # identifiable when picking a rollback target (see issue #228).
@@ -428,6 +611,52 @@ deploy_api_service() {
     fi
 
     reset_traffic_to_latest
+}
+
+# The hourly followed-users refresh (api#453) runs as a Cloud Run Job on the
+# exact image the service just deployed, pinned by digest, so job and service
+# never run different code. The image is a buildpacks build whose entrypoint is
+# the web process; the job runs the CNB launcher directly instead, which sets up
+# the same Python environment. Cloud Scheduler triggers it (see gcp_setup.sh).
+deploy_follows_refresh_job() {
+    local job_name="greenearth-follows-refresh-$ENVIRONMENT"
+    log_info "Deploying $job_name Cloud Run Job..."
+
+    local revision image
+    revision=$(gcloud run services describe "greenearth-api-$ENVIRONMENT" --region="$REGION" --project="$PROJECT_ID" --format="value(status.latestReadyRevisionName)")
+    image=$(gcloud run revisions describe "$revision" --region="$REGION" --project="$PROJECT_ID" --format="value(status.imageDigest)")
+    if [ -z "$image" ]; then
+        log_error "Could not resolve the deployed image for greenearth-api-$ENVIRONMENT"
+        exit 1
+    fi
+
+    local firestore_database="greenearth-stage"
+    if [ "$ENVIRONMENT" = "prod" ]; then
+        firestore_database="greenearth-prod"
+    fi
+
+    # Hourly schedule, 50-minute timeout: two executions can never overlap.
+    # No retries: the next hourly run is the retry.
+    if ! gcloud run jobs deploy "$job_name" \
+        --image="$image" \
+        --region="$REGION" \
+        --project="$PROJECT_ID" \
+        --service-account="api-runner-$ENVIRONMENT@$PROJECT_ID.iam.gserviceaccount.com" \
+        --command=/cnb/lifecycle/launcher \
+        --args=python,-m,src.app.jobs.refresh_followed_users \
+        --set-env-vars="ENVIRONMENT=$ENVIRONMENT" \
+        --set-env-vars="GE_GIT_SHA=$GIT_SHA" \
+        --set-env-vars="GE_FIRESTORE_PROJECT=$PROJECT_ID" \
+        --set-env-vars="GE_FIRESTORE_DATABASE=$firestore_database" \
+        --labels="git-sha=$GIT_SHA" \
+        --cpu=1 \
+        --memory=512Mi \
+        --task-timeout=3000 \
+        --max-retries=0; then
+        log_error "Failed to deploy $job_name"
+        exit 1
+    fi
+    log_info "✓ $job_name deployed (image $image)"
 }
 
 # A rollback (scripts/rollback.sh) pins traffic to a named revision, which takes
@@ -524,6 +753,15 @@ preflight_bsky_publishers() {
 }
 
 prepare_ux_posts() {
+    local ux_post_publisher_id="$NOTIFY_BSKY_PUBLISHER_ID"
+    local ux_post_publisher_handle="notify.mysky.social"
+    local ux_post_secret="$NOTIFY_BSKY_SECRET"
+    if [ "$ENVIRONMENT" != "prod" ]; then
+        ux_post_publisher_id="$CATERPIE_BSKY_PUBLISHER_ID"
+        ux_post_publisher_handle="caterpie-internal.bsky.social"
+        ux_post_secret="$CATERPIE_STAGE_BSKY_SECRET"
+    fi
+
     # Content validation is offline and instant, so it always runs.
     if ! pipenv run python scripts/manage_ux_posts.py check; then
         log_error "UX post content is invalid; Cloud Run was not changed."
@@ -539,26 +777,29 @@ prepare_ux_posts() {
     # Resolving needs no credentials: it matches content against the account's public
     # records. Only publishing a genuinely new or edited post needs the app password,
     # so fetch it lazily and fail loudly if something is actually missing.
-    log_info "Resolving UX posts against $NOTIFY_BSKY_PUBLISHER_ID..."
-    if pipenv run python scripts/manage_ux_posts.py resolve --require-complete; then
+    log_info "Resolving UX posts against $ux_post_publisher_handle ($ux_post_publisher_id)..."
+    if GE_UX_POST_PUBLISHER_DID="$ux_post_publisher_id" \
+        GE_UX_POST_PUBLISHER_HANDLE="$ux_post_publisher_handle" \
+        pipenv run python scripts/manage_ux_posts.py resolve --require-complete; then
         log_info "All UX posts are already published."
         return 0
     fi
 
     local bsky_password
     if ! bsky_password=$(gcloud secrets versions access latest \
-        --secret="$NOTIFY_BSKY_SECRET" --project="$PROJECT_ID" 2>/dev/null); then
+        --secret="$ux_post_secret" --project="$PROJECT_ID" 2>/dev/null); then
         bsky_password=""
     fi
     if [ -z "$bsky_password" ]; then
-        log_error "UX posts need publishing but '$NOTIFY_BSKY_SECRET' is unavailable."
-        log_error "Create it with scripts/gcp_setup.sh --notify-bsky-app-password ..."
+        log_error "UX posts need publishing but '$ux_post_secret' is unavailable."
         exit 1
     fi
 
     log_info "Publishing new or edited UX posts..."
-    if ! pipenv run python scripts/manage_ux_posts.py \
-        --handle "$NOTIFY_BSKY_PUBLISHER_ID" \
+    if ! GE_UX_POST_PUBLISHER_DID="$ux_post_publisher_id" \
+        GE_UX_POST_PUBLISHER_HANDLE="$ux_post_publisher_handle" \
+        pipenv run python scripts/manage_ux_posts.py \
+        --handle "$ux_post_publisher_id" \
         --app-password "$bsky_password" \
         sync; then
         log_error "UX post sync failed; Cloud Run was not changed."
@@ -566,7 +807,9 @@ prepare_ux_posts() {
     fi
 
     # The manifest must be complete, or the revision would serve placeholders.
-    if ! pipenv run python scripts/manage_ux_posts.py resolve --require-complete; then
+    if ! GE_UX_POST_PUBLISHER_DID="$ux_post_publisher_id" \
+        GE_UX_POST_PUBLISHER_HANDLE="$ux_post_publisher_handle" \
+        pipenv run python scripts/manage_ux_posts.py resolve --require-complete; then
         log_error "UX posts are still unresolved after syncing; Cloud Run was not changed."
         exit 1
     fi
@@ -660,6 +903,9 @@ main() {
 
     require_clean_worktree
     validate_config
+    deploy_notify_start "$ENVIRONMENT" "api"
+    # Resolve before UX-post publication or any Cloud Run deployment changes.
+    resolve_average_user_embedding
     prepare_ux_posts
     if ! preflight_bsky_publishers; then
         log_error "Bluesky publishing preflight failed; Cloud Run was not changed."
@@ -675,6 +921,7 @@ main() {
     get_elasticsearch_internal_lb_ip
     generate_requirements
     deploy_api_service
+    deploy_follows_refresh_job
     if ! sync_feeds; then
         log_error "Cloud Run deployed, but Bluesky feed sync failed."
         exit 1
@@ -710,6 +957,19 @@ while [[ $# -gt 0 ]]; do
             GE_OAUTH_REVOKE_URL="$2"
             shift 2
             ;;
+        --average-user-embedding-uri)
+            if [ -z "${2:-}" ] || [[ "$2" == --* ]]; then
+                log_error "--average-user-embedding-uri requires a gs:// artifact URI."
+                exit 1
+            fi
+            GE_AVERAGE_USER_EMBEDDING_URI="$2"
+            AVERAGE_USER_EMBEDDING_URI_EXPLICIT=true
+            shift 2
+            ;;
+        --without-average-user-embedding)
+            WITHOUT_AVERAGE_USER_EMBEDDING=true
+            shift
+            ;;
         --min-instances)
             API_INSTANCES_MIN="$2"
             shift 2
@@ -739,8 +999,10 @@ while [[ $# -gt 0 ]]; do
             echo "  --oauth-revoke-url URL   OAuth revoke function URL override (default: the"
             echo "                             environment's cloudfunctions.net oauthRevoke URL; set"
             echo "                             this to a run.app URL if that default is rejected)"
-            echo "  --min-instances N        Minimum instances (default: 1)"
-            echo "  --max-instances N        Maximum instances (default: 20)"
+            echo "  --average-user-embedding-uri URI  Pin this artifact instead of the promoted default"
+            echo "  --without-average-user-embedding  Explicitly deploy without an average embedding"
+            echo "  --min-instances N        Minimum service instances, this deploy only (default: prod 2, stage 1)"
+            echo "  --max-instances N        Maximum service instances, this deploy only (default: prod 8, stage 20)"
             echo "  --timeout SECONDS        Cloud Run request timeout (default: 60)"
             echo "  --skip-ux-post-sync      Ship the current UX post manifest without syncing"
             echo "  --help                   Show this help message"
@@ -754,4 +1016,13 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-main
+if [ "$WITHOUT_AVERAGE_USER_EMBEDDING" = true ] && [ "$AVERAGE_USER_EMBEDDING_URI_EXPLICIT" = true ]; then
+    log_error "--average-user-embedding-uri and --without-average-user-embedding cannot be combined."
+    exit 1
+fi
+
+# Tests source the real parser/functions and substitute cloud commands before
+# calling main. Direct execution retains the normal deployment entry point.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main
+fi
