@@ -75,6 +75,39 @@ def test_gauge_inferred_for_rate_suffix():
     assert found, "throughput_rate not found in exported metrics"
 
 
+def test_gauge_inferred_for_gauge_suffix():
+    collector, reader = _make_collector()
+    collector.record("feed.megastream.freshness_sec_gauge", 120.0)
+    data = _get_metrics_data(reader)
+    found = False
+    for rm in data.resource_metrics:
+        for sm in rm.scope_metrics:
+            for metric in sm.metrics:
+                if metric.name == "feed.megastream.freshness_sec_gauge":
+                    from opentelemetry.sdk.metrics._internal.point import Gauge
+
+                    assert isinstance(metric.data, Gauge)
+                    found = True
+    assert found, "feed.megastream.freshness_sec_gauge not found in exported metrics"
+
+
+def test_histogram_inferred_for_sec_suffix():
+    collector, reader = _make_collector()
+    collector.record("feed.megastream.freshness_sec", 60.0)
+    data = _get_metrics_data(reader)
+    found = False
+    for rm in data.resource_metrics:
+        for sm in rm.scope_metrics:
+            for metric in sm.metrics:
+                if metric.name == "feed.megastream.freshness_sec":
+                    from opentelemetry.sdk.metrics._internal.point import Histogram
+
+                    assert isinstance(metric.data, Histogram)
+                    assert metric.data.data_points[0].explicit_bounds is not None
+                    found = True
+    assert found, "feed.megastream.freshness_sec not found in exported metrics"
+
+
 def test_histogram_inferred_for_ms_suffix():
     collector, reader = _make_collector()
     collector.record("feed.render.duration_ms", 123.4)
@@ -177,6 +210,24 @@ def test_no_traffic_label_outside_request_context():
     collector, reader = _make_collector()
     collector.record("feed.render.duration_ms", 50.0)
     assert "traffic" not in _attrs_for(reader, "feed.render.duration_ms")
+
+
+def test_request_shape_labels_added_from_context():
+    import contextvars
+
+    from .request_context import set_request_shape
+
+    collector, reader = _make_collector()
+
+    def _record():
+        set_request_shape(page="first", surface="explore")
+        collector.record("feed.render.duration_ms", 50.0)
+
+    contextvars.copy_context().run(_record)
+
+    attrs = _attrs_for(reader, "feed.render.duration_ms")
+    assert attrs.get("page") == "first"
+    assert attrs.get("surface") == "explore"
 
 
 def test_explicit_traffic_attribute_wins():
@@ -297,8 +348,10 @@ from .metrics import (  # noqa: E402
     CONCURRENCY_BOUNDARIES,
     EVENTLOOP_LAG_MS_BOUNDARIES,
     FAST_MS_BOUNDARIES,
+    FEED_REQUEST_MS_BOUNDARIES,
     LATENCY_MS_BOUNDARIES,
     RATIO_BOUNDARIES,
+    USER_HISTORY_CACHE_AGE_SEC_BOUNDARIES,
     histogram_boundaries,
 )
 
@@ -357,6 +410,7 @@ class TestHistogramBoundaries:
         "name",
         [
             "feed.snapshot.posts_fulfilled_ratio",
+            "candidates.two_tower.prior_weight_ratio",
             "any.metric.some_ratio",
         ],
     )
@@ -371,8 +425,10 @@ class TestHistogramBoundaries:
             LATENCY_MS_BOUNDARIES,
             FAST_MS_BOUNDARIES,
             EVENTLOOP_LAG_MS_BOUNDARIES,
+            FEED_REQUEST_MS_BOUNDARIES,
             CONCURRENCY_BOUNDARIES,
             RATIO_BOUNDARIES,
+            USER_HISTORY_CACHE_AGE_SEC_BOUNDARIES,
         ):
             assert list(bounds) == sorted(bounds)
             assert len(set(bounds)) == len(bounds)
@@ -385,6 +441,15 @@ class TestHistogramBoundaries:
         assert 100 in EVENTLOOP_LAG_MS_BOUNDARIES  # eventloop.lag_ms p95
         assert 10 in FAST_MS_BOUNDARIES  # client.pool.wait_ms p95
         assert 100 in CONCURRENCY_BOUNDARIES  # pool caps
+
+    def test_feed_request_resolves_the_sub_second_target(self):
+        """feed.request.duration_ms is read against a 350ms p95 target, and a
+        10-20ms shift in p50/p95 has to be visible."""
+        assert histogram_boundaries("feed.request.duration_ms") == FEED_REQUEST_MS_BOUNDARIES
+        assert 350 in FEED_REQUEST_MS_BOUNDARIES  # dashboard target line
+        in_range = [b for b in FEED_REQUEST_MS_BOUNDARIES if 50 <= b <= 600]
+        assert max(b - a for a, b in zip(in_range, in_range[1:], strict=False)) <= 10
+        assert FEED_REQUEST_MS_BOUNDARIES[-1] >= 10_000
 
     def test_serving_range_is_finely_resolved(self):
         """The 1–5s range is where the serving SLOs live; the OTel default has
@@ -444,6 +509,38 @@ class TestHistogramBoundariesApplied:
             collector.record("es.client.in_flight", value)
         point = self._points(reader, "es.client.in_flight")
         assert len([i for i, count in enumerate(point.bucket_counts) if count]) == 3
+
+    def test_two_tower_history_separates_zero_one_and_full_history(self):
+        collector, reader = _make_collector()
+        for value in (0, 1, 2, 64):
+            collector.record("candidates.two_tower.history_size", value)
+        point = self._points(reader, "candidates.two_tower.history_size")
+        assert tuple(point.explicit_bounds) == (0, 1, 2, 4, 8, 16, 32, 64)
+        assert tuple(point.bucket_counts) == (1, 1, 1, 0, 0, 0, 0, 1, 0)
+
+    def test_user_history_age_covers_normal_and_explore_windows(self):
+        """Minute-old and multi-day histories need distinct finite buckets."""
+        collector, reader = _make_collector()
+        ages = (600, 1800, 86_400, 14 * 86_400, 29 * 86_400)
+        for age in ages:
+            collector.record("user_history.cache.age_seconds", age)
+        point = self._points(reader, "user_history.cache.age_seconds")
+        assert {600, 1800, 14 * 86_400, 30 * 86_400} <= set(point.explicit_bounds)
+        assert point.count == len(ages)
+        assert len([count for count in point.bucket_counts if count]) == len(ages)
+        assert point.bucket_counts[-1] == 0
+
+    def test_follows_cache_age_has_exact_ttl_edges(self):
+        """The 6 h and 24 h TTLs are bucket edges, and month-old entries are finite."""
+        collector, reader = _make_collector()
+        ages = (600, 3 * 3600, 6 * 3600 + 1, 86_400 + 1, 29 * 86_400)
+        for age in ages:
+            collector.record("follows_cache.age_seconds", age)
+        point = self._points(reader, "follows_cache.age_seconds")
+        assert {6 * 3600, 86_400, 30 * 86_400} <= set(point.explicit_bounds)
+        assert point.count == len(ages)
+        assert len([count for count in point.bucket_counts if count]) == len(ages)
+        assert point.bucket_counts[-1] == 0
 
     def test_counters_are_unaffected(self):
         collector, reader = _make_collector()

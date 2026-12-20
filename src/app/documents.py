@@ -17,6 +17,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from .api_key_documents import ApiKeyDocument as ApiKeyDocument
 from .lib.candidates.base import CandidateResult
 from .models import CandidateGenerateRequest, CandidatePost, RankPredictResult
 
@@ -36,10 +37,12 @@ class SourceWeightsDocument(BaseModel):
     network_likes: float = Field(default=0.0, ge=0.0, le=1.0)
     authors_topics: float = Field(ge=0.0, le=1.0)
     popular: float = Field(ge=0.0, le=1.0)
+    # Same reason: documents written before the prompt feature have no llm key.
+    llm: float = Field(default=0.0, ge=0.0, le=1.0)
 
     @model_validator(mode="after")
     def weights_sum_to_one(self) -> SourceWeightsDocument:
-        total = self.following + self.network_likes + self.authors_topics + self.popular
+        total = self.following + self.network_likes + self.authors_topics + self.popular + self.llm
         if abs(total - 1.0) > 1e-6:
             raise ValueError("source weights must sum to 1.0")
         return self
@@ -57,7 +60,23 @@ class FeedPreferencesDocument(BaseModel):
     social_radius: int | None = Field(default=None, ge=0, le=4)
     freshness: int | None = Field(default=None, ge=0, le=5)
     politics: float | None = Field(default=None, ge=0.0, le=2.0)
-    purpose: float | None = Field(default=None, ge=0.2, le=0.8)
+    purpose: float | None = Field(default=None, ge=0.0, le=1.0)
+    author_penalty: float | None = Field(default=None, ge=0.0, le=1.0)
+    topic_penalty: float | None = Field(default=None, ge=0.0, le=1.0)
+    # No longer a control (always on for the feed, see feeds.NORMALIZE_RANK_BY_GENERATOR).
+    # Kept so documents saved while it was a team-only toggle still load.
+    normalize_rank_by_generator: bool | None = None
+    # Preset key last picked in Settings, stored as sent. Not a control: it never
+    # affects generation, and responses report it only while the saved controls
+    # still match that preset's current definition (see feed_presets).
+    preset: str | None = None
+
+
+class LlmPromptStateDocument(BaseModel):
+    """Explicit activation state; an absent state keeps legacy newest-vector behavior."""
+
+    active_prompt_key: str | None = None
+    revision: int = Field(default=0, ge=0)
 
 
 class UserDocument(BaseModel):
@@ -67,6 +86,7 @@ class UserDocument(BaseModel):
     """
 
     user_did: str = Field(..., description="AT Protocol DID of the user (also the document ID)")
+    llm_prompt_state: LlmPromptStateDocument | None = None
     username: str | None = Field(
         default=None,
         description="AT Protocol handle (e.g. foobar.bsky.app)",
@@ -99,17 +119,19 @@ class UserDocument(BaseModel):
         description="Freshness preference: 0=6h, 1=12h, 2=24h, 3=48h, 4=72h, 5=7d.  "
         "Used to filter posts by age.",
     )
+    # Default only for absent values; explicitly saved preferences remain intact.
+    # Keep aligned with feed_preferences.CONTROL_DEFAULTS for requests without a user.
     politics: float = Field(
-        default=1.0,
+        default=0.5,
         ge=0.0,
         le=2.0,
         description="Politics multiplier: 0.0-2.0.  Applied to political content scores.",
     )
     purpose: float = Field(
         default=0.5,
-        ge=0.2,
-        le=0.8,
-        description="Purpose preference: 0.2=engaging, 0.5=balanced, 0.8=constructive.  "
+        ge=0.0,
+        le=1.0,
+        description="Purpose preference: 0=engaging, 0.5=balanced, 1=constructive.  "
         "Used to weight engaging vs constructive content.",
     )
     feed_preferences: dict[str, FeedPreferencesDocument] = Field(
@@ -120,6 +142,37 @@ class UserDocument(BaseModel):
         default=None,
         description="When the user last received an interactionSeen event for the survey post. "
         "Used to enforce the once-per-week throttle.",
+    )
+    precompute_artifacts: bool = Field(
+        default=False,
+        description="Whether expensive per-user artifacts should be precomputed. Set after "
+        "the first real interactionSeen event; cleared when the account is gone (see "
+        "account_gone_at) and set again by its next live PostSeen.",
+    )
+    account_gone_at: datetime | None = Field(
+        default=None,
+        description="When the followed-users refresh job found the Bluesky account deleted, "
+        "deactivated or taken down.  A tombstone: precompute_artifacts is cleared so no "
+        "work is done for the account, while its settings are kept.  Cleared by a live "
+        "PostSeen after this time, which marks the account as reactivated.",
+    )
+    presumed_pinned: bool = Field(
+        default=False,
+        description="Whether repeat PostSeen activity indicates the user has probably pinned "
+        "the feed. This flag is monotonic until an explicit churn policy is introduced.",
+    )
+    post_seen_days_utc: list[str] = Field(
+        default_factory=list,
+        description="Distinct UTC calendar dates with PostSeen activity in the trailing "
+        "seven-day window, formatted as YYYY-MM-DD.",
+    )
+    last_post_seen_at: datetime | None = Field(
+        default=None,
+        description="Most recent UTC server receipt time recorded for PostSeen classification.",
+    )
+    settings_visited_at: datetime | None = Field(
+        default=None,
+        description="First time the authenticated user opened the Settings experience.",
     )
     created_by_load_test: bool = Field(
         default=False,
@@ -140,14 +193,25 @@ class FeedCacheDocument(BaseModel):
     expires_at: datetime = Field(..., description="UTC expiration timestamp for this cache entry")
     items_meta: list[PipelineItemMeta] = Field(default_factory=list)
     generator_diagnostics: list[GeneratorDiagnostic] = Field(default_factory=list)
-    applied_social_radius: int | None = None
     user_did: str | None = None
     feed_name: str | None = None
     generated_at: datetime | None = None
     api_release_sha: str | None = None
-    mode: Literal["served", "preview", "accepted"] = Field(
+    mode: Literal["served", "preview", "accepted", "api"] = Field(
         default="served",
-        description="Whether this cache entry is served, hypothetical, or accepted for serving.",
+        description="Whether this cache entry is served, hypothetical, accepted for serving, "
+        "or a slate API session (POST /slate/generate).",
+    )
+    api_key_id: str | None = Field(
+        default=None,
+        description="key_id of the API key that created a slate API session. A cursor is "
+        "only honoured for the key that created it.",
+    )
+    served_from: Literal["generated", "last_load", "preview"] | None = Field(
+        default=None,
+        description="Slate API sessions: whether the slate was generated for this request, "
+        "is the user's last feed load re-shown as a preview, or is a preview handed to the "
+        "feed load after the user saved their settings.",
     )
     preference_patch: FeedPreferencesDocument | None = Field(
         default=None,
@@ -161,11 +225,45 @@ class FeedCacheDocument(BaseModel):
         default=None,
         description="Deterministic fingerprint of the effective generation preferences.",
     )
+    prefetch_started_at: datetime | None = Field(
+        default=None,
+        description="Lease on generating this session's next batch ahead of the reader; "
+        "cleared when the batch is appended or the attempt ends.",
+    )
+    pending_discards: list[str] = Field(
+        default_factory=list,
+        description="Low-score URIs from a prefetched batch, recorded as discarded only once "
+        "that batch is served (from item pending_discards_from on).",
+    )
+    pending_discards_from: int | None = Field(
+        default=None,
+        description="Offset of the first item of the prefetched batch pending_discards came from.",
+    )
     load_test: bool = Field(
         default=False,
         description="True when this cache entry was created by a load-test session. The cache "
         "collection is keyed by request_id (not user), so this tag is how "
         "scripts/load_test/cleanup.py finds and removes test-created entries.",
+    )
+
+
+class StoredSlateDocument(BaseModel):
+    """A slate API slate kept beyond its paging session.
+
+    Stored at ``users/{doc}/slate_api_slates/{key_id}:{feed_name}:{kind}``, where
+    ``kind`` is ``last_load`` (the user's last feed load, re-shown when a preview
+    has the same settings) or ``preview`` (the most recent preview, handed to the
+    next feed load with the same settings).
+    """
+
+    request_id: str
+    settings_fingerprint: str
+    slate: FeedCacheDocument
+    stored_at: datetime
+    claimed_at: datetime | None = Field(
+        default=None,
+        description="Preview only: when a feed load claimed it. Parallel requests within a "
+        "short grace period share the claim; a later load consumes the preview.",
     )
 
 
@@ -193,10 +291,12 @@ class FollowedUsersCacheDocument(BaseModel):
     The document ID is the user's ``user_doc_id``.  Replaces a live
     ``app.bsky.graph.getFollows`` walk on every feed request (see issue #83).
 
-    Two writers touch this document.  The API owns ``follows`` and rewrites it
-    on refresh; the jetstream ingester only ever appends to ``pending_adds``
-    (via ``ArrayUnion``, so it never reads first) or stamps ``invalidated_at``.
-    That split is what keeps the two writers from clobbering each other.
+    Two writers touch this document.  The API owns ``follows`` and
+    ``follow_rkeys`` and rewrites them on refresh, from the feed request path
+    or the hourly refresh job; the jetstream ingester only ever appends to
+    ``pending_add_records`` and ``pending_removes`` (via ``ArrayUnion``, so it
+    never reads first).  That split is what keeps the two writers from
+    clobbering each other.
     """
 
     follows: list[str] = Field(
@@ -217,16 +317,27 @@ class FollowedUsersCacheDocument(BaseModel):
     generated_at: datetime | None = Field(
         default=None, description="When 'follows' was fetched from Bluesky"
     )
-    pending_adds: list[str] = Field(
-        default_factory=list,
-        description="DIDs followed since the last refresh, appended by jetstream ingest.  "
-        "Merged into 'follows' on read and folded in on refresh.",
+    capped: bool = Field(
+        default=False,
+        description="True when the walk that produced 'follows' stopped at the follow cap "
+        "with follows left unread.  An unfollow whose rkey is unknown to a capped "
+        "entry was of a follow beyond the cap, so there is nothing to drop.",
     )
-    invalidated_at: datetime | None = Field(
-        default=None,
-        description="Stamped by jetstream ingest on an unfollow.  Jetstream deletes carry no "
-        "subject DID, so the entry is marked stale and reconciled by the next "
-        "refresh rather than edited in place.",
+    follow_rkeys: list[str] = Field(
+        default_factory=list,
+        description="Follow-record keys, parallel to 'follows'.  Empty when 'follows' came "
+        "from getFollows, which does not expose them (the request-path cold walk).",
+    )
+    pending_add_records: list[str] = Field(
+        default_factory=list,
+        description="Follows since the last refresh as 'rkey:did', appended by jetstream "
+        "ingest.  Merged into 'follows' on read and folded in on refresh.",
+    )
+    pending_removes: list[str] = Field(
+        default_factory=list,
+        description="Record keys of follows deleted since the last refresh, appended by "
+        "jetstream ingest.  A jetstream delete carries only the rkey, which "
+        "'follow_rkeys' maps back to the unfollowed DID; the DID is dropped on read.",
     )
     refresh_started_at: datetime | None = Field(
         default=None, description="Refresh lease; held across instances, expires on its own"
@@ -281,31 +392,16 @@ class FeedActivityDocument(BaseModel):
         default=0,
         description="Number of initial (no-cursor) feed loads recorded for this feed.",
     )
-
-
-class ApiKeyDocument(BaseModel):
-    """An issued API key stored in the ``api_keys`` collection.
-
-    The document ID in Firestore is ``key_id``.
-    The plaintext key is never stored — only the SHA-256 hash.
-    """
-
-    key_id: str = Field(..., description="8 hex chars; also the Firestore document ID")
-    key_hash: str = Field(..., description="SHA-256(full_key.encode()) as hex")
-    email: str = Field(..., description="Owner email address")
-    is_active: bool = Field(default=True, description="Whether this API key is valid and usable")
-    is_admin: bool = Field(
-        default=False, description="Whether this key may access /admin/* endpoints"
+    last_render_at: datetime | None = Field(
+        default=None,
+        description=(
+            "Most recent time the pipeline rendered this feed for the user outside "
+            "Explore: a first page or a cursor session regenerating past its batch."
+        ),
     )
-    created_at: datetime = Field(default_factory=_utcnow, description="When the key was created")
-    last_used_at: datetime = Field(
-        default_factory=_utcnow, description="Last time this key was used for an API request"
-    )
-    monthly_call_count: int = Field(
-        default=0, description="Number of API calls made this billing month"
-    )
-    monthly_period: str = Field(
-        default="", description="YYYY-MM of the current call counters; resets each month"
+    last_check_at: datetime | None = Field(
+        default=None,
+        description="Most recent AppView one-item check (limit=1) of this feed for the user.",
     )
 
 
@@ -342,6 +438,15 @@ class InteractionDocument(BaseModel):
         "signed feedContext 'lt' claim). Excluded from analytics and deletable by "
         "scripts/load_test/cleanup.py.",
     )
+    heavy_ranker_score: float | None = Field(
+        default=None,
+        description="Raw heavy-ranker score from the feedContext 'hrs' claim, before "
+        "median imputation. Missing when no actual score is known.",
+    )
+    author_did: str | None = Field(
+        default=None,
+        description="ATProto DID of the user who authored the item, if known; None when unavailable",
+    )
 
 
 class FeedDebugUserFeatures(BaseModel):
@@ -373,17 +478,18 @@ class FeedDebugScoreEntry(BaseModel):
 class FeedDebugModelScoreEntry(BaseModel):
     """One rank model's contribution to the combined ranking.
 
-    Captures the model's normalized (to [0, 1]) per-candidate scores and its
-    configured relative weight — i.e. the inputs to the weighted-average
-    combination — so the pre-politics combined score can be explained. The
-    final politics-adjusted score is captured in ``ranking``.
+    Captures the model's per-candidate blend contributions and configured
+    relative weight so the pre-politics combined score can be explained.
+    Contributions may be negative or exceed one; missing scores use the
+    model's median. The final politics-adjusted score is captured in ``ranking``.
     """
 
     model_name: str = Field(..., description="Name of the rank model, e.g. 'heavy_ranker'")
     weight: float = Field(..., description="Configured relative weight for this model")
     scores: list[FeedDebugScoreEntry] = Field(
         default_factory=list,
-        description="Per-candidate scores after normalization to [0, 1]",
+        description="Per-candidate blend contributions, with missing scores filled "
+        "from the model's median",
     )
 
 
@@ -402,7 +508,7 @@ class FeedDebugPoliticsAdjustment(BaseModel):
         le=2.0,
         description="Per-post multiplier derived from the user setting and topic score",
     )
-    score_before: float = Field(description="Combined normalized score before politics adjustment")
+    score_before: float = Field(description="Combined score before politics adjustment")
     score_after: float = Field(description="Combined score after politics adjustment")
 
 
@@ -433,6 +539,20 @@ class FeedDebugDiversificationEntry(BaseModel):
         description="Combined author+content similarity to already-selected items "
         "(0=no similarity; higher=less diverse; not capped at 1)",
     )
+    author_penalty_setting: float = Field(default=0.7, ge=0.0, le=1.0)
+    topic_penalty_setting: float = Field(default=0.7, ge=0.0, le=1.0)
+    relevance_weight: float = Field(default=0.3, ge=0.0, le=1.0)
+    author_penalty_weight: float = Field(default=0.35, ge=0.0, le=0.5)
+    topic_penalty_weight: float = Field(default=0.35, ge=0.0, le=0.5)
+
+
+class FeedDebugRankNormalization(BaseModel):
+    """A candidate's rank score before and after per-generator rescaling (#572)."""
+
+    at_uri: str
+    generator_name: str
+    score_before: float
+    score_after: float
 
 
 class FeedDebugDocument(BaseModel):
@@ -485,7 +605,7 @@ class FeedDebugDocument(BaseModel):
     )
     model_scores: list[FeedDebugModelScoreEntry] = Field(
         default_factory=list,
-        description="Per-model normalized ([0, 1]) scores and configured weight, "
+        description="Per-model blend contributions and configured weight, "
         "in the order rank models ran (empty when no ranking ran)",
     )
     politics_setting: float | None = Field(
@@ -497,6 +617,10 @@ class FeedDebugDocument(BaseModel):
     politics_adjustments: list[FeedDebugPoliticsAdjustment] = Field(
         default_factory=list,
         description="Per-candidate politics score adjustment captured during ranking",
+    )
+    rank_normalization: list[FeedDebugRankNormalization] = Field(
+        default_factory=list,
+        description="Per-generator rank-score rescaling; empty when the slate flag was off",
     )
     order_after_rank: list[str] = Field(
         default_factory=list, description="AT URIs in order after ranking, before diversification"
@@ -541,6 +665,11 @@ class DiversificationMeta(BaseModel):
     author_penalty: float = 0.0
     content_penalty: float = 0.0
     similarity_score: float = 0.0
+    author_penalty_setting: float = Field(default=0.7, ge=0.0, le=1.0)
+    topic_penalty_setting: float = Field(default=0.7, ge=0.0, le=1.0)
+    relevance_weight: float = Field(default=0.3, ge=0.0, le=1.0)
+    author_penalty_weight: float = Field(default=0.35, ge=0.0, le=0.5)
+    topic_penalty_weight: float = Field(default=0.35, ge=0.0, le=0.5)
 
 
 class GeneratorMeta(BaseModel):
@@ -565,11 +694,21 @@ class GeneratorDiagnostic(BaseModel):
 
 
 class ModelScoreMeta(BaseModel):
-    """One rank model's normalized score for a single item."""
+    """One rank model's blend contribution for an item; may be negative or exceed one."""
 
     name: str
     weight: float
-    score: float
+    score: float = Field(
+        ...,
+        description="Model's contribution to the item's combined score, which could include "
+        "post-processing like median imputation.",
+    )
+    raw_score: float | None = Field(
+        default=None,
+        description="Actual model prediction before median imputation. None for imputed "
+        "scores or older metadata without prediction provenance; score remains the "
+        "effective contribution used for ranking.",
+    )
 
 
 class PoliticsAdjustmentMeta(BaseModel):
@@ -588,6 +727,10 @@ class PipelineItemMeta(BaseModel):
     at_uri: str
     rank: int | None = None
     rank_score: float | None = None
+    normalized_rank_score: float | None = Field(
+        default=None,
+        description="rank_score rescaled within its generator; set only when the slate flag was on",
+    )
     after_rank_position: int | None = None
     generators: list[GeneratorMeta] = Field(default_factory=list)
     model_scores: list[ModelScoreMeta] = Field(default_factory=list)
@@ -596,6 +739,7 @@ class PipelineItemMeta(BaseModel):
         description="Recorded politics adjustment; absent for older or unranked items",
     )
     diversification: DiversificationMeta | None = None
+    author_did: str | None = Field(default=None, description="Author DID of the post, if available")
 
 
 class FeedSnapshotDocument(BaseModel):
@@ -622,8 +766,15 @@ class FeedSnapshotDocument(BaseModel):
     diversify: bool = False
     generator_legend: list[GeneratorMeta] = Field(default_factory=list)
     generator_diagnostics: list[GeneratorDiagnostic] = Field(default_factory=list)
-    applied_social_radius: int | None = None
     items_meta: list[PipelineItemMeta] = Field(default_factory=list)
+    page_offset: int = Field(
+        default=0,
+        description=(
+            "Position in its generated batch of the first item. Pages of one batch "
+            "share generated_at, and their snapshot writes run in the background, so "
+            "this orders pages whose writes land out of order."
+        ),
+    )
 
 
 class PopularityCacheDocument(BaseModel):

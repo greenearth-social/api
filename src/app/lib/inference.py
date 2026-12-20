@@ -5,24 +5,30 @@ towers of the two tower model, etc.
 """
 
 import asyncio
+import base64
 import logging
 import math
 import os
 import re
 import time
 from dataclasses import dataclass
-from typing import Literal, assert_never
+from typing import Literal
 from uuid import UUID
 
 import httpx
+import numpy as np
 
-from .feed_debug import current_recorder
 from .http_client import get_http_client
 from .request_context import get_request_id
 from .telemetry import timed
-from .user_history_cache import UserHistory, fetch_user_history_features
+from .user_history_cache import UserHistory
 
 logger = logging.getLogger(__name__)
+
+# Wall time of one inference HTTP call as the api sees it: request
+# serialization, network, the model, and response parsing. Compare with the
+# inference service's own predict timing to see how much is transport.
+INFERENCE_HTTP_METRIC = "inference.http.duration_ms"
 
 
 def get_metric_collector():
@@ -53,6 +59,20 @@ _post_tower_uuid_cache: dict[tuple[str, str], tuple[str, float]] = {}
 _post_tower_uuid_locks: dict[tuple[str, str], asyncio.Lock] = {}
 
 HistoryMode = Literal["actual", "empty"]
+
+
+def encode_embedding_rows(vectors: list[list[float]]) -> list[str]:
+    """Encode an embedding matrix in inference-service's compact form.
+
+    One base64 string of little-endian float32 values per row. As JSON floats
+    a ranker call's ~260 384-dim vectors are ~800 KB and a float->text->float
+    round trip on both ends; this is ~5.3 bytes per value and a memcpy. The
+    vectors are float32 at the source, so nothing is lost.
+    """
+    return [
+        base64.b64encode(np.asarray(row, dtype="<f4").tobytes()).decode("ascii")
+        for row in vectors
+    ]
 
 class InferenceResponseFormatError(RuntimeError):
     """Raised when inference-service returns a successful but malformed response."""
@@ -181,12 +201,18 @@ async def predict_user_tower_single(
     url = f"{base_url}/models/user-tower/predict"
     headers = build_inference_headers(api_key)
     payload = {
-        "history_embeddings": history_embeddings,
+        "history_embeddings_b64": encode_embedding_rows(history_embeddings),
         "history_author_dids": history_author_dids,
     }
 
     client = get_http_client()
-    async with timed(logger, "user_tower_http", n_history=len(history_embeddings)):
+    async with timed(
+        logger,
+        INFERENCE_HTTP_METRIC,
+        record_metric=True,
+        metric_attrs={"model": "user_tower"},
+        n_history=len(history_embeddings),
+    ):
         try:
             resp = await client.post(url, json=payload, headers=headers)
         except httpx.HTTPError as exc:
@@ -228,13 +254,15 @@ async def predict_user_embedding(
     The caller supplies history from the shared production history loader. This path
     never synthesizes empty history and never reads the readiness UUID cache.
     """
+    # Shared by the export endpoint and candidate retrieval. Keep the prediction
+    # actual-only here; choosing or blending a prior belongs to the generator.
     embedded_history = history.items_with_embeddings
-    like_count = len(history.items)
+    raw_like_count = history.raw_like_count
     embedding_count = len(embedded_history)
-    if not history.items:
-        return UserEmbeddingResult(like_count, embedding_count, reason="no_likes")
+    if not raw_like_count:
+        return UserEmbeddingResult(raw_like_count, embedding_count, reason="no_likes")
     if not embedded_history:
-        return UserEmbeddingResult(like_count, embedding_count, reason="no_embedded_history")
+        return UserEmbeddingResult(raw_like_count, embedding_count, reason="no_embedded_history")
     payload = await predict_user_tower_single(
         [item.embedding for item in embedded_history if item.embedding is not None],
         [item.author_did for item in embedded_history],
@@ -256,7 +284,7 @@ async def predict_user_embedding(
     if not valid:
         raise InferenceResponseFormatError("Expected finite numeric embedding coordinates")
     return UserEmbeddingResult(
-        history_like_count=like_count,
+        history_like_count=raw_like_count,
         history_embedding_count=embedding_count,
         embedding=vector,
         user_model_uuid=user_model_uuid,
@@ -279,11 +307,11 @@ async def predict_heavy_ranker_single_user(
     url = f"{base_url}/models/ranker/predict"
     headers = build_inference_headers(api_key)
     payload = {
-        "history_embeddings": history_embeddings,
+        "history_embeddings_b64": encode_embedding_rows(history_embeddings),
         "history_author_dids": history_author_dids,
         "history_liked_at_times": history_liked_at_times,
         "history_prior_cumulative_likes": history_like_counts,
-        "candidate_post_embeddings": candidate_post_embeddings,
+        "candidate_post_embeddings_b64": encode_embedding_rows(candidate_post_embeddings),
         "candidate_author_dids": candidate_author_dids,
         "candidate_prior_cumulative_likes": candidate_like_counts,
     }
@@ -291,7 +319,9 @@ async def predict_heavy_ranker_single_user(
     client = get_http_client()
     async with timed(
         logger,
-        "ranker_predict_http",
+        INFERENCE_HTTP_METRIC,
+        record_metric=True,
+        metric_attrs={"model": "ranker"},
         n_history=len(history_embeddings),
         n_candidates=len(candidate_post_embeddings)
     ):
@@ -312,80 +342,6 @@ async def predict_heavy_ranker_single_user(
         raise_inference_response_error("ranker", resp.status_code, resp.text)
     payload = _decode_inference_json("ranker", resp)
     return _extract_inference_outputs("ranker", payload)
-
-
-async def compute_user_embedding(
-    user_did: str,
-    es,
-    inference_base_url: str,
-    inference_api_key: str,
-    source: str,
-    history_mode: HistoryMode,
-    allow_empty_history: bool = True,
-) -> list[float] | None:
-    async with timed(logger, "two_tower_user_side", user_did=user_did):
-        rec = current_recorder()
-
-        # override allow_empty_history when we are running just for cold start debug feed
-        if history_mode == "empty":
-            allow_empty_history = True
-
-        match history_mode:
-            case "actual":
-                user_history_vectors: list[list[float]] = []
-                history_author_dids: list[str] = []
-                user_history = await fetch_user_history_features(es, user_did)
-                user_history_liked_uris = user_history.liked_uris
-
-                if not user_history_liked_uris:
-                    logger.info("No likes found for user %s", user_did)
-                    if rec is not None:
-                        rec.record_user_features(source, [], 0)
-                    if not allow_empty_history:
-                        return None
-                else:
-                    embedded_history = user_history.items_with_embeddings
-                    if rec is not None:
-                        rec.record_user_features(
-                            source, user_history_liked_uris, len(embedded_history)
-                        )
-                    if not embedded_history:
-                        logger.info(
-                            "No embeddings found for %d liked posts of user %s",
-                            len(user_history_liked_uris),
-                            user_did,
-                        )
-                        if not allow_empty_history:
-                            return None
-                    else:
-                        user_history_vectors = [
-                            item.embedding
-                            for item in embedded_history
-                            if item.embedding is not None
-                        ]
-                        history_author_dids = [
-                            item.author_did for item in embedded_history
-                        ]
-            case "empty":
-                user_history_vectors = []
-                history_author_dids = []
-                if rec is not None:
-                    rec.record_user_features(source, [], 0)
-            case _:
-                assert_never(history_mode)
-
-        payload = await predict_user_tower_single(
-            user_history_vectors,
-            history_author_dids,
-            base_url=inference_base_url,
-            api_key=inference_api_key,
-        )
-        output_user_embedding_list = _extract_inference_outputs("user-tower", payload)
-        if len(output_user_embedding_list) != 1:
-            raise RuntimeError(
-                f"user inference returned {len(output_user_embedding_list)} embeddings; expected 1",
-            )
-        return output_user_embedding_list[0]
 
 
 async def get_post_tower_uuid(

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -18,6 +18,7 @@ from ..documents import (
     InteractionDocument,
     PipelineItemMeta,
     SourceWeightsDocument,
+    StoredSlateDocument,
 )
 from ..lib.firestore import (
     DISCARDED_POSTS_COLLECTION,
@@ -28,13 +29,20 @@ from ..lib.firestore import (
     MAX_FEED_SNAPSHOT_DOCUMENTS,
     MAX_FEED_SNAPSHOT_ITEMS,
     SEEN_POSTS_COLLECTION,
+    SLATE_API_SLATES_COLLECTION,
     USERS_COLLECTION,
     StaleFeedPreviewError,
     _accepted_preview_diagnostics,
     _merge_feed_snapshots,
+    _post_seen_classification_update,
     accept_feed_preview,
+    api_slate_doc_id,
+    backfill_user_post_seen,
     claim_accepted_feed_slate,
+    claim_api_preview,
     delete_feed_snapshot,
+    delete_most_recent_seen_bucket,
+    get_api_slate,
     get_feed_activity,
     get_feed_debug,
     get_newer_feed_snapshot_uris,
@@ -45,13 +53,17 @@ from ..lib.firestore import (
     get_user,
     get_user_by_username,
     init_firestore_client,
+    mark_settings_visited,
     merge_feed_snapshot,
     patch_user_feed_preferences,
     prune_feed_snapshots,
     record_discarded_posts,
-    record_interaction,
+    record_interactions,
     record_seen_posts,
+    record_user_post_seen,
+    save_api_slate,
     set_user_debug_flag,
+    stamp_feed_activity,
     upsert_feed_activity,
     upsert_user,
     user_doc_id,
@@ -511,11 +523,61 @@ async def test_patch_user_feed_preferences_materializes_in_transaction():
             FeedPreferencesDocument(freshness=2),
         )
 
-    assert updated.model_dump(exclude_none=True) == {"freshness": 2, "purpose": 0.65, "politics": 1.5}
+    assert updated.model_dump(exclude_none=True) == {
+        "freshness": 2,
+        "purpose": 0.65,
+        "politics": 1.5,
+        "author_penalty": 0.7,
+        "topic_penalty": 0.7,
+    }
     doc_ref.get.assert_awaited_once_with(transaction=transaction)
     written = transaction.set.call_args.args[1]
-    assert written["feed_preferences"] == {"best-of-friends": {"freshness": 2, "purpose": 0.65, "politics": 1.5}}
+    assert written["feed_preferences"] == {
+        "best-of-friends": {
+            "freshness": 2,
+            "purpose": 0.65,
+            "politics": 1.5,
+            "author_penalty": 0.7,
+            "topic_penalty": 0.7,
+        }
+    }
     assert written["created_by_load_test"] is False
+    assert transaction.set.call_args.kwargs == {"merge": True}
+    transaction.delete.assert_called_once_with(accepted_ref)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exists", [False, True], ids=["missing-user", "unchanged-preferences"])
+async def test_patch_user_feed_preferences_always_applies_save_side_effects(exists):
+    db, _, doc_ref = _mock_firestore_client()
+    transaction = MagicMock()
+    db.transaction.return_value = transaction
+    accepted_ref = MagicMock()
+    doc_ref.collection = MagicMock()
+    doc_ref.collection.return_value.document.return_value = accepted_ref
+    doc_ref.get.return_value = _mock_doc_snapshot(
+        exists,
+        {
+            "user_did": USER_DID,
+            "created_by_load_test": True,
+            "feed_preferences": {"random": {"freshness": 2}},
+        } if exists else None,
+    )
+
+    with patch("app.lib.firestore.async_transactional", side_effect=lambda fn: fn):
+        updated = await patch_user_feed_preferences(
+            db, USER_DID, "random", FeedPreferencesDocument(freshness=2)
+        )
+
+    assert updated.freshness == 2
+    doc_ref.collection.assert_called_once_with("accepted_feed_slates")
+    doc_ref.collection.return_value.document.assert_called_once_with("random")
+    transaction.set.assert_called_once()
+    written = transaction.set.call_args.args[1]
+    assert written["user_did"] == USER_DID
+    assert written["feed_preferences"] == {"random": {"freshness": 2}}
+    assert written["created_by_load_test"] is False
+    assert isinstance(written["updated_at"], datetime)
     assert transaction.set.call_args.kwargs == {"merge": True}
     transaction.delete.assert_called_once_with(accepted_ref)
 
@@ -554,6 +616,8 @@ async def test_accept_feed_preview_stages_cache_without_rewriting_preferences(
         freshness=2,
         politics=1.0,
         purpose=0.5,
+        author_penalty=0.7,
+        topic_penalty=0.7,
     )
     cache_ref.get = AsyncMock(
         return_value=_mock_doc_snapshot(
@@ -846,7 +910,7 @@ class TestUpsertFeedActivity:
         db, doc_ref = _mock_feed_activity_client()
         doc_ref.get.return_value = _mock_doc_snapshot(False)
 
-        activity = await upsert_feed_activity(db, USER_DID, FEED_NAME)
+        activity = (await upsert_feed_activity(db, USER_DID, FEED_NAME)).activity
 
         assert activity.feed_name == FEED_NAME
         assert isinstance(activity.first_seen_at, datetime)
@@ -870,7 +934,7 @@ class TestUpsertFeedActivity:
             },
         )
 
-        activity = await upsert_feed_activity(db, USER_DID, FEED_NAME)
+        activity = (await upsert_feed_activity(db, USER_DID, FEED_NAME)).activity
 
         assert activity.last_seen_at > original_time
         doc_ref.update.assert_called_once()
@@ -892,48 +956,451 @@ class TestUpsertFeedActivity:
             },
         )
 
-        activity = await upsert_feed_activity(db, USER_DID, FEED_NAME)
+        activity = (await upsert_feed_activity(db, USER_DID, FEED_NAME)).activity
 
         assert activity.first_seen_at == original_time
 
-
-# ---------------------------------------------------------------------------
-# record_interaction
-# ---------------------------------------------------------------------------
-
-
-class TestRecordInteraction:
     @pytest.mark.asyncio
-    async def test_adds_auto_id_doc_to_interactions_collection(self):
-        db = MagicMock()
-        collection_ref = MagicMock()
-        collection_ref.add = AsyncMock()
-        db.collection.return_value = collection_ref
-
-        doc = InteractionDocument(
-            user_did=USER_DID,
-            item_uri="at://post/1",
-            event="interactionLike",
-            feed_name=FEED_NAME,
-            request_id="req-1",
+    async def test_returns_previous_state_and_stamps_render_on_initial_load(self):
+        db, doc_ref = _mock_feed_activity_client()
+        rendered = datetime(2026, 1, 1, tzinfo=UTC)
+        checked = datetime(2026, 1, 1, 0, 5, tzinfo=UTC)
+        doc_ref.get.return_value = _mock_doc_snapshot(
+            True,
+            {
+                "feed_name": FEED_NAME,
+                "first_seen_at": rendered,
+                "last_seen_at": rendered,
+                "last_render_at": rendered,
+                "last_check_at": checked,
+            },
         )
 
-        await record_interaction(db, doc)
+        result = await upsert_feed_activity(db, USER_DID, FEED_NAME)
+
+        assert result.previous is not None
+        assert result.previous.last_render_at == rendered
+        assert result.previous.last_check_at == checked
+        assert result.activity.last_render_at is not None
+        assert result.activity.last_render_at > rendered
+        assert "last_render_at" in doc_ref.update.call_args[0][0]
+
+    @pytest.mark.asyncio
+    async def test_cursor_load_does_not_stamp_render(self):
+        db, doc_ref = _mock_feed_activity_client()
+        original_time = datetime(2026, 1, 1, tzinfo=UTC)
+        doc_ref.get.return_value = _mock_doc_snapshot(
+            True,
+            {"feed_name": FEED_NAME, "first_seen_at": original_time, "last_seen_at": original_time},
+        )
+
+        await upsert_feed_activity(db, USER_DID, FEED_NAME, is_initial_load=False)
+
+        assert "last_render_at" not in doc_ref.update.call_args[0][0]
+
+    @pytest.mark.asyncio
+    async def test_first_visit_has_no_previous_state(self):
+        db, doc_ref = _mock_feed_activity_client()
+        doc_ref.get.return_value = _mock_doc_snapshot(False)
+
+        result = await upsert_feed_activity(db, USER_DID, FEED_NAME)
+
+        assert result.previous is None
+        assert result.activity.last_render_at is not None
+
+
+class TestStampFeedActivity:
+    @pytest.mark.asyncio
+    async def test_merges_only_the_named_timestamp(self):
+        db, doc_ref = _mock_feed_activity_client()
+
+        await stamp_feed_activity(db, USER_DID, FEED_NAME, "last_check_at")
+
+        doc_ref.get.assert_not_called()
+        written, kwargs = doc_ref.set.call_args[0][0], doc_ref.set.call_args[1]
+        assert kwargs == {"merge": True}
+        assert set(written) == {"feed_name", "last_check_at"}
+        assert isinstance(written["last_check_at"], datetime)
+
+
+# ---------------------------------------------------------------------------
+# record_interactions
+# ---------------------------------------------------------------------------
+
+
+def _interaction(n: int, *, score: float | None = None, author_did: str | None = None):
+    return InteractionDocument(
+        user_did=USER_DID,
+        item_uri=f"at://post/{n}",
+        event="interactionLike",
+        feed_name=FEED_NAME,
+        request_id="req-1",
+        heavy_ranker_score=score,
+        author_did=author_did,
+    )
+
+
+def _batching_db():
+    """A client whose batches remember what they were given and when they committed."""
+    db = MagicMock()
+    collection_ref = MagicMock()
+    db.collection.return_value = collection_ref
+    collection_ref.document.side_effect = lambda: MagicMock(name="auto-id ref")
+    batches: list[MagicMock] = []
+
+    def new_batch():
+        batch = MagicMock()
+        batch.commit = AsyncMock()
+        batches.append(batch)
+        return batch
+
+    db.batch.side_effect = new_batch
+    return db, collection_ref, batches
+
+
+def _written(batch: MagicMock) -> list[dict]:
+    return [call.args[1] for call in batch.set.call_args_list]
+
+
+class TestRecordInteractions:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("score", [0.0, 0.75, None])
+    @pytest.mark.parametrize("author_did", ["did:plc:author", None])
+    async def test_writes_auto_id_docs_to_interactions_collection(self, score, author_did):
+        db, collection_ref, batches = _batching_db()
+
+        await record_interactions(db, [_interaction(1, score=score, author_did=author_did)])
 
         db.collection.assert_called_once_with(INTERACTIONS_COLLECTION)
-        collection_ref.add.assert_called_once()
-        written = collection_ref.add.call_args[0][0]
+        (batch,) = batches
+        batch.commit.assert_awaited_once()
+        # A fresh auto-ID document, as ``add`` would make.
+        collection_ref.document.assert_called_once_with()
+        (written,) = _written(batch)
         assert written["user_did"] == USER_DID
         assert written["item_uri"] == "at://post/1"
         assert written["event"] == "interactionLike"
         assert written["feed_name"] == FEED_NAME
         assert written["request_id"] == "req-1"
         assert "created_at" in written
+        assert written["author_did"] == author_did
+        assert written["heavy_ranker_score"] == score
+        assert "heavy_ranker_prediction" not in written
+
+    @pytest.mark.asyncio
+    async def test_a_large_report_is_one_commit_not_one_write_per_interaction(self):
+        db, collection_ref, batches = _batching_db()
+
+        await record_interactions(db, [_interaction(n) for n in range(110)])
+
+        (batch,) = batches
+        batch.commit.assert_awaited_once()
+        assert [doc["item_uri"] for doc in _written(batch)] == [
+            f"at://post/{n}" for n in range(110)
+        ]
+        # Each interaction is still its own document.
+        assert collection_ref.document.call_count == 110
+        refs = [call.args[0] for call in batch.set.call_args_list]
+        assert len({id(ref) for ref in refs}) == 110
+
+    @pytest.mark.asyncio
+    async def test_more_than_a_batch_holds_is_split_across_commits(self):
+        db, _, batches = _batching_db()
+
+        await record_interactions(
+            db, [_interaction(n) for n in range(FIRESTORE_WRITE_BATCH_LIMIT + 1)]
+        )
+
+        assert [len(_written(batch)) for batch in batches] == [FIRESTORE_WRITE_BATCH_LIMIT, 1]
+        for batch in batches:
+            batch.commit.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_nothing_to_write_makes_no_request(self):
+        db, _, batches = _batching_db()
+
+        await record_interactions(db, [])
+
+        assert batches == []
+
+    @pytest.mark.asyncio
+    async def test_a_failed_commit_propagates(self):
+        db, _, batches = _batching_db()
+        failure = RuntimeError("firestore unavailable")
+        db.batch.side_effect = None
+        db.batch.return_value = MagicMock(commit=AsyncMock(side_effect=failure))
+
+        with pytest.raises(RuntimeError) as error:
+            await record_interactions(db, [_interaction(1)])
+
+        assert error.value is failure
+
+
+class TestPostSeenClassification:
+    def test_first_seen_day_enables_precomputation_only(self):
+        seen_at = datetime(2026, 9, 20, 10, 0, tzinfo=UTC)
+
+        update = _post_seen_classification_update(None, {seen_at.date()}, last_seen_at=seen_at)
+
+        assert update["precompute_artifacts"] is True
+        assert update["presumed_pinned"] is False
+        assert update["post_seen_days_utc"] == ["2026-09-20"]
+        assert update["last_post_seen_at"] == seen_at
+
+    def test_second_distinct_day_within_seven_days_marks_presumed_pinned(self):
+        seen_at = datetime(2026, 9, 20, 10, 0, tzinfo=UTC)
+        existing = {
+            "precompute_artifacts": True,
+            "post_seen_days_utc": ["2026-09-14"],
+        }
+
+        update = _post_seen_classification_update(
+            existing,
+            {seen_at.date()},
+            last_seen_at=seen_at,
+        )
+
+        assert update["presumed_pinned"] is True
+        assert update["post_seen_days_utc"] == ["2026-09-14", "2026-09-20"]
+
+    def test_days_seven_apart_do_not_qualify_and_old_days_are_pruned(self):
+        seen_at = datetime(2026, 9, 20, 10, 0, tzinfo=UTC)
+        update = _post_seen_classification_update(
+            {"post_seen_days_utc": ["2026-09-13"]},
+            {seen_at.date()},
+            last_seen_at=seen_at,
+        )
+
+        assert update["presumed_pinned"] is False
+        assert update["post_seen_days_utc"] == ["2026-09-20"]
+
+    def test_activity_before_a_tombstone_does_not_revive_the_account(self):
+        gone_at = datetime(2026, 11, 12, 0, 10, tzinfo=UTC)
+        seen_at = datetime(2026, 11, 1, 10, 0, tzinfo=UTC)
+
+        update = _post_seen_classification_update(
+            {"precompute_artifacts": False, "account_gone_at": gone_at},
+            {seen_at.date()},
+            last_seen_at=seen_at,
+        )
+
+        assert update["precompute_artifacts"] is False
+        assert "account_gone_at" not in update
+        assert update["post_seen_days_utc"] == ["2026-11-01"]
+
+    def test_live_activity_after_a_tombstone_revives_the_account(self):
+        gone_at = datetime(2026, 11, 12, 0, 10, tzinfo=UTC)
+        seen_at = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
+
+        update = _post_seen_classification_update(
+            {"precompute_artifacts": False, "account_gone_at": gone_at},
+            {seen_at.date()},
+            last_seen_at=seen_at,
+        )
+
+        assert update["precompute_artifacts"] is True
+        assert update["account_gone_at"] is None
+
+    def test_backfill_detects_historical_window_while_retaining_only_recent_days(self):
+        seen_at = datetime(2026, 9, 20, 10, 0, tzinfo=UTC)
+        update = _post_seen_classification_update(
+            {"presumed_pinned": False},
+            {date(2026, 1, 1), date(2026, 1, 7), seen_at.date()},
+            last_seen_at=seen_at,
+        )
+
+        assert update["presumed_pinned"] is True
+        assert update["post_seen_days_utc"] == ["2026-09-20"]
+
+    def test_true_flags_are_monotonic(self):
+        seen_at = datetime(2026, 9, 20, 10, 0, tzinfo=UTC)
+        update = _post_seen_classification_update(
+            {"precompute_artifacts": True, "presumed_pinned": True},
+            {seen_at.date()},
+            last_seen_at=seen_at,
+        )
+
+        assert update["precompute_artifacts"] is True
+        assert update["presumed_pinned"] is True
+
+    def test_backfill_preserves_a_newer_live_window_and_timestamp(self):
+        live_seen_at = datetime(2026, 9, 20, 10, 0, tzinfo=UTC)
+        historical_seen_at = datetime(2026, 1, 7, 10, 0, tzinfo=UTC)
+        update = _post_seen_classification_update(
+            {
+                "precompute_artifacts": True,
+                "post_seen_days_utc": ["2026-09-20"],
+                "last_post_seen_at": live_seen_at,
+            },
+            {date(2026, 1, 1), historical_seen_at.date()},
+            last_seen_at=historical_seen_at,
+        )
+
+        assert update["presumed_pinned"] is True
+        assert update["post_seen_days_utc"] == ["2026-09-20"]
+        assert update["last_post_seen_at"] == live_seen_at
+
+    def test_backfill_classification_is_idempotent(self):
+        last_seen_at = datetime(2026, 9, 20, 10, 0, tzinfo=UTC)
+        observed_days = {date(2026, 9, 19), date(2026, 9, 20)}
+        first = _post_seen_classification_update(
+            None,
+            observed_days,
+            last_seen_at=last_seen_at,
+        )
+        second = _post_seen_classification_update(
+            first,
+            observed_days,
+            last_seen_at=last_seen_at,
+        )
+
+        for field in (
+            "precompute_artifacts",
+            "presumed_pinned",
+            "post_seen_days_utc",
+            "last_post_seen_at",
+        ):
+            assert second[field] == first[field]
+
+    @pytest.mark.asyncio
+    async def test_repeated_same_day_seen_avoids_a_transaction_write(self):
+        seen_at = datetime(2026, 9, 20, 10, 0, tzinfo=UTC)
+        db = MagicMock()
+        ref = MagicMock()
+        ref.get = AsyncMock(
+            return_value=_mock_doc_snapshot(
+                True,
+                {
+                    "precompute_artifacts": True,
+                    "post_seen_days_utc": ["2026-09-20"],
+                },
+            )
+        )
+        db.collection.return_value.document.return_value = ref
+        transaction = MagicMock()
+        db.transaction.return_value = transaction
+
+        with patch("app.lib.firestore.async_transactional", side_effect=lambda func: func):
+            assert await record_user_post_seen(db, USER_DID, seen_at=seen_at) is False
+
+        transaction.set.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("existing", "newly_pinned"),
+        [
+            ({}, False),
+            ({"post_seen_days_utc": ["2026-09-19"]}, True),
+            ({"presumed_pinned": True, "post_seen_days_utc": ["2026-09-19"]}, False),
+        ],
+    )
+    async def test_record_post_seen_reports_only_the_pinning_transition(self, existing, newly_pinned):
+        seen_at = datetime(2026, 9, 20, 10, 0, tzinfo=UTC)
+        db = MagicMock()
+        ref = db.collection.return_value.document.return_value
+        ref.get = AsyncMock(return_value=_mock_doc_snapshot(True, existing))
+
+        with patch("app.lib.firestore.async_transactional", side_effect=lambda func: func):
+            assert await record_user_post_seen(db, USER_DID, seen_at=seen_at) is newly_pinned
+
+        transaction = db.transaction.return_value
+        expected_pinned = newly_pinned or existing.get("presumed_pinned", False)
+        assert transaction.set.call_args.args[1]["presumed_pinned"] is expected_pinned
+
+    @pytest.mark.asyncio
+    async def test_backfill_transaction_merges_with_live_values(self):
+        live_seen_at = datetime(2026, 9, 20, 10, 0, tzinfo=UTC)
+        historical_seen_at = datetime(2026, 1, 7, 10, 0, tzinfo=UTC)
+        db = MagicMock()
+        ref = MagicMock()
+        ref.get = AsyncMock(
+            return_value=_mock_doc_snapshot(
+                True,
+                {
+                    "precompute_artifacts": True,
+                    "post_seen_days_utc": ["2026-09-20"],
+                    "last_post_seen_at": live_seen_at,
+                },
+            )
+        )
+        db.collection.return_value.document.return_value = ref
+        transaction = MagicMock()
+        db.transaction.return_value = transaction
+
+        with patch("app.lib.firestore.async_transactional", side_effect=lambda func: func):
+            await backfill_user_post_seen(
+                db,
+                USER_DID,
+                {date(2026, 1, 1), historical_seen_at.date()},
+                last_seen_at=historical_seen_at,
+            )
+
+        written = transaction.set.call_args.args[1]
+        assert written["precompute_artifacts"] is True
+        assert written["presumed_pinned"] is True
+        assert written["post_seen_days_utc"] == ["2026-09-20"]
+        assert written["last_post_seen_at"] == live_seen_at
+
+
+class TestSettingsVisit:
+    @pytest.mark.asyncio
+    async def test_existing_visit_is_idempotent(self):
+        visited_at = datetime(2026, 9, 20, 10, 0, tzinfo=UTC)
+        db = MagicMock()
+        ref = MagicMock()
+        ref.get = AsyncMock(
+            return_value=_mock_doc_snapshot(True, {"settings_visited_at": visited_at})
+        )
+        db.collection.return_value.document.return_value = ref
+        transaction = MagicMock()
+        db.transaction.return_value = transaction
+
+        with patch("app.lib.firestore.async_transactional", side_effect=lambda func: func):
+            assert not await mark_settings_visited(
+                db, USER_DID, visited_at=visited_at + timedelta(days=1)
+            )
+
+        transaction.set.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_first_visit_records_the_authenticated_timestamp(self):
+        visited_at = datetime(2026, 9, 20, 10, 0, tzinfo=UTC)
+        db = MagicMock()
+        ref = MagicMock()
+        ref.get = AsyncMock(return_value=_mock_doc_snapshot(True, {"user_did": USER_DID}))
+        db.collection.return_value.document.return_value = ref
+        transaction = MagicMock()
+        db.transaction.return_value = transaction
+
+        with patch("app.lib.firestore.async_transactional", side_effect=lambda func: func):
+            assert await mark_settings_visited(db, USER_DID, visited_at=visited_at)
+
+        written = transaction.set.call_args.args[1]
+        assert written["settings_visited_at"] == visited_at
+        assert transaction.set.call_args.kwargs == {"merge": True}
 
 
 # ---------------------------------------------------------------------------
 # record_seen_posts
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_delete_seen_bucket_targets_only_current_utc_day():
+    db, doc_ref = _mock_seen_posts_write_client()
+    now = datetime(2026, 10, 15, 1, 0, tzinfo=UTC)
+
+    with patch("app.lib.firestore.datetime") as clock:
+        clock.now.return_value = now
+        await delete_most_recent_seen_bucket(db, USER_DID)
+
+    clock.now.assert_called_once_with(UTC)
+    db.collection.assert_called_once_with("users")
+    db.collection.return_value.document.assert_called_once_with(user_doc_id(USER_DID))
+    subcollection = db.collection.return_value.document.return_value.collection
+    subcollection.assert_called_once_with("seen_posts")
+    subcollection.return_value.document.assert_called_once_with("2026-10-15")
+    doc_ref.delete.assert_awaited_once_with()
 
 
 class TestRecordSeenPosts:
@@ -1219,6 +1686,35 @@ class TestGetRecentFeedDebug:
 
 class TestGetRecentFeedSnapshots:
     @pytest.mark.asyncio
+    async def test_reads_legacy_radius_metadata_without_losing_snapshot(self):
+        now = datetime.now(UTC)
+        snapshot = _feed_snapshot("legacy-request", now, ["at://a/1"])
+        snapshot.generator_diagnostics = [
+            GeneratorDiagnostic(
+                name="network_likes",
+                weight=0.2,
+                requested_count=40,
+                returned_count=12,
+                contributed_count=8,
+            )
+        ]
+        data = {**snapshot.model_dump(), "applied_social_radius": 3}
+        db = MagicMock()
+        query = MagicMock()
+        query.stream.return_value = _async_iter([_mock_doc_snapshot(True, data)])
+        collection = db.collection.return_value.document.return_value.collection.return_value
+        collection.order_by.return_value.limit.return_value = query
+
+        result = await get_recent_feed_snapshots(db, USER_DID, raise_on_error=True)
+
+        assert len(result) == 1
+        assert result[0].request_id == "legacy-request"
+        assert result[0].items == snapshot.items
+        assert result[0].items_meta == snapshot.items_meta
+        assert result[0].generator_diagnostics == snapshot.generator_diagnostics
+        assert "applied_social_radius" not in result[0].model_dump()
+
+    @pytest.mark.asyncio
     async def test_can_propagate_query_errors_to_authoritative_callers(self):
         async def failing_stream():
             raise RuntimeError("query unavailable")
@@ -1340,6 +1836,20 @@ class TestMergeFeedSnapshots:
 
         assert merged.items == ["at://a", "at://b", "at://c"]
         assert next(m for m in merged.items_meta if m.at_uri == "at://b").rank == 99
+
+    def test_orders_pages_of_one_batch_by_offset_when_written_out_of_order(self):
+        # Pages served from one cached batch share generated_at. Their snapshot
+        # writes run in the background, so page 2's can land before page 1's.
+        now = datetime.now(UTC)
+        page_two = _feed_snapshot("session-1", now, ["at://c", "at://d"]).model_copy(
+            update={"page_offset": 2}
+        )
+        page_one = _feed_snapshot("session-1", now, ["at://a", "at://b"])
+
+        merged, _ = _merge_feed_snapshots(page_two, page_one)
+
+        assert merged.items == ["at://a", "at://b", "at://c", "at://d"]
+        assert merged.page_offset == 0
 
     def test_orders_out_of_order_background_writes(self):
         now = datetime.now(UTC)
@@ -1564,3 +2074,350 @@ class TestDeleteFeedSnapshot:
             "session-1"
         )
         doc_ref.delete.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# Slate API: last feed load and settings preview
+# ---------------------------------------------------------------------------
+
+API_KEY_ID = "key12345"
+API_FEED = "partner-feed"
+
+
+def _api_slate(**overrides) -> FeedCacheDocument:
+    now = datetime.now(UTC)
+    values = {
+        "items": ["at://preview/one", "at://preview/two"],
+        "user_did": USER_DID,
+        "feed_name": API_FEED,
+        "generated_at": now - timedelta(minutes=3),
+        "expires_at": now - timedelta(minutes=1),
+        "mode": "preview",
+        "api_key_id": API_KEY_ID,
+        "served_from": "generated",
+        "preference_fingerprint": "fp-1",
+    }
+    values.update(overrides)
+    return FeedCacheDocument(**values)
+
+
+def _stored(slate: FeedCacheDocument | None = None, **overrides) -> dict:
+    doc = StoredSlateDocument(
+        request_id="rid-1",
+        settings_fingerprint="fp-1",
+        slate=slate or _api_slate(),
+        stored_at=datetime.now(UTC),
+    ).model_dump()
+    doc.update(overrides)
+    return doc
+
+
+def _api_slate_db(*snapshots):
+    """A db whose stored-slate document returns *snapshots* on successive reads."""
+    db = MagicMock()
+    transaction = MagicMock()
+    db.transaction.return_value = transaction
+    users_collection = MagicMock()
+    cache_collection = MagicMock()
+    db.collection.side_effect = lambda name: (
+        users_collection if name == USERS_COLLECTION else cache_collection
+    )
+    user_ref = MagicMock()
+    users_collection.document.return_value = user_ref
+    slates_collection = MagicMock()
+    user_ref.collection.return_value = slates_collection
+    ref = MagicMock()
+    slates_collection.document.return_value = ref
+    cache_ref = MagicMock()
+    cache_collection.document.return_value = cache_ref
+    ref.get = AsyncMock(side_effect=list(snapshots))
+    ref.set = AsyncMock()
+    ref.delete = AsyncMock()
+    return db, transaction, user_ref, slates_collection, ref, cache_ref
+
+
+async def _claim(db, fingerprint="fp-1"):
+    return await claim_api_preview(
+        db,
+        USER_DID,
+        api_key_id=API_KEY_ID,
+        feed_name=API_FEED,
+        settings_fingerprint=fingerprint,
+    )
+
+
+def test_api_slate_doc_ids_are_per_key_feed_and_kind():
+    assert api_slate_doc_id(API_KEY_ID, "your-feed", "last_load") == "key12345:your-feed:last_load"
+    assert api_slate_doc_id(API_KEY_ID, "your-feed", "preview") == "key12345:your-feed:preview"
+
+
+@pytest.mark.asyncio
+async def test_save_and_get_api_slate_round_trip():
+    db, _, user_ref, slates_collection, ref, _ = _api_slate_db()
+    stored = StoredSlateDocument.model_validate(_stored())
+
+    await save_api_slate(
+        db, USER_DID, api_key_id=API_KEY_ID, feed_name=API_FEED, kind="last_load", stored=stored
+    )
+
+    user_ref.collection.assert_called_with(SLATE_API_SLATES_COLLECTION)
+    slates_collection.document.assert_called_with("key12345:partner-feed:last_load")
+    written = ref.set.await_args.args[0]
+    assert "claimed_at" not in written
+
+    ref.get = AsyncMock(return_value=_mock_doc_snapshot(True, written))
+    got = await get_api_slate(
+        db, USER_DID, api_key_id=API_KEY_ID, feed_name=API_FEED, kind="last_load"
+    )
+    assert got == stored
+
+
+@pytest.mark.asyncio
+async def test_get_api_slate_missing_or_unreadable_is_none():
+    db, *_ = _api_slate_db(_mock_doc_snapshot(False), _mock_doc_snapshot(True, {"bad": 1}))
+    for _ in range(2):
+        assert (
+            await get_api_slate(
+                db, USER_DID, api_key_id=API_KEY_ID, feed_name=API_FEED, kind="preview"
+            )
+            is None
+        )
+
+
+@pytest.mark.asyncio
+async def test_claim_api_preview_serves_once_with_grace_then_consumes():
+    db, transaction, _, slates_collection, ref, cache_ref = _api_slate_db(
+        _mock_doc_snapshot(True, _stored()),
+        _mock_doc_snapshot(True, _stored(claimed_at=datetime.now(UTC))),
+        _mock_doc_snapshot(True, _stored(claimed_at=datetime.now(UTC) - timedelta(seconds=6))),
+    )
+    now = datetime.now(UTC)
+
+    with patch("app.lib.firestore.async_transactional", side_effect=lambda fn: fn):
+        assert await _claim(db) == ("rid-1", "served")
+        assert await _claim(db) == ("rid-1", "served")
+        assert await _claim(db) == (None, "consumed")
+
+    slates_collection.document.assert_called_with("key12345:partner-feed:preview")
+    cache_write = next(c for c in transaction.set.call_args_list if c.args[0] is cache_ref)
+    materialized = cache_write.args[1]
+    assert materialized["mode"] == "api"
+    assert materialized["served_from"] == "preview"
+    assert materialized["api_key_id"] == API_KEY_ID
+    assert materialized["items"] == ["at://preview/one", "at://preview/two"]
+    assert materialized["expires_at"] > now + timedelta(minutes=9)
+    claim_write = next(c for c in transaction.set.call_args_list if c.args[0] is ref)
+    assert claim_write.kwargs == {"merge": True}
+    transaction.delete.assert_called_once_with(ref)
+
+
+@pytest.mark.asyncio
+async def test_claim_api_preview_drops_preview_when_settings_differ():
+    db, transaction, _, _, ref, _ = _api_slate_db(_mock_doc_snapshot(True, _stored()))
+
+    with patch("app.lib.firestore.async_transactional", side_effect=lambda fn: fn):
+        assert await _claim(db, fingerprint="fp-2") == (None, "settings_changed")
+
+    transaction.set.assert_not_called()
+    transaction.delete.assert_called_once_with(ref)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides",
+    [{"api_key_id": "otherkey"}, {"feed_name": "other-feed"}, {"user_did": "did:plc:other"}],
+)
+async def test_claim_api_preview_rejects_foreign_previews(overrides):
+    db, transaction, _, _, ref, _ = _api_slate_db(
+        _mock_doc_snapshot(True, _stored(_api_slate(**overrides)))
+    )
+
+    with patch("app.lib.firestore.async_transactional", side_effect=lambda fn: fn):
+        assert await _claim(db) == (None, "invalid")
+
+    transaction.set.assert_not_called()
+    transaction.delete.assert_called_once_with(ref)
+
+
+@pytest.mark.asyncio
+async def test_claim_api_preview_with_no_preview():
+    db, transaction, *_ = _api_slate_db(_mock_doc_snapshot(False))
+
+    with patch("app.lib.firestore.async_transactional", side_effect=lambda fn: fn):
+        assert await _claim(db) == (None, "none")
+
+    transaction.set.assert_not_called()
+    transaction.delete.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Presets (frontend#144): the key is stored as sent, reported only while it matches
+# ---------------------------------------------------------------------------
+
+
+def _preset_bundle(key: str = "calmer", **changes) -> FeedPreferencesDocument:
+    from ..feed_presets import preset_definition
+
+    definition = preset_definition("your-feed", key)
+    assert definition is not None
+    return definition.model_copy(update=changes)
+
+
+def _preset_patch_db(stored_user: dict | None) -> tuple[MagicMock, MagicMock]:
+    db, _, doc_ref = _mock_firestore_client()
+    transaction = MagicMock()
+    db.transaction.return_value = transaction
+    doc_ref.collection = MagicMock()
+    doc_ref.get.return_value = _mock_doc_snapshot(stored_user is not None, stored_user)
+    return db, transaction
+
+
+async def _patch_your_feed(db: MagicMock, patch_doc: FeedPreferencesDocument):
+    with patch("app.lib.firestore.async_transactional", side_effect=lambda fn: fn):
+        return await patch_user_feed_preferences(db, USER_DID, "your-feed", patch_doc)
+
+
+def _written_your_feed(transaction: MagicMock) -> dict:
+    transaction.set.assert_called_once()
+    assert transaction.set.call_args.kwargs == {"merge": True}
+    return transaction.set.call_args.args[1]["feed_preferences"]["your-feed"]
+
+
+@pytest.mark.asyncio
+async def test_patch_user_feed_preferences_stores_and_reports_a_matching_preset():
+    db, transaction = _preset_patch_db({"user_did": USER_DID})
+
+    updated = await _patch_your_feed(db, _preset_bundle(preset="calmer"))
+
+    assert updated.preset == "calmer"
+    assert _written_your_feed(transaction) == {
+        **_preset_bundle().model_dump(exclude_none=True),
+        "preset": "calmer",
+    }
+
+
+@pytest.mark.asyncio
+async def test_patch_user_feed_preferences_stores_a_non_matching_preset_as_sent():
+    db, transaction = _preset_patch_db({"user_did": USER_DID})
+
+    updated = await _patch_your_feed(db, FeedPreferencesDocument(freshness=2, preset="calmer"))
+
+    assert updated.preset is None
+    assert _written_your_feed(transaction)["preset"] == "calmer"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "patch_doc",
+    [FeedPreferencesDocument(freshness=3), FeedPreferencesDocument(freshness=3, preset=None)],
+    ids=["missing", "null"],
+)
+async def test_patch_user_feed_preferences_clears_a_stored_preset_with_explicit_null(patch_doc):
+    stored = {**_preset_bundle().model_dump(exclude_none=True), "preset": "calmer"}
+    db, transaction = _preset_patch_db(
+        {"user_did": USER_DID, "feed_preferences": {"your-feed": stored}}
+    )
+
+    updated = await _patch_your_feed(db, patch_doc)
+
+    assert updated.preset is None
+    written = _written_your_feed(transaction)
+    assert "preset" in written and written["preset"] is None
+    assert written["freshness"] == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored_user",
+    [
+        None,
+        {"user_did": USER_DID},
+        {"user_did": USER_DID, "feed_preferences": {"your-feed": {"freshness": 2}}},
+        {"user_did": USER_DID, "feed_preferences": {"your-feed": {"preset": None}}},
+    ],
+    ids=["missing-user", "no-saved-feed", "never-picked", "already-cleared"],
+)
+async def test_patch_user_feed_preferences_writes_no_preset_field_without_a_stored_key(
+    stored_user,
+):
+    db, transaction = _preset_patch_db(stored_user)
+
+    updated = await _patch_your_feed(db, FeedPreferencesDocument(freshness=4))
+
+    assert updated.preset is None
+    assert "preset" not in _written_your_feed(transaction)
+
+
+def _preset_accept_db(
+    stored: FeedPreferencesDocument, effective: FeedPreferencesDocument
+) -> tuple[MagicMock, MagicMock, MagicMock]:
+    now = datetime.now(UTC)
+    db = MagicMock()
+    transaction = MagicMock()
+    db.transaction.return_value = transaction
+    users_collection = MagicMock()
+    cache_collection = MagicMock()
+    db.collection.side_effect = lambda name: (
+        users_collection if name == USERS_COLLECTION else cache_collection
+    )
+    user_ref = MagicMock()
+    cache_ref = MagicMock()
+    users_collection.document.return_value = user_ref
+    cache_collection.document.return_value = cache_ref
+    user_ref.collection.return_value.document.return_value = MagicMock()
+    cache_ref.get = AsyncMock(
+        return_value=_mock_doc_snapshot(
+            True,
+            FeedCacheDocument(
+                items=[],
+                user_did=USER_DID,
+                feed_name="your-feed",
+                generated_at=now,
+                expires_at=now + timedelta(minutes=5),
+                mode="preview",
+                preference_patch=FeedPreferencesDocument(freshness=2),
+                effective_preferences=effective,
+            ).model_dump(),
+        )
+    )
+    user_ref.get = AsyncMock(
+        return_value=_mock_doc_snapshot(
+            True,
+            {
+                "user_did": USER_DID,
+                "feed_preferences": {"your-feed": stored.model_dump(exclude_none=True)},
+            },
+        )
+    )
+    return db, transaction, user_ref
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("saved", "expected"),
+    [(_preset_bundle(), "calmer"), (_preset_bundle(freshness=5), None)],
+    ids=["still-matches", "changed-since"],
+)
+async def test_accept_feed_preview_reports_the_stored_preset_without_writing_it(saved, expected):
+    db, transaction, user_ref = _preset_accept_db(
+        saved.model_copy(update={"preset": "calmer"}), saved
+    )
+
+    with patch("app.lib.firestore.async_transactional", side_effect=lambda fn: fn):
+        result = await accept_feed_preview(
+            db,
+            USER_DID,
+            "your-feed",
+            "preview-id",
+            FeedPreferencesDocument(freshness=2),
+            [],
+            ttl_seconds=600,
+        )
+
+    assert result is not None
+    preferences, _ = result
+    assert preferences.preset == expected
+    assert preferences.model_dump(exclude={"preset"}) == saved.model_dump(exclude={"preset"})
+    assert transaction.set.call_count == 2
+    assert all(call.args[0] is not user_ref for call in transaction.set.call_args_list)
+    transaction.delete.assert_not_called()

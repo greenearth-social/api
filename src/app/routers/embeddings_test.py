@@ -12,7 +12,12 @@ from fastapi.testclient import TestClient
 
 from .. import security
 from ..lib import inference, user_history_cache
-from ..lib.embeddings import MINILM_L12_EMBEDDING_DIM, MINILM_L12_EMBEDDING_FIELD
+from ..lib.embeddings import (
+    MINILM_L12_EMBEDDING_DIM,
+    MINILM_L12_EMBEDDING_FIELD,
+    decode_float32_b64,
+    encode_float32_b64,
+)
 from ..lib.user_history_cache import UserHistory, UserHistoryItem
 from ..main import app
 from ..security import verify_api_key
@@ -26,6 +31,7 @@ DID = "did:plc:viewer"
 
 def _history(vector=VECTOR):
     return UserHistory(
+        raw_like_count=1,
         items=[
             UserHistoryItem(
                 at_uri="at://post/1",
@@ -66,8 +72,8 @@ def client(monkeypatch):
     # Repository conftest.py bypasses API-key auth for ordinary tests. Replace the
     # external clients/history here, but exercise real routing and inference parsing.
     es = Mock(spec=["search"])
-    monkeypatch.setattr(app.state, "es", es, raising=False)
-    monkeypatch.setattr(app.state, "firestore", object(), raising=False)
+    monkeypatch.setitem(app.state._state, "es", es)
+    monkeypatch.setitem(app.state._state, "firestore", object())
     monkeypatch.setattr(
         embeddings, "get_inference_settings", lambda: ("https://inference", "secret")
     )
@@ -111,7 +117,7 @@ def test_export_propagates_actual_pair_and_history_without_candidate_search(
     prediction = _mock_prediction_request()
     prediction.assert_awaited_once()
     assert prediction.call_args.kwargs["json"] == {
-        "history_embeddings": [VECTOR],
+        "history_embeddings_b64": [encode_float32_b64(VECTOR)],
         "history_author_dids": ["did:plc:author"],
     }
     assert "timeout" not in prediction.call_args.kwargs
@@ -122,13 +128,16 @@ def test_export_propagates_actual_pair_and_history_without_candidate_search(
 
 
 @pytest.mark.parametrize(
-    "history,reason",
+    "history,reason,like_count",
     [
-        (UserHistory(items=[]), "no_likes"),
-        (_history(None), "no_embedded_history"),
+        (UserHistory(items=[], raw_like_count=0), "no_likes", 0),
+        (_history(None), "no_embedded_history", 1),
+        (UserHistory(items=[], raw_like_count=80), "no_embedded_history", 80),
     ],
 )
-def test_missing_history_skips_inference_and_excludes_vectors(client, monkeypatch, history, reason):
+def test_missing_history_skips_inference_and_excludes_vectors(
+    client, monkeypatch, history, reason, like_count
+):
     monkeypatch.setattr(
         embeddings, "fetch_user_history_features", AsyncMock(return_value=history)
     )
@@ -137,7 +146,7 @@ def test_missing_history_skips_inference_and_excludes_vectors(client, monkeypatc
     body = response.json()
     assert body["status"] == "skipped"
     assert body["reason"] == reason
-    assert body["history_like_count"] == len(history.items)
+    assert body["history_like_count"] == like_count
     assert body["history_embedding_count"] == 0
     assert not {"embedding", "dimension", "user_model_uuid", "post_model_uuid"} & body.keys()
     _mock_prediction_request().assert_not_called()
@@ -152,7 +161,7 @@ def test_authentication_uses_existing_api_key_header(client, monkeypatch):
     assert response.status_code == 401
     cast(AsyncMock, embeddings.fetch_user_history_features).assert_not_called()
     _mock_prediction_request().assert_not_called()
-    authenticate.return_value = SimpleNamespace(key_id="valid")
+    authenticate.return_value = SimpleNamespace(key_id="valid", scopes=["default"])
     response = client.post(
         "/embeddings/user", json={"user_did": DID}, headers={"X-API-Key": "a-key"}
     )
@@ -306,7 +315,7 @@ def test_dimension_comes_from_vector_and_uuid_format_is_canonical(client, vector
 def test_real_history_path_uses_production_preparation_and_best_effort_hydration(
     client, monkeypatch, failed_index
 ):
-    # Restore the real history loader for this test. It uses the latest 64 likes,
+    # Restore the real history loader for this test. It uses the latest 80 likes,
     # hydrates posts and replies, and can continue with one failed hydration index.
     monkeypatch.setattr(
         embeddings,
@@ -358,7 +367,7 @@ def test_real_history_path_uses_production_preparation_and_best_effort_hydration
         assert response.json()["history_embedding_count"] == (2 if failed_index is None else 1)
     assert app.state.es.search.await_count == 6
     first = app.state.es.search.call_args_list[0].kwargs
-    assert first["size"] == 64
+    assert first["size"] == 80
     assert first["routing"] == DID
     assert first["sort"] == [{"created_at": "desc"}]
     call = _mock_prediction_request().call_args.kwargs["json"]
@@ -371,4 +380,6 @@ def test_real_history_path_uses_production_preparation_and_best_effort_hydration
         if index != failed_index
     ]
     assert call["history_author_dids"] == [author for _, author, _ in expected]
-    assert call["history_embeddings"] == [vector for _, _, vector in expected]
+    assert [decode_float32_b64(row) for row in call["history_embeddings_b64"]] == [
+        vector for _, _, vector in expected
+    ]

@@ -301,8 +301,8 @@ async def test_delete_suffixed_buckets_skips_flagged_user():
 
 
 @pytest.mark.asyncio
-async def test_delete_suffixed_buckets_skips_absent_user():
-    # Already recursive-deleted (or never created): nothing to do.
+async def test_delete_suffixed_buckets_cleans_subcollection_without_parent_user():
+    # Slate loads can write a subcollection without creating its parent user.
     from app.lib.firestore import LOAD_TEST_BUCKET_SUFFIX, SEEN_POSTS_COLLECTION
 
     lt = _bucket_doc("2026-06-02" + LOAD_TEST_BUCKET_SUFFIX)
@@ -310,8 +310,8 @@ async def test_delete_suffixed_buckets_skips_absent_user():
 
     count = await cleanup._delete_suffixed_buckets(db, {"did:plc:a"}, execute=True)
 
-    assert count == 0
-    lt.reference.delete.assert_not_called()
+    assert count == 1
+    lt.reference.delete.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -323,3 +323,37 @@ async def test_run_refuses_without_users_or_force():
     )
     with pytest.raises(SystemExit):
         await cleanup.run(args)
+
+
+def _make_follows_db(users: dict[str, dict], cached: set[str]):
+    """Mock ``users`` and ``followed_users_cache`` documents, recording cache deletes."""
+    deleted: list[str] = []
+
+    def _collection(name):
+        def _document(doc_id):
+            present = doc_id in (users if name == cleanup.USERS_COLLECTION else cached)
+            snap = MagicMock(exists=present)
+            snap.to_dict.return_value = users.get(doc_id) if present else None
+            ref = MagicMock(get=AsyncMock(return_value=snap))
+            ref.delete = AsyncMock(side_effect=lambda: deleted.append(f"{name}/{doc_id}"))
+            return ref
+
+        return MagicMock(document=MagicMock(side_effect=_document))
+
+    return MagicMock(collection=MagicMock(side_effect=_collection)), deleted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("execute", [True, False])
+async def test_delete_follow_caches_spares_real_users(execute):
+    db, deleted = _make_follows_db(
+        users={"real": {"created_by_load_test": False}, "made": {"created_by_load_test": True}},
+        cached={"real", "made", "stranger"},
+    )
+    dids = {f"did:plc:{name}" for name in ("real", "made", "stranger", "uncached")}
+
+    count = await cleanup._delete_follow_caches(db, dids, execute)
+
+    assert count == 2
+    expected = ["followed_users_cache/made", "followed_users_cache/stranger"]
+    assert sorted(deleted) == (expected if execute else [])

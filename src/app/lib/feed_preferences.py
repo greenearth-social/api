@@ -9,7 +9,7 @@ from ..documents import (
     SourceWeightsDocument,
     UserDocument,
 )
-from ..feeds import FEEDS, SOCIAL_RADIUS_PRESETS_WITH_NETWORK_LIKES
+from ..feeds import FEEDS, SOCIAL_RADIUS_PRESETS
 from ..models import FeedControlName
 
 DEFAULT_SOURCE_WEIGHTS = SourceWeightsDocument(
@@ -19,20 +19,24 @@ DEFAULT_SOURCE_WEIGHTS = SourceWeightsDocument(
     popular=0.25,
 )
 
-CONTROL_DEFAULTS: dict[FeedControlName, int | float | SourceWeightsDocument] = {
+CONTROL_DEFAULTS: dict[FeedControlName, int | float | bool | SourceWeightsDocument] = {
     "source_weights": DEFAULT_SOURCE_WEIGHTS,
     "social_radius": 3,
     "freshness": 5,
-    "politics": 1.0,
+    # Match UserDocument's missing-value default. Resolution still prefers saved
+    # per-feed or legacy user values, so this does not migrate existing settings.
+    "politics": 0.5,
     "purpose": 0.5,
+    "author_penalty": 0.7,
+    "topic_penalty": 0.7,
 }
 
 
 def source_weights_for_social_radius(social_radius: int) -> SourceWeightsDocument:
     """Translate a legacy Social Radius preset into the atomic source shape."""
-    generators = SOCIAL_RADIUS_PRESETS_WITH_NETWORK_LIKES.get(
+    generators = SOCIAL_RADIUS_PRESETS.get(
         social_radius,
-        SOCIAL_RADIUS_PRESETS_WITH_NETWORK_LIKES[3],
+        SOCIAL_RADIUS_PRESETS[3],
     )
     by_name = {generator.name: generator.weight for generator in generators}
     return SourceWeightsDocument(
@@ -61,7 +65,7 @@ def resolve_feed_preferences(
     """Resolve stored values, legacy fallbacks, and defaults for one feed."""
     source = preference_source(feed_name)
     stored = user.feed_preferences.get(source) if user is not None else None
-    values: dict[str, int | float | SourceWeightsDocument] = {}
+    values: dict[str, int | float | bool | SourceWeightsDocument] = {}
 
     for control in configured_controls(feed_name):
         if control == "source_weights":
@@ -80,11 +84,30 @@ def resolve_feed_preferences(
         elif user is not None:
             # Legacy flat preferences initialize every applicable feed until
             # that feed's resolved values are materialized by its first patch.
-            values[control] = getattr(user, control)
+            values[control] = getattr(user, control, CONTROL_DEFAULTS[control])
         else:
             values[control] = CONTROL_DEFAULTS[control]
 
     return FeedPreferencesDocument.model_validate(values)
+
+
+def has_saved_feed_preferences(user: UserDocument) -> bool:
+    """Recognize public-feed entries and legacy values that indicate a save."""
+    if any(
+        preference_source(feed_name) in user.feed_preferences
+        for feed_name, feed in FEEDS.items()
+        if feed.public and feed.controls
+    ):
+        return True
+
+    # Older user creation wrote flat defaults to Firestore. A value that
+    # matches any shipped default is ambiguous without a saved feed entry.
+    return (
+        user.social_radius not in (2, CONTROL_DEFAULTS["social_radius"])
+        or user.freshness not in (2, CONTROL_DEFAULTS["freshness"])
+        or user.politics not in (1.0, CONTROL_DEFAULTS["politics"])
+        or user.purpose != CONTROL_DEFAULTS["purpose"]
+    )
 
 
 @overload
@@ -107,7 +130,7 @@ def control_value(
 def control_value(
     user: UserDocument | None,
     feed_name: str,
-    control: Literal["politics", "purpose"],
+    control: Literal["politics", "purpose", "author_penalty", "topic_penalty"],
 ) -> float: ...
 
 
@@ -115,7 +138,7 @@ def control_value(
     user: UserDocument | None,
     feed_name: str,
     control: FeedControlName,
-) -> int | float | SourceWeightsDocument:
+) -> int | float | bool | SourceWeightsDocument:
     """Resolve one value, returning its default when the feed does not expose it."""
     if control not in configured_controls(feed_name):
         return CONTROL_DEFAULTS[control]

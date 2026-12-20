@@ -6,6 +6,8 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field, model_validator
 
+from .models import PresetKey
+
 # ---------------------------------------------------------------------------
 # GET /api/feeds
 # ---------------------------------------------------------------------------
@@ -16,7 +18,6 @@ class FeedSummary(BaseModel):
     generated_at: datetime
     feed_name: str
     api_release_sha: str | None = None
-    applied_social_radius: int | None = None
     generator_diagnostics: list[GeneratorDiagnosticView] = Field(default_factory=list)
 
 
@@ -70,11 +71,17 @@ class DiversificationView(BaseModel):
     score: float
     author_penalty: float = 0.0
     content_penalty: float = 0.0
+    author_penalty_setting: float = Field(default=0.7, ge=0.0, le=1.0)
+    topic_penalty_setting: float = Field(default=0.7, ge=0.0, le=1.0)
+    relevance_weight: float = Field(default=0.3, ge=0.0, le=1.0)
+    author_penalty_weight: float = Field(default=0.35, ge=0.0, le=0.5)
+    topic_penalty_weight: float = Field(default=0.35, ge=0.0, le=0.5)
 
 
 class MediaView(BaseModel):
     image_urls: list[str] = Field(default_factory=list)
     video_url: str | None = None
+    video_thumbnail_url: str | None = None
     link_card_url: str | None = None
     link_card_title: str | None = None
     link_card_description: str | None = None
@@ -113,6 +120,8 @@ class FeedDetailResponse(BaseModel):
     stored_item_count: int = 0
     displayed_item_count: int = 0
     publicly_filtered_count: int = 0
+    blocked_item_count: int = 0
+    block_check_unavailable_count: int = 0
     unavailable_count: int = 0
     partial_item_count: int = 0
     generator_diagnostics: list[GeneratorDiagnosticView] = Field(default_factory=list)
@@ -137,10 +146,11 @@ class SourceWeights(BaseModel):
     network_likes: float = Field(default=0.0, ge=0.0, le=1.0)
     authors_topics: float = Field(ge=0.0, le=1.0)
     popular: float = Field(ge=0.0, le=1.0)
+    llm: float = Field(default=0.0, ge=0.0, le=1.0)
 
     @model_validator(mode="after")
     def weights_sum_to_one(self) -> SourceWeights:
-        total = self.following + self.network_likes + self.authors_topics + self.popular
+        total = self.following + self.network_likes + self.authors_topics + self.popular + self.llm
         if abs(total - 1.0) > 1e-6:
             raise ValueError("source weights must sum to 1.0")
         return self
@@ -152,7 +162,12 @@ class FeedPreferences(BaseModel):
     source_weights: SourceWeights | None = None
     freshness: int | None = Field(default=None, ge=0, le=5)
     politics: float | None = Field(default=None, ge=0.0, le=2.0)
-    purpose: float | None = Field(default=None, ge=0.2, le=0.8)
+    purpose: float | None = Field(default=None, ge=0.0, le=1.0)
+    author_penalty: float | None = Field(default=None, ge=0.0, le=1.0)
+    topic_penalty: float | None = Field(default=None, ge=0.0, le=1.0)
+    # Not a control. Requests: the preset picked, or null after a manual change.
+    # Responses: present only while the controls match its current definition.
+    preset: PresetKey | None = None
 
 
 class AcceptFeedPreviewRequest(BaseModel):
@@ -170,3 +185,17 @@ class AcceptedFeedPreviewResponse(BaseModel):
 
 class PreferencesResponse(BaseModel):
     feeds: dict[str, FeedPreferences]
+
+
+# ---------------------------------------------------------------------------
+# GET /api/feeds/presets
+# ---------------------------------------------------------------------------
+
+
+class FeedPresetView(BaseModel):
+    key: PresetKey
+    preferences: FeedPreferences
+
+
+class PresetsResponse(BaseModel):
+    feeds: dict[str, list[FeedPresetView]]
