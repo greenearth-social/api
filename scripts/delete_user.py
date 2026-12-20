@@ -192,10 +192,10 @@ async def delete_user_data(db, did: str, execute: bool, auth_backend) -> list[St
             ),
         )
     )
-    for name in (INTERACTIONS_COLLECTION, FEED_CACHE_COLLECTION):
-        query = db.collection(name).where(filter=FieldFilter("user_did", "==", did))
+    for name, field in ((INTERACTIONS_COLLECTION, "user_did"), (FEED_CACHE_COLLECTION, "user_did"), ("feedback", "uid")):
+        query = db.collection(name).where(filter=FieldFilter(field, "==", did))
         results.append(
-            StoreResult(f"firestore {name} where user_did", await _delete_query(db, query, execute))
+            StoreResult(f"firestore {name} where {field}", await _delete_query(db, query, execute))
         )
     return results
 
@@ -243,6 +243,8 @@ async def run(args: argparse.Namespace, db, auth_backend) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.execute:
+        sys.exit("Execution disabled until the OAuth revocation guard is installed.")
     _configure_environment(args.environment)
     print(
         "Target: project="
