@@ -1,5 +1,5 @@
 from typing import Annotated
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, status
@@ -10,6 +10,7 @@ from .lib.api_keys import generate_key, get_usage_meter
 from .main import app
 from .security import (
     RequireAdminApiKey,
+    RequireAdminOrUser,
     RequireApiKey,
     require_api_scope,
     verify_admin_api_key,
@@ -108,6 +109,10 @@ def scope_client(key_lookup, key_ref, endpoint):
     auth_app.state.firestore = MagicMock()
     auth_app.state.firestore.collection.return_value.document.return_value = key_ref
     default_router = APIRouter(dependencies=[Depends(verify_api_key)])
+
+    @auth_app.get("/revoke")
+    async def revoke(caller: RequireAdminOrUser):
+        return caller.actor
 
     @auth_app.get("/default")
     async def default_access(key_id: RequireApiKey):
@@ -251,3 +256,28 @@ class TestVerifyAdminApiKey:
 
         assert response.status_code == 200
         assert response.json() == {"key_id": key_id}
+
+
+def test_revoke_scope_is_not_administration(scope_client, key_credentials, key_doc):
+    key_doc.scopes = ["user-config"]
+    headers = {"Authorization": "Bearer valid", "X-API-Key": key_credentials[1]}
+    with patch("app.lib.firebase_auth.auth.verify_id_token", return_value={"uid": "did:web:example.org"}):
+        assert scope_client.get("/revoke", headers=headers).status_code == 403
+        headers["X-API-Key"] = "bad"
+        assert scope_client.get("/revoke", headers=headers).status_code == 401
+        del headers["X-API-Key"]
+        assert scope_client.get("/revoke", headers=headers).json() == "user:did:web:example.org"
+
+
+def test_revoke_admin_key(scope_client, key_credentials, key_doc):
+    key_doc.is_admin = True
+    headers = {"X-API-Key": key_credentials[1]}
+    assert scope_client.get("/revoke", headers=headers).json() == "admin:" + key_doc.key_id
+
+
+def test_revoked_key_cannot_reuse_cached_admin_permission(scope_client, key_credentials, key_doc, key_lookup):
+    key_doc.is_admin = True
+    headers = {"X-API-Key": key_credentials[1]}
+    assert scope_client.get("/admin", headers=headers).status_code == 200
+    key_lookup.return_value = key_doc.model_copy(update={"is_active": False})
+    assert scope_client.get("/revoke", headers=headers).status_code == 401

@@ -39,7 +39,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 from .routers import (
-    candidates, diversify, embeddings, feed_transparency, health, llm_query_vectors, rank,
+    candidates, diversify, embeddings, feed_transparency, health, llm_query_vectors, oauth, rank,
     redirect, skylight, slate, telemetry, user_preferences, xrpc,
 )
 from .security import RequireApiKey
@@ -578,6 +578,7 @@ app.include_router(embeddings.router)
 app.include_router(diversify.router)
 app.include_router(feed_transparency.router)
 app.include_router(health.router)
+app.include_router(oauth.router)
 app.include_router(llm_query_vectors.router)
 app.include_router(rank.router)
 app.include_router(skylight.router)

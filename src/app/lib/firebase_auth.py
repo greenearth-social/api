@@ -27,10 +27,11 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from .firestore import user_doc_id
+from .did import is_valid_did
 
 logger = logging.getLogger(__name__)
 
-_bearer = HTTPBearer(auto_error=False)
+bearer_scheme = HTTPBearer(auto_error=False)
 
 
 def init_firebase_auth() -> None:
@@ -48,22 +49,14 @@ def init_firebase_auth() -> None:
     logger.info("Firebase Admin SDK initialized for project %s", project or "(default)")
 
 
-async def verify_firebase_auth(
-    authorization: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
-) -> str:
-    """FastAPI dependency: verify a Firebase ID token and return the Firestore
-    user-document key.
-
-    Returns
-    -------
-    str
-        The stripped user document ID (DID without ``did:plc:`` prefix).
+def uid_from_credentials(authorization: HTTPAuthorizationCredentials | None) -> str:
+    """Verify a Firebase ID token and return its full DID ``uid``.
 
     Raises
     ------
     HTTPException 401
         When the header is missing, the token is invalid/expired, or the
-        token's ``uid`` does not start with ``did:plc:``.
+        token's ``uid`` is not a supported full DID.
     """
     if authorization is None:
         raise HTTPException(
@@ -80,13 +73,43 @@ async def verify_firebase_auth(
         )
 
     uid: str = decoded.get("uid", "")
-    if not uid or not uid.startswith("did:plc:"):
+    if not is_valid_did(uid) or not uid.startswith(("did:plc:", "did:web:")):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token missing valid DID",
         )
 
+    return uid
+
+
+async def verify_firebase_auth(
+    authorization: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+) -> str:
+    """FastAPI dependency: verify a Firebase ID token and return the Firestore
+    user-document key.
+
+    Returns
+    -------
+    str
+        The stripped user document ID (DID without ``did:plc:`` prefix).
+
+    Raises
+    ------
+    HTTPException 401
+        When the header is missing, the token is invalid/expired, or the
+        token's ``uid`` does not start with ``did:plc:``.
+    """
+    uid = uid_from_credentials(authorization)
+    if not uid.startswith("did:plc:"):
+        raise HTTPException(status_code=401, detail="Token missing valid DID")
     return user_doc_id(uid)
+
+
+async def verify_firebase_uid(
+    authorization: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+) -> str:
+    """Like ``verify_firebase_auth`` but returns the full DID (the Firebase uid)."""
+    return uid_from_credentials(authorization)
 
 
 FirebaseUser = Annotated[str, Depends(verify_firebase_auth)]
