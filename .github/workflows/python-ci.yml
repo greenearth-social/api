@@ -4,7 +4,8 @@ on:
   push:
     branches: [ main, develop ]
   pull_request:
-    branches: [ main, develop ]
+    # Also validate the API stack before its parent PRs reach main.
+    branches: [ main, develop, 'issue.519.delete-user', 'issue.519.revoke-endpoint' ]
 
 jobs:
   test:
