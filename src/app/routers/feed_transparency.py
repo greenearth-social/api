@@ -38,6 +38,7 @@ from ..lib.metrics import get_metric_collector
 from ..lib.post_blocks import get_author_block_statuses
 from ..lib.post_hydration import hydrate_posts
 from ..lib.request_context import set_traffic
+from ..lib.telemetry import timed
 from ..lib.user_preferences import get_preferences_for_user, patch_preferences_for_user
 from ..models_feed_transparency import (
     AcceptedFeedPreviewResponse,
@@ -78,6 +79,13 @@ PUBLIC_MODERATION_LABELS = frozenset(
         "graphic_media",
     }
 )
+
+# Wall time of one settings preview, by ``phase``: ``create`` (generation,
+# POST .../preview) or ``detail`` (cache read, block check and hydration,
+# GET .../previews/{id}). ``path`` is how the slate was made: ``full`` runs the
+# whole pipeline. Requests rejected by validation are not recorded.
+PREVIEW_DURATION_METRIC = "feed.preview.duration_ms"
+UNKNOWN_FEED_LABEL = "unknown"
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -378,7 +386,14 @@ async def create_preview_for_user(
     _validate_controls(feed_name, body, require_one=False)
     set_traffic("preview")
     patch = _generation_patch(body)
-    snapshot = await generate_feed_preview(request, user_did, feed_name, patch)
+    async with timed(
+        logger,
+        PREVIEW_DURATION_METRIC,
+        record_metric=True,
+        record_outcome=True,
+        metric_attrs={"phase": "create", "path": "full", "feed_name": feed_name},
+    ):
+        snapshot = await generate_feed_preview(request, user_did, feed_name, patch)
     return FeedPreviewResponse(
         request_id=snapshot.request_id,
         feed_name=feed_name,
@@ -394,6 +409,26 @@ async def get_preview_for_user(
     cache = getattr(request.app.state, "feed_cache", None)
     if cache is None:
         raise HTTPException(status_code=500, detail="Feed cache unavailable")
+    # The feed is known only once the cache entry is read. timed() copies
+    # these labels when the block exits, so the label set below is recorded.
+    metric_attrs = {"phase": "detail", "path": "full", "feed_name": UNKNOWN_FEED_LABEL}
+    async with timed(
+        logger,
+        PREVIEW_DURATION_METRIC,
+        record_metric=True,
+        record_outcome=True,
+        metric_attrs=metric_attrs,
+    ):
+        return await _preview_detail(request, cache, user_did, request_id, metric_attrs)
+
+
+async def _preview_detail(
+    request: Request,
+    cache,
+    user_did: str,
+    request_id: str,
+    metric_attrs: dict[str, str],
+) -> FeedDetailResponse:
     cache_doc = await cache.retrieve_document(request_id)
     if (
         cache_doc is None
@@ -405,6 +440,7 @@ async def get_preview_for_user(
         or cache_doc.generated_at is None
     ):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Feed preview not found")
+    metric_attrs["feed_name"] = cache_doc.feed_name
 
     snapshot = FeedSnapshotDocument(
         request_id=request_id,

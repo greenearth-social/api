@@ -1114,6 +1114,8 @@ async def generate_feed_preview(
         extra={
             "request_id": request_id,
             "feed_name": feed_name,
+            # How the slate was made; matches feed.preview.duration_ms's path label.
+            "path": "full",
             "preference_fingerprint": configured.preference_fingerprint,
             "source_weights": (
                 configured.effective_preferences.source_weights.model_dump()

@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from ..documents import (
@@ -559,6 +560,122 @@ def test_create_feed_preview_validates_feed_controls(client, feed_name, body, ex
     response = client.post(f"/api/feeds/{feed_name}/preview", json=body)
 
     assert response.status_code == expected_status
+
+
+# ---------------------------------------------------------------------------
+# feed.preview.duration_ms
+# ---------------------------------------------------------------------------
+
+
+class _RecordingCollector:
+    def __init__(self):
+        self.records: list[tuple[str, float, dict[str, str]]] = []
+
+    def record(self, name, value, **attrs):
+        self.records.append((name, value, attrs))
+
+    def durations(self) -> list[tuple[float, dict[str, str]]]:
+        return [(v, a) for n, v, a in self.records if n == "feed.preview.duration_ms"]
+
+
+@pytest.fixture
+def preview_metrics(monkeypatch) -> _RecordingCollector:
+    """Collector seen by timed(), which looks it up in lib.metrics on each exit."""
+    collector = _RecordingCollector()
+    monkeypatch.setattr("app.lib.metrics.get_metric_collector", lambda: collector)
+    return collector
+
+
+def _owned_preview_cache(feed_name: str = "your-feed") -> MagicMock:
+    snapshot = _snapshot_doc(request_id="preview-1", feed_name=feed_name)
+    cache = MagicMock()
+    cache.retrieve_document = AsyncMock(
+        return_value=FeedCacheDocument(
+            items=snapshot.items,
+            items_meta=snapshot.items_meta,
+            user_did="did:plc:test-user",
+            feed_name=feed_name,
+            generated_at=snapshot.generated_at,
+            expires_at=datetime.now(UTC) + timedelta(minutes=10),
+            mode="preview",
+        )
+    )
+    return cache
+
+
+@patch("app.routers.feed_transparency.generate_feed_preview", new_callable=AsyncMock)
+def test_create_feed_preview_records_its_duration(mock_generate, client, preview_metrics):
+    mock_generate.return_value = _snapshot_doc(request_id="preview-1")
+
+    response = client.post("/api/feeds/your-feed/preview", json={"purpose": 0.65})
+
+    assert response.status_code == 200
+    [(value, attrs)] = preview_metrics.durations()
+    assert value >= 0
+    assert attrs == {
+        "phase": "create",
+        "path": "full",
+        "feed_name": "your-feed",
+        "outcome": "success",
+    }
+
+
+@patch("app.routers.feed_transparency.generate_feed_preview", new_callable=AsyncMock)
+def test_create_feed_preview_records_a_failed_generation(mock_generate, client, preview_metrics):
+    mock_generate.side_effect = HTTPException(status_code=504, detail="Feed generation timed out")
+
+    response = client.post("/api/feeds/your-feed/preview", json={"purpose": 0.65})
+
+    assert response.status_code == 504
+    [(_value, attrs)] = preview_metrics.durations()
+    assert attrs["phase"] == "create"
+    assert attrs["outcome"] == "error"
+
+
+@patch("app.routers.feed_transparency.generate_feed_preview", new_callable=AsyncMock)
+def test_rejected_preview_request_records_no_duration(mock_generate, client, preview_metrics):
+    response = client.post("/api/feeds/random/preview", json={"purpose": 0.65})
+
+    assert response.status_code == 422
+    mock_generate.assert_not_awaited()
+    assert preview_metrics.durations() == []
+
+
+@patch("app.routers.feed_transparency.hydrate_posts", new_callable=AsyncMock)
+def test_get_feed_preview_records_its_duration_with_the_cached_feed(
+    mock_hydrate, client, preview_metrics, monkeypatch
+):
+    monkeypatch.setitem(app.state._state, "feed_cache", _owned_preview_cache("your-feed"))
+    mock_hydrate.return_value = {}
+
+    response = client.get("/api/feeds/previews/preview-1")
+
+    assert response.status_code == 200
+    [(value, attrs)] = preview_metrics.durations()
+    assert value >= 0
+    assert attrs == {
+        "phase": "detail",
+        "path": "full",
+        "feed_name": "your-feed",
+        "outcome": "success",
+    }
+
+
+def test_get_missing_preview_records_an_unknown_feed_error(client, preview_metrics, monkeypatch):
+    cache = MagicMock()
+    cache.retrieve_document = AsyncMock(return_value=None)
+    monkeypatch.setitem(app.state._state, "feed_cache", cache)
+
+    response = client.get("/api/feeds/previews/missing")
+
+    assert response.status_code == 404
+    [(_value, attrs)] = preview_metrics.durations()
+    assert attrs == {
+        "phase": "detail",
+        "path": "full",
+        "feed_name": "unknown",
+        "outcome": "error",
+    }
 
 
 @patch("app.routers.feed_transparency.hydrate_posts", new_callable=AsyncMock)

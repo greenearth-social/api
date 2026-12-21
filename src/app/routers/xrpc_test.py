@@ -296,6 +296,7 @@ async def test_generate_feed_preview_applies_draft_and_only_writes_preview_cache
     has_posthog_client: bool,
     flag_value: bool | None,
     expected_fail_fast: bool,
+    caplog,
 ):
     from .xrpc import generate_feed_preview
 
@@ -372,6 +373,7 @@ async def test_generate_feed_preview_applies_draft_and_only_writes_preview_cache
         patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock) as upsert_user,
         patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock) as feed_activity,
         patch("app.routers.xrpc.track_session") as track_session,
+        caplog.at_level(logging.INFO, logger="app.routers.xrpc"),
     ):
         result = await generate_feed_preview(
             request,
@@ -380,6 +382,8 @@ async def test_generate_feed_preview_applies_draft_and_only_writes_preview_cache
             draft,
         )
 
+    [preview_log] = [r for r in caplog.records if r.getMessage() == "Generated settings preview"]
+    assert preview_log.__dict__["path"] == "full"
     assert pipeline.await_args is not None
     feed_cfg = pipeline.await_args.args[2]
     gen_request = pipeline.await_args.args[3]
