@@ -20,8 +20,8 @@ import asyncio
 import logging
 import math
 import os
-from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import wraps
 from typing import NamedTuple
@@ -64,6 +64,11 @@ class PipelineResult(NamedTuple):
     # Candidates with confirmed unusable embeddings or scores below the floor;
     # discarded so future generation stops re-fetching and re-ranking them.
     discarded_uris: list[str]
+    # Scored candidates sorted by score, before the post-ranking cutoffs
+    # (the input to :func:`finish_slate`); empty if the run stopped earlier.
+    scored_candidates: tuple[CandidatePost, ...] = ()
+    # Candidates returned by generation, before any filtering.
+    n_retrieved: int = 0
 
 
 # Group for candidates without a generator_name (e.g. slate API caller-supplied posts).
@@ -205,7 +210,7 @@ async def run_ranking_pipeline(
             record_cutoff(feed_name, "missing_embedding", discarded_uris)
             candidates = [c for c in candidates if c.minilm_l12_embedding]
             if not candidates:
-                return PipelineResult([], discarded_uris)
+                return PipelineResult([], discarded_uris, n_retrieved=n_retrieved)
 
             rank_req = slate.rank_request_template.model_copy(
                 update={"candidates": candidates, "user_did": gen_request.user_did}
@@ -248,104 +253,142 @@ async def run_ranking_pipeline(
         else:
             ordered = sorted(candidates, key=lambda c: c.score or 0.0, reverse=True)
 
-        # Kept for the fail-open fallback below: the best posts we retrieved,
-        # before any quality gate fired.
-        pre_cut_uris = [c.at_uri for c in ordered if c.at_uri]
+        tail = await finish_slate(
+            slate,
+            ordered,
+            feed_name=feed_name,
+            n_retrieved=n_retrieved,
+            ranked=ranked,
+            discarded_uris=discarded_uris,
+        )
 
-        if slate.rank_request_template is not None and slate.min_rank_score is not None:
-            # ordered is sorted desc by the combined score, so everything from
-            # the first sub-floor candidate on is below the floor.
+    return tail._replace(scored_candidates=tuple(ordered), n_retrieved=n_retrieved)
+
+
+async def finish_slate(
+    slate: SlateConfig,
+    ordered: list[CandidatePost],
+    *,
+    feed_name: str,
+    n_retrieved: int,
+    ranked: bool,
+    discarded_uris: Sequence[str] = (),
+) -> PipelineResult:
+    """Cut scored candidates down to the served slate.
+
+    ``ordered`` is the scored candidates sorted by score, descending: model
+    rank scores when ``ranked``, otherwise generator scores (no ranker, or the
+    ranking fail-open). Stages: ``min_rank_score`` cut → per-generator
+    normalization → MMR → ``min_mmr_score`` cut → ``max_render_share`` cut →
+    fail open to the pre-cut order if every candidate was cut.
+    ``n_retrieved`` is the generation count the share cut and the kept-share
+    metric are measured against. ``discarded_uris`` (posts already discarded
+    upstream) is returned with the low-score cut appended; it is not modified.
+    Returns ``scored_candidates`` empty and ``n_retrieved`` 0; the caller
+    fills them in.
+    """
+    rec = current_recorder()
+    collector = get_metric_collector()
+    discarded = list(discarded_uris)
+
+    # Kept for the fail-open fallback below: the best posts we retrieved,
+    # before any quality gate fired.
+    pre_cut_uris = [c.at_uri for c in ordered if c.at_uri]
+
+    if slate.rank_request_template is not None and slate.min_rank_score is not None:
+        # ordered is sorted desc by the combined score, so everything from
+        # the first sub-floor candidate on is below the floor.
+        cut_idx = next(
+            (i for i, c in enumerate(ordered) if (c.score or 0.0) < slate.min_rank_score),
+            len(ordered),
+        )
+        low_score_uris = [c.at_uri for c in ordered[cut_idx:] if c.at_uri]
+        discarded.extend(low_score_uris)
+        ordered = ordered[:cut_idx]
+        record_cutoff(feed_name, "rank_score", low_score_uris)
+
+    if ranked and slate.normalize_rank_by_generator and ordered:
+        raw_by_uri = {c.at_uri: c.score or 0.0 for c in ordered if c.at_uri}
+        ordered = normalize_scores_by_generator(ordered)
+        if rec is not None:
+            rec.record_rank_normalization(
+                [
+                    (
+                        c.at_uri,
+                        c.generator_name or UNKNOWN_GENERATOR,
+                        raw_by_uri[c.at_uri],
+                        c.score or 0.0,
+                    )
+                    for c in ordered
+                    if c.at_uri
+                ]
+            )
+
+    if rec is not None:
+        rec.record_order_after_rank([c.at_uri for c in ordered if c.at_uri])
+
+    if slate.diversify:
+        if collector:
+            collector.record("feed.mmr.input_size", len(ordered), feed_name=feed_name)
+        async with timed(
+            logger,
+            "feed.mmr.duration_ms",
+            record_metric=True,
+            metric_attrs={"feed_name": feed_name},
+            n_candidates=len(ordered),
+        ):
+            picks = mmr_rerank(
+                ordered,
+                author_penalty=slate.author_penalty_setting,
+                topic_penalty=slate.topic_penalty_setting,
+            )
+        final = [c for c, _ in picks]
+        if slate.min_mmr_score is not None:
+            # Pick scores are not monotone (penalties decay with position),
+            # so cutting at the first sub-floor pick is a policy: stop the
+            # slate as soon as quality drops below the bar.
             cut_idx = next(
-                (i for i, c in enumerate(ordered) if (c.score or 0.0) < slate.min_rank_score),
-                len(ordered),
+                (i for i, (_, s) in enumerate(picks) if s < slate.min_mmr_score),
+                len(picks),
             )
-            low_score_uris = [c.at_uri for c in ordered[cut_idx:] if c.at_uri]
-            discarded_uris.extend(low_score_uris)
-            ordered = ordered[:cut_idx]
-            record_cutoff(feed_name, "rank_score", low_score_uris)
-
-        if ranked and slate.normalize_rank_by_generator and ordered:
-            raw_by_uri = {c.at_uri: c.score or 0.0 for c in ordered if c.at_uri}
-            ordered = normalize_scores_by_generator(ordered)
-            if rec is not None:
-                rec.record_rank_normalization(
-                    [
-                        (
-                            c.at_uri,
-                            c.generator_name or UNKNOWN_GENERATOR,
-                            raw_by_uri[c.at_uri],
-                            c.score or 0.0,
-                        )
-                        for c in ordered
-                        if c.at_uri
-                    ]
-                )
-
-        if rec is not None:
-            rec.record_order_after_rank([c.at_uri for c in ordered if c.at_uri])
-
-        if slate.diversify:
-            if collector:
-                collector.record("feed.mmr.input_size", len(ordered), feed_name=feed_name)
-            async with timed(
-                logger,
-                "feed.mmr.duration_ms",
-                record_metric=True,
-                metric_attrs={"feed_name": feed_name},
-                n_candidates=len(ordered),
-            ):
-                picks = mmr_rerank(
-                    ordered,
-                    author_penalty=slate.author_penalty_setting,
-                    topic_penalty=slate.topic_penalty_setting,
-                )
-            final = [c for c, _ in picks]
-            if slate.min_mmr_score is not None:
-                # Pick scores are not monotone (penalties decay with position),
-                # so cutting at the first sub-floor pick is a policy: stop the
-                # slate as soon as quality drops below the bar.
-                cut_idx = next(
-                    (i for i, (_, s) in enumerate(picks) if s < slate.min_mmr_score),
-                    len(picks),
-                )
-                record_cutoff(
-                    feed_name, "mmr_score", [c.at_uri for c in final[cut_idx:] if c.at_uri]
-                )
-                final = final[:cut_idx]
-        else:
-            final = ordered
-
-        if slate.max_render_share is not None:
-            max_keep = max(1, math.floor(slate.max_render_share * n_retrieved))
-            if len(final) > max_keep:
-                record_cutoff(feed_name, "share", [c.at_uri for c in final[max_keep:] if c.at_uri])
-                final = final[:max_keep]
-
-        final_uris = [c.at_uri for c in final if c.at_uri]
-
-        if collector and n_retrieved > 0:
-            collector.record(
-                "feed.slate.kept_share",
-                len(final_uris) / n_retrieved,
-                feed_name=feed_name,
+            record_cutoff(
+                feed_name, "mmr_score", [c.at_uri for c in final[cut_idx:] if c.at_uri]
             )
+            final = final[:cut_idx]
+    else:
+        final = ordered
 
-        if not final_uris and pre_cut_uris:
-            # The quality gates rejected everything we retrieved.
-            if collector:
-                collector.record("feed.slate.empty_after_cutoff_count", 1, feed_name=feed_name)
-            if EMPTY_SLATE_FAIL_OPEN:
-                logger.warning(
-                    "Slate cutoffs emptied feed '%s' (%d candidates retrieved); failing open",
-                    feed_name,
-                    n_retrieved,
-                )
-                final_uris = pre_cut_uris
+    if slate.max_render_share is not None:
+        max_keep = max(1, math.floor(slate.max_render_share * n_retrieved))
+        if len(final) > max_keep:
+            record_cutoff(feed_name, "share", [c.at_uri for c in final[max_keep:] if c.at_uri])
+            final = final[:max_keep]
 
-        if rec is not None:
-            rec.record_final_order(final_uris)
+    final_uris = [c.at_uri for c in final if c.at_uri]
 
-    return PipelineResult(final_uris, discarded_uris)
+    if collector and n_retrieved > 0:
+        collector.record(
+            "feed.slate.kept_share",
+            len(final_uris) / n_retrieved,
+            feed_name=feed_name,
+        )
+
+    if not final_uris and pre_cut_uris:
+        # The quality gates rejected everything we retrieved.
+        if collector:
+            collector.record("feed.slate.empty_after_cutoff_count", 1, feed_name=feed_name)
+        if EMPTY_SLATE_FAIL_OPEN:
+            logger.warning(
+                "Slate cutoffs emptied feed '%s' (%d candidates retrieved); failing open",
+                feed_name,
+                n_retrieved,
+            )
+            final_uris = pre_cut_uris
+
+    if rec is not None:
+        rec.record_final_order(final_uris)
+
+    return PipelineResult(final_uris, discarded)
 
 
 @dataclass(frozen=True)
@@ -358,6 +401,12 @@ class PipelineCapture:
     # debug document for debug-flagged users.
     recorder: FeedDebugRecorder
     degradations: list[DegradationEvent]
+    # Scored candidates before the post-ranking cutoffs, sorted by score:
+    # model rank scores, or generator scores when ranking was skipped or
+    # failed open (see ``degradations``). Empty if the run stopped earlier.
+    scored_candidates: list[CandidatePost] = field(default_factory=list)
+    # Candidates returned by generation, before any filtering.
+    n_retrieved: int = 0
 
 
 async def run_pipeline_capturing(
@@ -419,6 +468,8 @@ async def run_pipeline_capturing(
         discarded_uris=pipeline_result.discarded_uris,
         recorder=recorder,
         degradations=list(ctx.degradations),
+        scored_candidates=list(pipeline_result.scored_candidates),
+        n_retrieved=pipeline_result.n_retrieved,
     )
 
 

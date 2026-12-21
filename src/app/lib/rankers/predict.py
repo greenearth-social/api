@@ -9,6 +9,8 @@ import asyncio
 import logging
 import os
 import statistics
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 
 from ...models import RankedCandidate, RankPredictRequest, RankPredictResult
 from ..feed_debug import current_recorder
@@ -67,20 +69,49 @@ async def _run_one(
         raise RankerExecutionError(name, str(exc) or exc.__class__.__name__) from exc
 
 
-async def run_predict(
+@dataclass(frozen=True)
+class CollectedScores:
+    """What the rank models returned for one request, before any blending."""
+
+    # Every requested model as (name, weight), in request order, including
+    # models that failed or timed out.
+    models: list[tuple[str, float]]
+    # (name, weight) for each requested copy whose call returned a result, in
+    # request order: the models to blend. A copy that failed or timed out is
+    # left out even if another copy with the same name returned.
+    returned_models: list[tuple[str, float]]
+    # {model_name: {uri: score}} for each model that returned a result (maybe
+    # empty). A model that failed or timed out is absent.
+    raw_scores_by_model: dict[str, dict[str, float]]
+    # (at_uri, politics_score) per candidate, in request order.
+    candidates: list[tuple[str, float | None]]
+
+
+# (at_uri, politics_score, multiplier, combined score, final score)
+PoliticsAdjustment = tuple[str, float | None, float, float, float]
+
+
+@dataclass(frozen=True)
+class CombinedScores:
+    """The ranking plus what ``run_predict`` records about how it was built."""
+
+    rankings: list[RankedCandidate]
+    # Median-filled blend inputs, {model_name: {uri: score}}, eligible
+    # candidates only.
+    scores_by_model: dict[str, dict[str, float]]
+    dropped_candidate_count: int
+    politics_multiplier: float
+    politics_adjustments: list[PoliticsAdjustment]
+
+
+async def collect_model_scores(
     request: RankPredictRequest,
     es,
-) -> RankPredictResult:
-    """Rank the supplied candidates by combining the requested rank models.
+) -> CollectedScores:
+    """Run every requested rank model in parallel and collect its raw scores.
 
-    Each model runs in parallel and supplies scores ready for combination.
-    Scores are combined directly via a weighted average, with weights
-    normalized to sum to 1; scores are neither rescaled nor clamped here.
-    The final ordering is by combined score, descending, with ties broken by
-    original candidate order.
-    If a candidate at_uri has no valid scores from any model, it is dropped.
-    If it has a score from at least one model but not the others, the median
-    (per-model results) is filled in for those missing scores.
+    A zero-weight model's failure and any model's timeout are skipped; any
+    other failure propagates. Scores are returned as the models gave them.
     """
     if not request.candidates:
         raise RankerError("candidates list must not be empty")
@@ -105,14 +136,9 @@ async def run_predict(
         return_exceptions=True,
     )
 
-    rec = current_recorder()
-
-    # loop through results once to calculate medians and get scores per candidate
-    medians_by_model: dict[str, float] = {}  # {model_name: median_score}
     raw_scores_by_model: dict[str, dict[str, float]] = {}
-    results_by_candidate: dict[str, dict[str, float]] = {}  # {uri: {model_name: score}}
-    models_with_valid_results: list[tuple[str, float, Ranker]] = [] # filtered version of resolved
-    for (name, weight, ranker), result in zip(resolved, results):
+    returned_models: list[tuple[str, float]] = []
+    for (name, weight, _ranker), result in zip(resolved, results):
         if isinstance(result, BaseException):
             # A disabled model is best-effort for transparency only. It must
             # never prevent a pure single-model ranking from succeeding.
@@ -124,17 +150,52 @@ async def run_predict(
                 continue
             raise result
 
+        returned_models.append((name, weight))
         # all the valid uris with their scores from this ranker model
-        scores_by_uri = {
+        raw_scores_by_model[name] = {
             r.at_uri: r.rank_score
             for r in result.result.rankings
             if r.at_uri is not None and r.rank_score is not None
         }
-        # Preserve actual predictions separately from the median-filled blend inputs.
-        raw_scores_by_model[name] = scores_by_uri
+
+    return CollectedScores(
+        models=[(name, weight) for name, weight, _ranker in resolved],
+        returned_models=returned_models,
+        raw_scores_by_model=raw_scores_by_model,
+        candidates=[(c.at_uri, c.politics_score) for c in request.candidates if c.at_uri],
+    )
+
+
+def combine_scores(
+    models: Sequence[tuple[str, float]],
+    raw_scores_by_model: Mapping[str, Mapping[str, float]],
+    candidates: Sequence[tuple[str, float | None]],
+    politics: float | None,
+) -> CombinedScores:
+    """Blend per-model scores into one ranking. Pure: no I/O, no recording.
+
+    ``models`` gives each model's blend weight; a model absent from
+    ``raw_scores_by_model`` (failed or timed out) is left out. Scores are
+    combined via a weighted average, with weights normalized to sum to 1;
+    scores are neither rescaled nor clamped here. The combined score is then
+    multiplied by ``(politics - 1) * politics_score + 1``.
+    The final ordering is by final score, descending, with ties broken by
+    original candidate order.
+    If a candidate at_uri has no valid score from any active (weight > 0)
+    model, it is dropped. If it has a score from at least one model but not
+    the others, that model's median is filled in for the missing scores.
+    """
+    # loop through results once to calculate medians and get scores per candidate
+    medians_by_model: dict[str, float] = {}  # {model_name: median_score}
+    results_by_candidate: dict[str, dict[str, float]] = {}  # {uri: {model_name: score}}
+    models_with_valid_results: list[tuple[str, float]] = []  # filtered version of models
+    for name, weight in models:
+        if name not in raw_scores_by_model:
+            continue
+        scores_by_uri = raw_scores_by_model[name]
         if scores_by_uri:
             medians_by_model[name] = statistics.median(scores_by_uri.values())
-            models_with_valid_results.append((name, weight, ranker))
+            models_with_valid_results.append((name, weight))
         for uri, score in scores_by_uri.items():
             if uri not in results_by_candidate:
                 results_by_candidate[uri] = {name: score}
@@ -143,49 +204,30 @@ async def run_predict(
 
     # Fill missing contributions only after checking candidate eligibility.
     # A median must not make an otherwise unscored candidate eligible.
-    candidate_uris_and_politics_scores = [
-        (c.at_uri, c.politics_score) for c in request.candidates if c.at_uri
-    ]
     valid_uris_and_politics_scores = []
-    active_model_names = {name for name, weight, _ranker in models_with_valid_results if weight > 0}
+    active_model_names = {name for name, weight in models_with_valid_results if weight > 0}
     scores_by_model: dict[str, dict[str, float]] = {}  # {model_name: {uri: score}}
     dropped_candidate_count = 0
-    for uri, politics_score in candidate_uris_and_politics_scores:
+    for uri, politics_score in candidates:
         # Zero-weight models are recorded for transparency, but only an active
         # model can make a candidate eligible for the ranked result set.
         if not any(name in results_by_candidate.get(uri, {}) for name in active_model_names):
             dropped_candidate_count += 1
             continue
         valid_uris_and_politics_scores.append((uri, politics_score))
-        for model_name, _, _ranker in models_with_valid_results:
+        for model_name, _ in models_with_valid_results:
             score = results_by_candidate[uri].get(model_name, medians_by_model[model_name])
             if model_name not in scores_by_model:
                 scores_by_model[model_name] = {uri: score}
             else:
                 scores_by_model[model_name][uri] = score
 
-    metric_collector = get_metric_collector()
-    if metric_collector and dropped_candidate_count > 0:
-        metric_collector.record(
-            "rank.predict.dropped_candidates_count",
-            dropped_candidate_count,
-        )
-
-    if rec is not None:
-        for model_name, weight, _ in resolved:
-            rec.record_model_scores(
-                model_name,
-                weight,
-                scores_by_model.get(model_name, {}),
-                raw_scores=raw_scores_by_model.get(model_name, {}),
-            )
-
-    total_weight = sum(weight for _name, weight, _ranker in models_with_valid_results)
+    total_weight = sum(weight for _name, weight in models_with_valid_results)
 
     def _combined(at_uri: str) -> float:
         return sum(
             (weight / total_weight) * scores_by_model[name].get(at_uri, 0.0)
-            for name, weight, _ in models_with_valid_results
+            for name, weight in models_with_valid_results
         )
 
     candidates_with_scores_initial_order = [
@@ -195,17 +237,14 @@ async def run_predict(
 
     # Apply politics multiplier
     multiplied_scores_initial_order = []
-    politics_adjustments: list[tuple[str, float | None, float, float, float]] = []
-    politics_multiplier = request.politics if request.politics is not None else 1.0
+    politics_adjustments: list[PoliticsAdjustment] = []
+    politics_multiplier = politics if politics is not None else 1.0
     for idx, uri, score, politics_score in candidates_with_scores_initial_order:
         effective_politics_score = politics_score if politics_score is not None else 0.0
         final_multiplier = (politics_multiplier - 1.0) * effective_politics_score + 1.0
         final_score = score * final_multiplier
         multiplied_scores_initial_order.append((idx, uri, final_score))
         politics_adjustments.append((uri, politics_score, final_multiplier, score, final_score))
-
-    if rec is not None:
-        rec.record_politics_adjustments(politics_multiplier, politics_adjustments)
 
     ranked = enumerate(sorted(
         multiplied_scores_initial_order,
@@ -222,4 +261,53 @@ async def run_predict(
             )
         )
 
-    return RankPredictResult(rankings=rankings)
+    return CombinedScores(
+        rankings=rankings,
+        scores_by_model=scores_by_model,
+        dropped_candidate_count=dropped_candidate_count,
+        politics_multiplier=politics_multiplier,
+        politics_adjustments=politics_adjustments,
+    )
+
+
+async def run_predict(
+    request: RankPredictRequest,
+    es,
+) -> RankPredictResult:
+    """Rank the supplied candidates by combining the requested rank models.
+
+    Collects each model's scores (:func:`collect_model_scores`), blends them
+    (:func:`combine_scores`), then records the drop metric and the debug
+    entries for the blend.
+    """
+    collected = await collect_model_scores(request, es)
+
+    rec = current_recorder()
+
+    combined = combine_scores(
+        collected.returned_models,
+        collected.raw_scores_by_model,
+        collected.candidates,
+        request.politics,
+    )
+
+    metric_collector = get_metric_collector()
+    if metric_collector and combined.dropped_candidate_count > 0:
+        metric_collector.record(
+            "rank.predict.dropped_candidates_count",
+            combined.dropped_candidate_count,
+        )
+
+    if rec is not None:
+        for model_name, weight in collected.models:
+            rec.record_model_scores(
+                model_name,
+                weight,
+                combined.scores_by_model.get(model_name, {}),
+                raw_scores=collected.raw_scores_by_model.get(model_name, {}),
+            )
+        rec.record_politics_adjustments(
+            combined.politics_multiplier, combined.politics_adjustments
+        )
+
+    return RankPredictResult(rankings=combined.rankings)

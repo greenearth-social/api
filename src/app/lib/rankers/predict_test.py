@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import UTC, datetime
+from unittest.mock import MagicMock
 
 import pytest
 from pydantic import ValidationError
@@ -799,3 +800,226 @@ def test_rank_predict_request_requires_user_did():
             models=[RankModelSpec(name="heavy_ranker", weight=1.0)],
             candidates=[CandidatePost(at_uri="at://post/1", score=0.5)],
         )
+
+
+# --- collect_model_scores / combine_scores ----------------------------------
+
+# Two models over three posts; model b has no score for p3.
+RAW_SCORES = {
+    "a": {"at://p1": 1.0, "at://p2": 0.0, "at://p3": 0.5},
+    "b": {"at://p1": 0.0, "at://p2": 1.0},
+}
+NO_POLITICS = [("at://p1", None), ("at://p2", None), ("at://p3", None)]
+
+
+def _ranked(combined: predict_module.CombinedScores) -> list[tuple[str, int, float | None]]:
+    return [(r.at_uri, r.rank, r.rank_score) for r in combined.rankings]
+
+
+@pytest.mark.parametrize(
+    ("weights", "expected"),
+    [
+        # a weighs 3/4: p3 gets b's median (0.5) and lands between p1 and p2.
+        ((3.0, 1.0), [("at://p1", 1, 0.75), ("at://p3", 2, 0.5), ("at://p2", 3, 0.25)]),
+        # Same raw scores, new weights: the order flips without re-running a model.
+        ((1.0, 3.0), [("at://p2", 1, 0.75), ("at://p3", 2, 0.5), ("at://p1", 3, 0.25)]),
+    ],
+)
+def test_combine_scores_blends_normalized_weights_with_median_fill(weights, expected):
+    combined = predict_module.combine_scores(
+        [("a", weights[0]), ("b", weights[1])], RAW_SCORES, NO_POLITICS, None
+    )
+
+    assert _ranked(combined) == [(u, r, pytest.approx(s)) for u, r, s in expected]
+    assert combined.scores_by_model["b"] == {"at://p1": 0.0, "at://p2": 1.0, "at://p3": 0.5}
+    assert combined.dropped_candidate_count == 0
+
+
+def test_combine_scores_drops_candidates_only_a_zero_weight_model_scored():
+    combined = predict_module.combine_scores(
+        # "gone" failed or timed out: it has no entry in the raw scores.
+        [("a", 1.0), ("z", 0.0), ("gone", 1.0)],
+        {"a": {"at://p1": 0.4}, "z": {"at://p1": 0.9, "at://p2": 0.9}},
+        [("at://p1", None), ("at://p2", None)],
+        None,
+    )
+
+    assert _ranked(combined) == [("at://p1", 1, pytest.approx(0.4))]
+    assert combined.dropped_candidate_count == 1
+    assert combined.scores_by_model == {"a": {"at://p1": 0.4}, "z": {"at://p1": 0.9}}
+
+
+def test_combine_scores_applies_politics_multiplier_and_reports_adjustments():
+    combined = predict_module.combine_scores(
+        [("a", 1.0)],
+        {"a": {"at://p1": 0.3, "at://p2": 0.4}},
+        [("at://p1", 1.0), ("at://p2", None)],
+        2.0,
+    )
+
+    assert _ranked(combined) == [
+        ("at://p1", 1, pytest.approx(0.6)),
+        ("at://p2", 2, pytest.approx(0.4)),
+    ]
+    assert combined.politics_multiplier == 2.0
+    assert combined.politics_adjustments == [
+        ("at://p1", 1.0, 2.0, 0.3, pytest.approx(0.6)),
+        ("at://p2", None, 1.0, 0.4, 0.4),
+    ]
+
+
+def test_combine_scores_without_politics_setting_uses_multiplier_one():
+    combined = predict_module.combine_scores(
+        [("a", 1.0)], {"a": {"at://p1": 0.3}}, [("at://p1", 1.0)], None
+    )
+
+    assert combined.politics_multiplier == 1.0
+    assert _ranked(combined) == [("at://p1", 1, pytest.approx(0.3))]
+
+
+def test_combine_scores_breaks_ties_by_candidate_order():
+    combined = predict_module.combine_scores(
+        [("a", 1.0)],
+        {"a": {"at://p1": 0.5, "at://p2": 0.5, "at://p3": 0.5}},
+        [("at://p3", None), ("at://p1", None), ("at://p2", None)],
+        None,
+    )
+
+    assert [r.at_uri for r in combined.rankings] == ["at://p3", "at://p1", "at://p2"]
+
+
+def test_combine_scores_records_nothing_and_leaves_inputs_untouched(monkeypatch):
+    raw = {"a": {"at://p1": 1.0}, "b": {"at://p2": 0.0}}
+    candidates = [("at://p1", 0.5), ("at://p2", None)]
+    collector = MagicMock()
+    monkeypatch.setattr("app.lib.metrics._metric_collector", collector)
+    recorder = FeedDebugRecorder(feed_name="following", regenerated=False)
+
+    with feed_debug_scope(recorder):
+        predict_module.combine_scores([("a", 1.0), ("b", 1.0)], raw, candidates, 1.5)
+
+    assert raw == {"a": {"at://p1": 1.0}, "b": {"at://p2": 0.0}}
+    assert candidates == [("at://p1", 0.5), ("at://p2", None)]
+    collector.record.assert_not_called()
+    assert recorder.model_scores == []
+    assert recorder.politics_setting is None
+
+
+def test_collect_model_scores_keeps_raw_scores_and_skips_timeouts_and_disabled_failures(
+    monkeypatch,
+):
+    candidates = [
+        CandidatePost(at_uri="at://p1", politics_score=0.2),
+        CandidatePost(at_uri="at://p2"),
+    ]
+    rankers = {
+        "a": StubRanker("a", {"at://p1": 7.0}),
+        "slow": TimingOutRanker("slow"),
+        "exploding": ExplodingRanker(),
+    }
+    monkeypatch.setattr(predict_module, "get_ranker", lambda name: rankers[name])
+
+    collected = asyncio.run(
+        predict_module.collect_model_scores(
+            _request(
+                models=[
+                    RankModelSpec(name="a", weight=1.0),
+                    RankModelSpec(name="slow", weight=1.0),
+                    RankModelSpec(name="exploding", weight=0.0),
+                ],
+                candidates=candidates,
+                politics=2.0,
+            ),
+            es=object(),
+        )
+    )
+
+    assert collected.models == [("a", 1.0), ("slow", 1.0), ("exploding", 0.0)]
+    assert collected.returned_models == [("a", 1.0)]
+    # Unscaled and unfilled: p2 has no score from a.
+    assert collected.raw_scores_by_model == {"a": {"at://p1": 7.0}}
+    assert collected.candidates == [("at://p1", 0.2), ("at://p2", None)]
+
+
+def test_run_predict_equals_combine_of_collected_scores(monkeypatch):
+    candidates = [
+        CandidatePost(at_uri="at://p1", politics_score=1.0),
+        CandidatePost(at_uri="at://p2"),
+        CandidatePost(at_uri="at://p3", politics_score=0.5),
+    ]
+    rankers = {
+        "a": StubRanker("a", RAW_SCORES["a"]),
+        "b": StubRanker("b", RAW_SCORES["b"], include_missing=False),
+    }
+    monkeypatch.setattr(predict_module, "get_ranker", lambda name: rankers[name])
+    request = _request(
+        models=[RankModelSpec(name="a", weight=2.0), RankModelSpec(name="b", weight=1.0)],
+        candidates=candidates,
+        politics=1.5,
+    )
+
+    result = asyncio.run(predict_module.run_predict(request, es=object()))
+    collected = asyncio.run(predict_module.collect_model_scores(request, es=object()))
+    combined = predict_module.combine_scores(
+        collected.returned_models,
+        collected.raw_scores_by_model,
+        collected.candidates,
+        request.politics,
+    )
+
+    assert result.rankings == combined.rankings
+
+
+class TimesOutFirstRanker:
+    """Times out on its first call and returns `scores` on every later call.
+
+    Two request entries with the same name share one ranker, so this lets one
+    copy time out while the other returns. asyncio.gather starts the calls in
+    request order, so the first copy is the one that times out.
+    """
+
+    def __init__(self, name: str, scores: dict[str, float]):
+        self._name = name
+        self._stub = StubRanker(name, scores)
+        self.calls = 0
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    async def predict(self, es, user_did, candidates):
+        self.calls += 1
+        if self.calls == 1:
+            raise TimeoutError("simulated timeout")
+        return await self._stub.predict(es, user_did, candidates)
+
+
+def test_run_predict_leaves_a_timed_out_duplicate_copy_out_of_the_blend(monkeypatch):
+    candidates = [CandidatePost(at_uri="at://p1"), CandidatePost(at_uri="at://p2")]
+    rankers = {
+        "a": TimesOutFirstRanker("a", {"at://p1": 1.0, "at://p2": 0.0}),
+        "b": StubRanker("b", {"at://p1": 0.0, "at://p2": 1.0}),
+    }
+    monkeypatch.setattr(predict_module, "get_ranker", lambda name: rankers[name])
+    request = _request(
+        models=[
+            RankModelSpec(name="a", weight=1.0),  # times out
+            RankModelSpec(name="a", weight=3.0),
+            RankModelSpec(name="b", weight=1.0),
+        ],
+        candidates=candidates,
+    )
+
+    collected = asyncio.run(predict_module.collect_model_scores(request, es=object()))
+    assert collected.models == [("a", 1.0), ("a", 3.0), ("b", 1.0)]
+    assert collected.returned_models == [("a", 3.0), ("b", 1.0)]
+
+    rankers["a"].calls = 0
+    result = asyncio.run(predict_module.run_predict(request, es=object()))
+
+    # Blend of a (weight 3) and b (weight 1) only: p1 = 3/4 * 1.0, p2 = 1/4 * 1.0.
+    # Counting the timed-out copy's weight would give 0.8 and 0.2.
+    assert [(r.at_uri, r.rank, r.rank_score) for r in result.rankings] == [
+        ("at://p1", 1, pytest.approx(0.75)),
+        ("at://p2", 2, pytest.approx(0.25)),
+    ]

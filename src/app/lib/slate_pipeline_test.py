@@ -20,7 +20,12 @@ from .candidates.generate import hydrate_posts
 from .candidates.post_features_cache import remember_post_features
 from .embeddings import encode_float32_b64
 from .feed_debug import FeedDebugRecorder, feed_debug_scope
-from .slate_pipeline import normalize_scores_by_generator, run_ranking_pipeline
+from .slate_pipeline import (
+    finish_slate,
+    normalize_scores_by_generator,
+    run_pipeline_capturing,
+    run_ranking_pipeline,
+)
 
 EMBEDDING = encode_float32_b64([0.0] * 383 + [1.0])
 
@@ -344,3 +349,152 @@ async def test_candidates_are_hydrated_only_when_a_stage_reads_their_features(
 
     assert generate.await_args is not None
     assert generate.await_args.kwargs["hydrate_per_generator"] is hydrates
+
+
+# --- finish_slate: the post-ranking tail ----------------------------------
+
+RANKED_ORDER = ["at://f/1", "at://f/2", "at://f/3", "at://l/1", "at://l/2", "at://l/3"]
+
+
+def _recorded(recorder: FeedDebugRecorder) -> tuple:
+    return (
+        recorder.rank_normalization,
+        recorder.order_after_rank,
+        recorder.cutoff_uris,
+        recorder.diversification,
+        recorder.final_order,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("normalize", [False, True])
+async def test_pipeline_returns_scored_pre_cut_candidates_and_n_retrieved(normalize):
+    result = await _run(_slate(normalize_rank_by_generator=normalize))
+
+    assert result.n_retrieved == len(CANDIDATES)
+    # Model scores stamped on, before the floor cut (l/3 is still there).
+    assert [(c.at_uri, c.score) for c in result.scored_candidates] == [
+        (r.at_uri, r.rank_score) for r in RANKINGS.rankings
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("diversify", [False, True])
+@pytest.mark.parametrize("normalize", [False, True])
+async def test_finish_slate_on_the_scored_candidates_reproduces_the_pipeline(
+    normalize, diversify
+):
+    slate = _slate(normalize_rank_by_generator=normalize, diversify=diversify)
+    pipeline_recorder = FeedDebugRecorder(feed_name="your-feed", regenerated=False)
+    pipeline_result = await _run(slate, pipeline_recorder)
+
+    tail_recorder = FeedDebugRecorder(feed_name="your-feed", regenerated=False)
+    with feed_debug_scope(tail_recorder):
+        tail_result = await finish_slate(
+            slate,
+            list(pipeline_result.scored_candidates),
+            feed_name="your-feed",
+            n_retrieved=pipeline_result.n_retrieved,
+            ranked=True,
+        )
+
+    assert tail_result.uris == pipeline_result.uris
+    assert tail_result.discarded_uris == pipeline_result.discarded_uris
+    assert _recorded(tail_recorder) == _recorded(pipeline_recorder)
+
+
+@pytest.mark.asyncio
+async def test_finish_slate_measures_the_share_cut_against_n_retrieved():
+    ordered = [_post(uri, 1.0 - i / 10, "followed_users") for i, uri in enumerate(RANKED_ORDER)]
+    recorder = FeedDebugRecorder(feed_name="your-feed", regenerated=False)
+
+    with feed_debug_scope(recorder):
+        result = await finish_slate(
+            _slate(max_render_share=0.5),
+            ordered,
+            feed_name="your-feed",
+            n_retrieved=4,
+            ranked=True,
+        )
+
+    assert result.uris == RANKED_ORDER[:2]
+    assert recorder.cutoff_uris == {"share": RANKED_ORDER[2:]}
+
+
+@pytest.mark.asyncio
+async def test_finish_slate_fails_open_and_keeps_upstream_discards():
+    ordered = [_post(uri, 0.5, "followed_users") for uri in RANKED_ORDER]
+    upstream = ["at://missing"]
+    collector = MagicMock()
+
+    with patch("app.lib.slate_pipeline.get_metric_collector", return_value=collector):
+        result = await finish_slate(
+            _slate(min_rank_score=0.9),
+            ordered,
+            feed_name="your-feed",
+            n_retrieved=6,
+            ranked=True,
+            discarded_uris=upstream,
+        )
+
+    # Every post fell below the floor: serve the pre-cut order anyway.
+    assert result.uris == RANKED_ORDER
+    assert result.discarded_uris == ["at://missing", *RANKED_ORDER]
+    assert upstream == ["at://missing"]
+    assert [c.score for c in ordered] == [0.5] * 6
+    recorded = {call.args[0] for call in collector.record.call_args_list}
+    assert "feed.slate.empty_after_cutoff_count" in recorded
+    assert result.scored_candidates == ()
+    assert result.n_retrieved == 0
+
+
+@pytest.mark.asyncio
+async def test_finish_slate_skips_normalization_for_an_unranked_order():
+    # The fail-open ordering carries generator scores, which are not on the
+    # model's scale, so per-generator normalization must not run.
+    ordered = [
+        _post("at://f/1", 0.9, "followed_users"),
+        _post("at://f/2", 0.8, "followed_users"),
+        _post("at://l/1", 0.3, "llm_query_vector"),
+    ]
+    recorder = FeedDebugRecorder(feed_name="your-feed", regenerated=False)
+
+    with feed_debug_scope(recorder):
+        result = await finish_slate(
+            _slate(normalize_rank_by_generator=True, max_render_share=None),
+            ordered,
+            feed_name="your-feed",
+            n_retrieved=3,
+            ranked=False,
+        )
+
+    assert result.uris == ["at://f/1", "at://f/2", "at://l/1"]
+    assert recorder.rank_normalization == []
+
+
+@pytest.mark.asyncio
+async def test_capture_returns_scored_candidates_and_n_retrieved():
+    with (
+        patch(
+            "app.lib.slate_pipeline.run_generate",
+            new_callable=AsyncMock,
+            return_value=CandidateGenerateResult(candidates=CANDIDATES),
+        ),
+        patch(
+            "app.lib.slate_pipeline.run_predict",
+            new_callable=AsyncMock,
+            return_value=RANKINGS,
+        ),
+    ):
+        capture = await run_pipeline_capturing(
+            MagicMock(),
+            _slate(),
+            _gen_request(),
+            feed_name="your-feed",
+            request_id="req-1",
+            regenerated=False,
+        )
+
+    assert capture.n_retrieved == len(CANDIDATES)
+    assert [c.at_uri for c in capture.scored_candidates] == RANKED_ORDER
+    assert capture.discarded_uris == ["at://l/3"]
