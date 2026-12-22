@@ -22,6 +22,7 @@ import os
 import random
 import time
 import uuid
+from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -88,6 +89,7 @@ from ..lib.posthog_client import (
     track_interaction,
     track_session,
 )
+from ..lib.preview_pile import build_pile, generation_inputs, store_pile
 from ..lib.request_context import (
     detach_feed_timing,
     set_request_shape,
@@ -95,6 +97,7 @@ from ..lib.request_context import (
     start_feed_timing,
 )
 from ..lib.slate_pipeline import (
+    PipelineCapture,
     feed_request_timeout_sec,
     record_render_metrics,
     run_pipeline_capturing,
@@ -574,6 +577,7 @@ async def _run_pipeline_capturing(
     request_id: str,
     regenerated: bool,
     debug_enabled: bool,
+    on_capture: Callable[[PipelineCapture], None] | None = None,
 ) -> tuple[FeedSnapshotDocument, list[str]]:
     """Run the ranking pipeline, capturing a lightweight snapshot for every
     feed load and a full debug document for debug-flagged users.
@@ -581,7 +585,8 @@ async def _run_pipeline_capturing(
     The snapshot is written inline (no handle resolution needed) so the
     transparency API can re-render any served feed.  The full debug document
     (for the CLI tool) is written in a background task only when
-    ``debug_enabled`` is true.
+    ``debug_enabled`` is true.  ``on_capture``, when given, receives the
+    whole capture (the settings preview builds its pile from it).
     """
     capture = await run_pipeline_capturing(
         request.app.state.es,
@@ -591,6 +596,8 @@ async def _run_pipeline_capturing(
         request_id=request_id,
         regenerated=regenerated,
     )
+    if on_capture is not None:
+        on_capture(capture)
 
     # Full debug document only for debug-flagged users, in background.
     if debug_enabled:
@@ -619,6 +626,7 @@ async def _run_pipeline_capturing_with_timeout(
     request_id: str,
     regenerated: bool,
     debug_enabled: bool,
+    on_capture: Callable[[PipelineCapture], None] | None = None,
 ) -> tuple[FeedSnapshotDocument, list[str]]:
     """Enforce ``GE_FEED_REQUEST_TIMEOUT_SEC`` around ``_run_pipeline_capturing``."""
     try:
@@ -633,6 +641,7 @@ async def _run_pipeline_capturing_with_timeout(
                 request_id=request_id,
                 regenerated=regenerated,
                 debug_enabled=debug_enabled,
+                on_capture=on_capture,
             ),
             timeout=_feed_request_timeout_sec(),
         )
@@ -1002,6 +1011,29 @@ async def _generation_exclusions(
     return list(dict.fromkeys([*sorted(_pinned_post_uris(feed_cfg)), *user_uris]))
 
 
+async def _store_preview_pile(
+    db,
+    capture: PipelineCapture,
+    *,
+    user_did: str,
+    feed_name: str,
+    inputs: dict,
+) -> None:
+    """Build and store the preview pile for a full run. Fail-soft: never raises."""
+    try:
+        pile = build_pile(capture, user_did=user_did, feed_name=feed_name, inputs=inputs)
+    except Exception:
+        logger.exception("Preview pile build failed", extra={"feed_name": feed_name})
+        return
+    if pile is None:
+        logger.info(
+            "Preview pile not stored: slate not model-ranked",
+            extra={"feed_name": feed_name},
+        )
+        return
+    await store_pile(db, pile)
+
+
 async def generate_feed_preview(
     request: Request,
     user_did: str,
@@ -1067,6 +1099,7 @@ async def generate_feed_preview(
     )
 
     request_id = uuid.uuid4().hex
+    captures: list[PipelineCapture] = []
     snapshot, _discarded_uris = await _run_pipeline_capturing_with_timeout(
         request,
         db,
@@ -1077,6 +1110,7 @@ async def generate_feed_preview(
         request_id=request_id,
         regenerated=False,
         debug_enabled=False,
+        on_capture=captures.append,
     )
 
     preview_pin_uris = _pinned_post_uris(configured.feed_cfg)
@@ -1108,6 +1142,23 @@ async def generate_feed_preview(
             preference_fingerprint=configured.preference_fingerprint,
         ),
     )
+    if captures:
+        # Off the response path: the pile is about 400 KB and only the next
+        # settings change (step 5's re-rank) reads it.
+        _spawn_background(
+            _store_preview_pile(
+                db,
+                captures[0],
+                user_did=user_did,
+                feed_name=feed_name,
+                inputs=generation_inputs(
+                    feed_name=feed_name,
+                    generators=gen_request.generators,
+                    max_age_hours=gen_request.max_age_hours,
+                    prompt_state=user_doc.llm_prompt_state if user_doc is not None else None,
+                ),
+            )
+        )
     log_preview = logger.warning if not cached_uris else logger.info
     log_preview(
         "Generated settings preview",

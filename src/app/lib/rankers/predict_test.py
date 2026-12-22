@@ -1023,3 +1023,42 @@ def test_run_predict_leaves_a_timed_out_duplicate_copy_out_of_the_blend(monkeypa
         ("at://p1", 1, pytest.approx(0.75)),
         ("at://p2", 2, pytest.approx(0.25)),
     ]
+
+
+def test_run_predict_records_collected_scores_for_the_preview_pile(monkeypatch):
+    candidates = [
+        CandidatePost(at_uri="at://p1", politics_score=0.5),
+        CandidatePost(at_uri="at://p2"),
+    ]
+    rankers = {
+        "a": StubRanker("a", {"at://p1": 0.9, "at://p2": 0.1}),
+        "late": TimingOutRanker("late"),
+        "off": StubRanker("off", {"at://p1": 0.3}, include_missing=False),
+    }
+    monkeypatch.setattr(predict_module, "get_ranker", lambda name: rankers[name])
+    request = _request(
+        models=[
+            RankModelSpec(name="a", weight=1.0),
+            RankModelSpec(name="late", weight=1.0),
+            RankModelSpec(name="off", weight=0.0),
+        ],
+        candidates=candidates,
+    )
+    recorder = FeedDebugRecorder(feed_name="your-feed", regenerated=False)
+
+    async def run():
+        with feed_debug_scope(recorder):
+            return await predict_module.run_predict(request, es=object())
+
+    asyncio.run(run())
+
+    collected = recorder.collected_scores
+    assert collected is not None
+    assert collected.returned_models == [("a", 1.0), ("off", 0.0)]
+    # The timed-out model is absent, not an empty dict as in raw_model_scores.
+    assert collected.raw_scores_by_model == {
+        "a": {"at://p1": 0.9, "at://p2": 0.1},
+        "off": {"at://p1": 0.3},
+    }
+    assert recorder.raw_model_scores["late"] == {}
+    assert collected.candidates == [("at://p1", 0.5), ("at://p2", None)]

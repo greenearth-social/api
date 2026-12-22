@@ -69,6 +69,14 @@ class PipelineResult(NamedTuple):
     scored_candidates: tuple[CandidatePost, ...] = ()
     # Candidates returned by generation, before any filtering.
     n_retrieved: int = 0
+    # The candidates handed to the rank models, in generation order, after
+    # the missing-embedding cut. Set whenever a rank request was built, also
+    # when ranking then failed open: use ``ranked`` to know whether the slate
+    # was model-ranked.
+    rank_candidates: tuple[CandidatePost, ...] = ()
+    # True when model rank scores ordered the slate (not no ranker, not the
+    # ranking fail-open).
+    ranked: bool = False
 
 
 # Group for candidates without a generator_name (e.g. slate API caller-supplied posts).
@@ -196,6 +204,7 @@ async def run_ranking_pipeline(
         discarded_uris: list[str] = []
         # True once model rank scores are on the candidates, not the fail-open ordering.
         ranked = False
+        rank_candidates: list[CandidatePost] = []
         if slate.rank_request_template is not None:
             missing_embedding_uris = [
                 c.at_uri for c in candidates if c.at_uri and not c.minilm_l12_embedding
@@ -212,6 +221,7 @@ async def run_ranking_pipeline(
             if not candidates:
                 return PipelineResult([], discarded_uris, n_retrieved=n_retrieved)
 
+            rank_candidates = candidates
             rank_req = slate.rank_request_template.model_copy(
                 update={"candidates": candidates, "user_did": gen_request.user_did}
             )
@@ -262,7 +272,12 @@ async def run_ranking_pipeline(
             discarded_uris=discarded_uris,
         )
 
-    return tail._replace(scored_candidates=tuple(ordered), n_retrieved=n_retrieved)
+    return tail._replace(
+        scored_candidates=tuple(ordered),
+        n_retrieved=n_retrieved,
+        rank_candidates=tuple(rank_candidates),
+        ranked=ranked,
+    )
 
 
 async def finish_slate(
@@ -407,6 +422,13 @@ class PipelineCapture:
     scored_candidates: list[CandidatePost] = field(default_factory=list)
     # Candidates returned by generation, before any filtering.
     n_retrieved: int = 0
+    # The candidates handed to the rank models, in generation order. Set
+    # whenever a rank request was built, also when ranking then failed open:
+    # use ``ranked`` to know whether the slate was model-ranked. With
+    # ``recorder.collected_scores`` they are what a settings-preview pile stores.
+    rank_candidates: list[CandidatePost] = field(default_factory=list)
+    # True when model rank scores ordered the slate.
+    ranked: bool = False
 
 
 async def run_pipeline_capturing(
@@ -470,6 +492,8 @@ async def run_pipeline_capturing(
         degradations=list(ctx.degradations),
         scored_candidates=list(pipeline_result.scored_candidates),
         n_retrieved=pipeline_result.n_retrieved,
+        rank_candidates=list(pipeline_result.rank_candidates),
+        ranked=pipeline_result.ranked,
     )
 
 

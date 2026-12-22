@@ -498,3 +498,52 @@ async def test_capture_returns_scored_candidates_and_n_retrieved():
     assert capture.n_retrieved == len(CANDIDATES)
     assert [c.at_uri for c in capture.scored_candidates] == RANKED_ORDER
     assert capture.discarded_uris == ["at://l/3"]
+
+
+# --- rank input for the preview pile (step 4) -------------------------------
+
+
+@pytest.mark.asyncio
+async def test_ranked_run_returns_the_rank_input_in_generation_order():
+    result = await _run(_slate())
+
+    assert result.ranked is True
+    assert list(result.rank_candidates) == CANDIDATES
+
+
+@pytest.mark.asyncio
+async def test_run_without_a_ranker_has_no_rank_input():
+    result = await _run(_slate(rank_request_template=None, min_rank_score=None))
+
+    assert result.ranked is False
+    assert result.rank_candidates == ()
+
+
+@pytest.mark.asyncio
+async def test_capture_after_a_ranking_fail_open_is_not_ranked():
+    with (
+        patch(
+            "app.lib.slate_pipeline.run_generate",
+            new_callable=AsyncMock,
+            return_value=CandidateGenerateResult(candidates=CANDIDATES),
+        ),
+        patch(
+            "app.lib.slate_pipeline.run_predict",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("ranker down"),
+        ),
+    ):
+        capture = await run_pipeline_capturing(
+            MagicMock(),
+            _slate(),
+            _gen_request(),
+            feed_name="your-feed",
+            request_id="req-1",
+            regenerated=False,
+        )
+
+    assert capture.ranked is False
+    # The rank request was built, so its input is still reported.
+    assert capture.rank_candidates == CANDIDATES
+    assert capture.recorder.collected_scores is None
+    assert capture.degradations

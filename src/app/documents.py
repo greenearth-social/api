@@ -852,3 +852,56 @@ class RedirectDocument(BaseModel):
     created_at: datetime = Field(
         default_factory=_utcnow, description="When this mapping was created"
     )
+
+
+# ---------------------------------------------------------------------------
+# Preview pile — the ranked candidates of a settings preview's last full run
+# ---------------------------------------------------------------------------
+
+
+class PreviewPileCandidate(BaseModel):
+    """One candidate as the rank models saw it, with their raw scores."""
+
+    at_uri: str
+    author_did: str | None = None
+    generator_name: str | None = None
+    generators: list[GeneratorMeta] = Field(default_factory=list)
+    politics_score: float | None = None
+    raw_scores: dict[str, float] = Field(
+        default_factory=dict,
+        description="Raw prediction per rank model that returned a score for this post",
+    )
+    embedding: bytes = Field(..., description="Raw float32 MiniLM L12 embedding (384-d)")
+
+
+class PreviewPileDocument(BaseModel):
+    """The rank input of a settings preview's last full run, for re-ranking.
+
+    Stored at ``users/{user_doc_id(did)}/preview_piles/{feed_name}``, one
+    document per user and feed, overwritten by each ranked full preview.
+    Written only after a run whose rank models ordered the slate.
+    ``expires_at`` is checked in code; no TTL policy covers this collection.
+    """
+
+    schema_version: int = 1
+    user_did: str
+    feed_name: str = Field(..., description="Feed name (also the document ID)")
+    generation_key: str = Field(
+        ..., description="sha256 of the generation inputs a re-rank must share"
+    )
+    generation_inputs: dict = Field(
+        default_factory=dict, description="The inputs hashed into generation_key, for debugging"
+    )
+    api_release_sha: str | None = None
+    generated_at: datetime
+    expires_at: datetime
+    n_retrieved: int = 0
+    returned_models: list[str] = Field(
+        default_factory=list,
+        description="Rank models whose call returned, in request order; a model "
+        "absent here has no raw scores in the pile",
+    )
+    generator_diagnostics: list[GeneratorDiagnostic] = Field(default_factory=list)
+    candidates: list[PreviewPileCandidate] = Field(
+        default_factory=list, description="Rank input, in generation order"
+    )

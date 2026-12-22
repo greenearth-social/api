@@ -299,6 +299,7 @@ async def run_predict(
         )
 
     if rec is not None:
+        rec.record_collected_scores(collected)
         for model_name, weight in collected.models:
             rec.record_model_scores(
                 model_name,
