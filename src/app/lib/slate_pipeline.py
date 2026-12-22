@@ -29,7 +29,12 @@ from typing import NamedTuple
 from fastapi import HTTPException
 
 from ..documents import FeedSnapshotDocument
-from ..models import CandidateGenerateRequest, CandidatePost, SlateConfig
+from ..models import (
+    CandidateGenerateRequest,
+    CandidatePost,
+    RankPredictResult,
+    SlateConfig,
+)
 from .candidates import run_generate
 from .candidates.base import CandidateGenerator
 from .candidates.post_features_cache import get_post_features_cache
@@ -107,6 +112,35 @@ def normalize_scores_by_generator(ordered: list[CandidatePost]) -> list[Candidat
     return sorted(rescored, key=lambda c: -(c.score or 0.0))
 
 
+def record_request(
+    rec: FeedDebugRecorder, slate: SlateConfig, gen_request: CandidateGenerateRequest
+) -> None:
+    """Debug-record what a run was asked for: the request, rankers and MMR flag."""
+    rec.set_generate_request(gen_request)
+    rec.diversify = slate.diversify
+    if slate.rank_request_template is not None:
+        rec.ranker_model = ", ".join(spec.name for spec in slate.rank_request_template.models)
+
+
+def apply_ranking(
+    candidates: Sequence[CandidatePost], ranking: RankPredictResult
+) -> list[CandidatePost]:
+    """Debug-record *ranking* and return *candidates* in its order.
+
+    Each returned copy's ``score`` is its rank score, so MMR uses the models'
+    relevance scores, not the generator scores. Unranked candidates are dropped.
+    """
+    rec = current_recorder()
+    if rec is not None:
+        rec.record_ranking(ranking)
+    by_uri = {c.at_uri: c for c in candidates if c.at_uri}
+    return [
+        by_uri[r.at_uri].model_copy(update={"score": r.rank_score})
+        for r in ranking.rankings
+        if r.at_uri in by_uri
+    ]
+
+
 def record_cutoff(feed_name: str, reason: str, uris: list[str]) -> None:
     """Emit the slate-cutoff metric and debug-record the removed URIs."""
     if not uris:
@@ -146,12 +180,7 @@ async def run_ranking_pipeline(
     """
     rec = current_recorder()
     if rec is not None:
-        rec.set_generate_request(gen_request)
-        rec.diversify = slate.diversify
-        if slate.rank_request_template is not None:
-            rec.ranker_model = ", ".join(
-                spec.name for spec in slate.rank_request_template.models
-            )
+        record_request(rec, slate, gen_request)
 
     ctx = current_pipeline_context()
 
@@ -233,16 +262,7 @@ async def run_ranking_pipeline(
                     n_models=len(rank_req.models),
                 ):
                     rank_result = await run_predict(rank_req, es)
-                if rec is not None:
-                    rec.record_ranking(rank_result)
-                # Reorder CandidatePosts by model rank and stamp rank_score onto each
-                # so MMR uses the model's relevance scores, not the generator scores.
-                by_uri = {c.at_uri: c for c in candidates if c.at_uri}
-                ordered = [
-                    by_uri[r.at_uri].model_copy(update={"score": r.rank_score})
-                    for r in rank_result.rankings
-                    if r.at_uri in by_uri
-                ]
+                ordered = apply_ranking(candidates, rank_result)
                 ranked = True
             except Exception as exc:
                 logger.exception("Ranking stage failed; falling back to unranked ordering")

@@ -270,25 +270,22 @@ def combine_scores(
     )
 
 
-async def run_predict(
-    request: RankPredictRequest,
-    es,
+def rank_collected_scores(
+    collected: CollectedScores,
+    politics: float | None,
 ) -> RankPredictResult:
-    """Rank the supplied candidates by combining the requested rank models.
+    """Blend collected scores into a ranking and record how it was built.
 
-    Collects each model's scores (:func:`collect_model_scores`), blends them
-    (:func:`combine_scores`), then records the drop metric and the debug
-    entries for the blend.
+    Calls no model. Shared by :func:`run_predict` and the settings-preview
+    re-rank, which passes stored scores with new weights.
     """
-    collected = await collect_model_scores(request, es)
-
     rec = current_recorder()
 
     combined = combine_scores(
         collected.returned_models,
         collected.raw_scores_by_model,
         collected.candidates,
-        request.politics,
+        politics,
     )
 
     metric_collector = get_metric_collector()
@@ -312,3 +309,16 @@ async def run_predict(
         )
 
     return RankPredictResult(rankings=combined.rankings)
+
+
+async def run_predict(
+    request: RankPredictRequest,
+    es,
+) -> RankPredictResult:
+    """Rank the supplied candidates by combining the requested rank models.
+
+    Collects each model's scores (:func:`collect_model_scores`), then blends
+    and records them (:func:`rank_collected_scores`).
+    """
+    collected = await collect_model_scores(request, es)
+    return rank_collected_scores(collected, request.politics)

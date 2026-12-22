@@ -3,9 +3,9 @@
 A ranked full preview stores the candidates its rank models saw, with each
 model's raw score, the politics topic score and the embedding, so a later
 ranking-only settings change can re-rank them without generation or
-inference (step 5 of #143). One document per user and feed, at
-``users/{user_doc_id(did)}/preview_piles/{feed_name}``, overwritten by each
-ranked full preview.
+inference (:func:`rerank_pile`, issue frontend#143). One document per user and
+feed, at ``users/{user_doc_id(did)}/preview_piles/{feed_name}``, overwritten by
+each ranked full preview. A re-rank never writes it.
 
 Writes are fail-soft: a pile that can't be built, is too large or fails to
 write is logged and skipped, and the preview is served as usual. Reads
@@ -28,14 +28,24 @@ from typing import Any, Literal
 from google.cloud.firestore import AsyncClient  # type: ignore[import-untyped]
 
 from ..documents import (
+    FeedSnapshotDocument,
     LlmPromptStateDocument,
     PreviewPileCandidate,
     PreviewPileDocument,
 )
-from ..models import GeneratorSpec
+from ..models import CandidateGenerateRequest, CandidatePost, GeneratorSpec, SlateConfig
 from .feed_cache import DEFAULT_TTL_SECONDS
+from .feed_debug import FeedDebugRecorder, feed_debug_scope
 from .firestore import USERS_COLLECTION, user_doc_id
-from .slate_pipeline import PipelineCapture
+from .rankers.predict import CollectedScores, rank_collected_scores
+from .release import api_release_sha
+from .slate_pipeline import (
+    FEED_SNAPSHOT_RETENTION_SECONDS,
+    PipelineCapture,
+    apply_ranking,
+    finish_slate,
+    record_request,
+)
 from .telemetry import firestore_op
 
 logger = logging.getLogger(__name__)
@@ -66,7 +76,7 @@ def generation_inputs(
 
     Ranking-only controls (purpose, politics, author and topic penalties) are
     left out on purpose. ``prompt`` is None for the legacy newest-vector
-    state, which this key can't see change (step 5 runs the full pipeline then).
+    state, which this key can't see change (see :func:`prompt_is_untracked`).
     """
     return {
         "feed_name": feed_name,
@@ -88,6 +98,19 @@ def generation_key(inputs: Mapping[str, Any]) -> str:
     return hashlib.sha256(
         json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
+
+
+def prompt_is_untracked(
+    generators: Sequence[GeneratorSpec], prompt_state: LlmPromptStateDocument | None
+) -> bool:
+    """True when the LLM generator runs on the legacy newest-vector state.
+
+    A new prompt vector doesn't change the generation key then, so a pile
+    could be out of date without the key showing it: always run in full.
+    """
+    return prompt_state is None and any(
+        generator.name == "llm_query_vector" and generator.weight > 0 for generator in generators
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -272,3 +295,127 @@ async def read_pile(
     if (now or datetime.now(UTC)) >= expires_at:
         return None
     return pile
+
+
+# ---------------------------------------------------------------------------
+# Re-rank
+# ---------------------------------------------------------------------------
+
+
+def can_rerank(
+    pile: PreviewPileDocument, *, slate: SlateConfig, inputs: Mapping[str, Any]
+) -> bool:
+    """Whether re-ranking *pile* with *slate* gives what a full run would.
+
+    Needs the same generation inputs and release, scores from every model the
+    new weights use, and a full run in which no generator failed.
+    """
+    template = slate.rank_request_template
+    if (
+        template is None
+        or pile.generation_key != generation_key(inputs)
+        or pile.api_release_sha != api_release_sha()
+    ):
+        return False
+    if any(spec.weight > 0 and spec.name not in pile.returned_models for spec in template.models):
+        return False
+    for diagnostic in pile.generator_diagnostics:
+        # This generator's posts are missing from the pile because it failed, so
+        # run in full to try it again. "not_run" and "empty" are normal outcomes.
+        if diagnostic.status in {"error", "timeout"}:
+            return False
+        # The pile keeps generator names per post, not the stage (primary or
+        # infill), so a staged generator's contributed_count can't be recomputed.
+        if diagnostic.mode != "primary":
+            return False
+        # The full run's slate came out empty, which replaced this generator's
+        # own status and reason; they can't be restored for a new order.
+        if diagnostic.returned_count > 0 and diagnostic.status == "empty":
+            return False
+    return True
+
+
+async def rerank_pile(
+    pile: PreviewPileDocument,
+    *,
+    slate: SlateConfig,
+    gen_request: CandidateGenerateRequest,
+    request_id: str,
+) -> FeedSnapshotDocument | None:
+    """Re-rank *pile* with *slate*'s weights, politics and penalties.
+
+    Uses the full pipeline's own blend and cutoffs on the stored scores: no
+    generation, no Elasticsearch, no inference. Call only when
+    :func:`can_rerank` allows it. Returns ``None`` if ranking dropped every
+    candidate; the full pipeline then reports why.
+    """
+    template = slate.rank_request_template
+    if template is None:
+        raise ValueError("A re-rank needs a rank request template")
+
+    candidates = [
+        CandidatePost(
+            at_uri=c.at_uri,
+            author_did=c.author_did,
+            generator_name=c.generator_name,
+            politics_score=c.politics_score,
+            minilm_l12_embedding=base64.b64encode(c.embedding).decode("ascii"),
+        )
+        for c in pile.candidates
+    ]
+    models = [(spec.name, spec.weight) for spec in template.models]
+    collected = CollectedScores(
+        models=models,
+        returned_models=[(name, w) for name, w in models if name in pile.returned_models],
+        raw_scores_by_model={
+            name: {c.at_uri: c.raw_scores[name] for c in pile.candidates if name in c.raw_scores}
+            for name in pile.returned_models
+        },
+        candidates=[(c.at_uri, c.politics_score) for c in pile.candidates],
+    )
+
+    generated_at = datetime.now(UTC)
+    recorder = FeedDebugRecorder(feed_name=pile.feed_name, regenerated=False)
+    record_request(recorder, slate, gen_request)
+    recorder.record_n_retrieved(pile.n_retrieved)
+    recorder.record_final_candidates(candidates)
+    with feed_debug_scope(recorder):
+        ranking = rank_collected_scores(collected, template.politics)
+        result = await finish_slate(
+            slate,
+            apply_ranking(candidates, ranking),
+            feed_name=pile.feed_name,
+            n_retrieved=pile.n_retrieved,
+            ranked=True,
+        )
+    if not result.uris:
+        return None
+
+    snapshot = recorder.build_pipeline_metadata(
+        request_id=request_id,
+        generated_at=generated_at,
+        expires_at=generated_at + timedelta(seconds=FEED_SNAPSHOT_RETENTION_SECONDS),
+        api_release_sha=api_release_sha(),
+    )
+    # No generator ran under this recorder, so what it says about generators
+    # is replaced with the pile's, counted over the new slate.
+    generators_by_uri = {c.at_uri: c.generators for c in pile.candidates}
+    return snapshot.model_copy(
+        update={
+            "items_meta": [
+                meta.model_copy(update={"generators": generators_by_uri[meta.at_uri]})
+                for meta in snapshot.items_meta
+            ],
+            "generator_diagnostics": [
+                diagnostic.model_copy(
+                    update={
+                        "contributed_count": sum(
+                            any(g.name == diagnostic.name for g in generators_by_uri[uri])
+                            for uri in result.uris
+                        )
+                    }
+                )
+                for diagnostic in pile.generator_diagnostics
+            ],
+        }
+    )

@@ -1,4 +1,4 @@
-"""Preview pile: build, generation key, size estimate, store and read (step 4 of #143)."""
+"""Preview pile: build, generation key, size estimate, store and read (frontend#143)."""
 
 import base64
 import logging

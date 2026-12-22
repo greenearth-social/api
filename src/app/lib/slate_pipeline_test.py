@@ -500,7 +500,7 @@ async def test_capture_returns_scored_candidates_and_n_retrieved():
     assert capture.discarded_uris == ["at://l/3"]
 
 
-# --- rank input for the preview pile (step 4) -------------------------------
+# --- rank input for the settings-preview pile ------------------------------
 
 
 @pytest.mark.asyncio

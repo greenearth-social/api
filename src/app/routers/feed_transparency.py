@@ -83,7 +83,9 @@ PUBLIC_MODERATION_LABELS = frozenset(
 # Wall time of one settings preview, by ``phase``: ``create`` (generation,
 # POST .../preview) or ``detail`` (cache read, block check and hydration,
 # GET .../previews/{id}). ``path`` is how the slate was made: ``full`` runs the
-# whole pipeline. Requests rejected by validation are not recorded.
+# whole pipeline, ``rerank`` re-ranks the last full preview's candidates.
+# ``detail`` always says ``full``: the cache entry doesn't record the path.
+# Requests rejected by validation are not recorded.
 PREVIEW_DURATION_METRIC = "feed.preview.duration_ms"
 UNKNOWN_FEED_LABEL = "unknown"
 
@@ -386,14 +388,18 @@ async def create_preview_for_user(
     _validate_controls(feed_name, body, require_one=False)
     set_traffic("preview")
     patch = _generation_patch(body)
+    # The path is known only once generation has chosen it. timed() copies
+    # these labels when the block exits, so the label set below is recorded.
+    metric_attrs = {"phase": "create", "path": "full", "feed_name": feed_name}
     async with timed(
         logger,
         PREVIEW_DURATION_METRIC,
         record_metric=True,
         record_outcome=True,
-        metric_attrs={"phase": "create", "path": "full", "feed_name": feed_name},
+        metric_attrs=metric_attrs,
     ):
         snapshot = await generate_feed_preview(request, user_did, feed_name, patch)
+        metric_attrs["path"] = getattr(request.state, "preview_path", "full")
     return FeedPreviewResponse(
         request_id=snapshot.request_id,
         feed_name=feed_name,
