@@ -92,10 +92,12 @@ from ..lib.posthog_client import (
 from ..lib.preview_pile import (
     build_pile,
     can_rerank,
+    clear_block_statuses,
     generation_inputs,
     prompt_is_untracked,
     read_pile,
     rerank_pile,
+    store_block_statuses,
     store_pile,
 )
 from ..lib.request_context import (
@@ -1027,7 +1029,10 @@ async def _store_preview_pile(
     feed_name: str,
     inputs: dict,
 ) -> None:
-    """Build and store the preview pile for a full run. Fail-soft: never raises."""
+    """Store a full run's preview pile, then its authors' block statuses.
+
+    Fail-soft: never raises, and the pile is kept if the block check fails.
+    """
     try:
         pile = build_pile(capture, user_did=user_did, feed_name=feed_name, inputs=inputs)
     except Exception:
@@ -1039,7 +1044,9 @@ async def _store_preview_pile(
             extra={"feed_name": feed_name},
         )
         return
-    await store_pile(db, pile)
+    await clear_block_statuses(db, user_did, feed_name)
+    if await store_pile(db, pile) == "stored":
+        await store_block_statuses(db, pile)
 
 
 async def _rerank_preview(
@@ -1205,12 +1212,14 @@ async def generate_feed_preview(
             preference_patch=preference_patch,
             effective_preferences=configured.effective_preferences,
             preference_fingerprint=configured.preference_fingerprint,
+            preview_path=path,
         ),
     )
     if captures:
-        # Full runs only: a re-rank never rewrites the pile or extends its
-        # expiry. Off the response path: the pile is about 400 KB and only the
-        # next settings change (_rerank_preview) reads it.
+        # Full runs only: a re-rank never rewrites the pile or its authors'
+        # block statuses, or extends their expiry. Off the response path: the
+        # pile is about 400 KB and only the next settings change
+        # (_rerank_preview) reads it.
         _spawn_background(
             _store_preview_pile(
                 db,

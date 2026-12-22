@@ -12,6 +12,11 @@ write is logged and skipped, and the preview is served as usual. Reads
 return ``None`` for a missing, expired, invalid or other-schema pile.
 ``expires_at`` is checked here; no Firestore TTL policy covers the
 collection.
+
+The block statuses of the pile's authors are stored next to it, at
+``users/{user_doc_id(did)}/preview_block_statuses/{feed_name}``, so that reading
+back a re-ranked preview needn't ask Bluesky again. They expire with the pile
+and are fail-soft too: an author without a usable status is checked live.
 """
 
 from __future__ import annotations
@@ -30,6 +35,7 @@ from google.cloud.firestore import AsyncClient  # type: ignore[import-untyped]
 from ..documents import (
     FeedSnapshotDocument,
     LlmPromptStateDocument,
+    PreviewBlockStatusesDocument,
     PreviewPileCandidate,
     PreviewPileDocument,
 )
@@ -37,6 +43,7 @@ from ..models import CandidateGenerateRequest, CandidatePost, GeneratorSpec, Sla
 from .feed_cache import DEFAULT_TTL_SECONDS
 from .feed_debug import FeedDebugRecorder, feed_debug_scope
 from .firestore import USERS_COLLECTION, user_doc_id
+from .post_blocks import AuthorBlockStatus, get_author_block_statuses, post_author_did
 from .rankers.predict import CollectedScores, rank_collected_scores
 from .release import api_release_sha
 from .slate_pipeline import (
@@ -51,6 +58,7 @@ from .telemetry import firestore_op
 logger = logging.getLogger(__name__)
 
 PREVIEW_PILES_SUBCOLLECTION = "preview_piles"
+BLOCK_STATUSES_SUBCOLLECTION = "preview_block_statuses"
 PILE_SCHEMA_VERSION = 1
 # Firestore rejects documents over 1 MiB (1 048 576 bytes); stay well under.
 MAX_PILE_BYTES = 900_000
@@ -287,14 +295,87 @@ async def read_pile(
     except Exception:
         logger.warning("Invalid preview pile document", extra={"feed_name": feed_name})
         return None
+    return None if _expired(pile.expires_at, now) else pile
 
-    expires_at = pile.expires_at
+
+def _expired(expires_at: datetime, now: datetime | None) -> bool:
     # Firestore may return naive datetimes; treat them as UTC.
     if expires_at.tzinfo is None:
         expires_at = expires_at.replace(tzinfo=UTC)
-    if (now or datetime.now(UTC)) >= expires_at:
-        return None
-    return pile
+    return (now or datetime.now(UTC)) >= expires_at
+
+
+# ---------------------------------------------------------------------------
+# Block statuses of the pile's authors
+# ---------------------------------------------------------------------------
+
+
+def _block_statuses_ref(db: AsyncClient, user_did: str, feed_name: str):
+    return (
+        db.collection(USERS_COLLECTION)
+        .document(user_doc_id(user_did))
+        .collection(BLOCK_STATUSES_SUBCOLLECTION)
+        .document(feed_name)
+    )
+
+
+async def clear_block_statuses(db: AsyncClient, user_did: str, feed_name: str) -> None:
+    """Delete the last pile's statuses, before a new pile is stored. Never raises.
+
+    Otherwise a re-rank of the new pile could reuse them until the new check
+    is written, or for the rest of their 10 minutes if that check fails.
+    """
+    try:
+        async with firestore_op(logger, "preview_block_statuses_delete"):
+            await _block_statuses_ref(db, user_did, feed_name).delete()
+    except Exception:
+        logger.exception("Preview block statuses delete failed", extra={"feed_name": feed_name})
+
+
+async def store_block_statuses(db: AsyncClient, pile: PreviewPileDocument) -> None:
+    """Check all of *pile*'s authors once and store the outcome. Never raises.
+
+    Only "clear" and "blocked" are stored; any other author is checked live.
+    """
+    authors = [
+        did for c in pile.candidates if (did := post_author_did(c.at_uri, c.author_did)) is not None
+    ]
+    try:
+        checked = await get_author_block_statuses(pile.user_did, authors)
+        document = PreviewBlockStatusesDocument(
+            user_did=pile.user_did,
+            feed_name=pile.feed_name,
+            expires_at=pile.expires_at,
+            statuses={did: status for did, status in checked.items() if status != "unavailable"},
+        )
+        async with firestore_op(logger, "preview_block_statuses_set"):
+            await _block_statuses_ref(db, pile.user_did, pile.feed_name).set(document.model_dump())
+    except Exception:
+        logger.exception("Preview block statuses not stored", extra={"feed_name": pile.feed_name})
+
+
+async def read_block_statuses(
+    db: AsyncClient,
+    user_did: str,
+    feed_name: str,
+    *,
+    now: datetime | None = None,
+) -> dict[str, AuthorBlockStatus]:
+    """The unexpired stored statuses by author DID; empty if unusable. Never raises."""
+    try:
+        async with firestore_op(logger, "preview_block_statuses_get"):
+            doc = await _block_statuses_ref(db, user_did, feed_name).get()
+    except Exception:
+        logger.exception("Preview block statuses read failed", extra={"feed_name": feed_name})
+        return {}
+    if not doc.exists:
+        return {}
+    try:
+        document = PreviewBlockStatusesDocument.model_validate(doc.to_dict())
+    except Exception:
+        logger.warning("Invalid preview block statuses document", extra={"feed_name": feed_name})
+        return {}
+    return {} if _expired(document.expires_at, now) else dict(document.statuses)
 
 
 # ---------------------------------------------------------------------------

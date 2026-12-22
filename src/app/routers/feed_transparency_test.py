@@ -661,6 +661,42 @@ def test_get_feed_preview_records_its_duration_with_the_cached_feed(
     }
 
 
+@patch("app.routers.feed_transparency.read_block_statuses", new_callable=AsyncMock)
+@patch("app.routers.feed_transparency.hydrate_posts", new_callable=AsyncMock)
+def test_a_cache_document_without_a_path_reads_as_full_and_is_checked_live(
+    mock_hydrate, mock_read, client, preview_metrics, block_statuses, monkeypatch
+):
+    cache = _owned_preview_cache()
+    stored = cache.retrieve_document.return_value.model_dump()
+    del stored["preview_path"]  # written before the field existed
+    cache.retrieve_document.return_value = FeedCacheDocument.model_validate(stored)
+    monkeypatch.setitem(app.state._state, "feed_cache", cache)
+    mock_hydrate.return_value = {}
+
+    response = client.get("/api/feeds/previews/preview-1")
+
+    assert response.status_code == 200
+    [(_value, attrs)] = preview_metrics.durations()
+    assert attrs["path"] == "full"
+    mock_read.assert_not_awaited()
+    block_statuses.assert_awaited_once_with("did:plc:test-user", ["did:plc:author"])
+
+
+@patch("app.routers.feed_transparency.read_block_statuses", new_callable=AsyncMock)
+@patch("app.routers.feed_transparency.hydrate_posts", new_callable=AsyncMock)
+@patch("app.routers.feed_transparency.get_feed_snapshot", new_callable=AsyncMock)
+def test_get_feed_detail_never_reuses_block_statuses(
+    mock_get_snapshot, mock_hydrate, mock_read, client, block_statuses
+):
+    mock_get_snapshot.return_value = _snapshot_doc()
+    mock_hydrate.return_value = {}
+
+    assert client.get("/api/feeds/req-abc").status_code == 200
+
+    mock_read.assert_not_awaited()
+    block_statuses.assert_awaited_once_with("did:plc:test-user", ["did:plc:author"])
+
+
 def test_get_missing_preview_records_an_unknown_feed_error(client, preview_metrics, monkeypatch):
     cache = MagicMock()
     cache.retrieve_document = AsyncMock(return_value=None)

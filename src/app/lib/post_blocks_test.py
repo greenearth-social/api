@@ -8,6 +8,21 @@ from . import post_blocks
 VIEWER = "did:plc:viewer"
 
 
+@pytest.mark.parametrize(
+    ("at_uri", "author_did", "expected"),
+    [
+        ("at://did:plc:uri/app.bsky.feed.post/1", "did:plc:meta", "did:plc:uri"),
+        ("at://did:plc:uri/app.bsky.feed.post/1", None, "did:plc:uri"),
+        ("at://alice.test/app.bsky.feed.post/1", "did:plc:meta", "did:plc:meta"),
+        ("at://alice.test/app.bsky.feed.post/1", None, None),
+        ("at://alice.test/app.bsky.feed.post/1", "alice.test", None),
+        ("at://did:plc:uri/app.bsky.feed.like/1", "did:plc:meta", None),
+    ],
+)
+def test_post_author_did_prefers_the_uri_then_the_stored_author(at_uri, author_did, expected):
+    assert post_blocks.post_author_did(at_uri, author_did) == expected
+
+
 @pytest.mark.asyncio
 async def test_checks_both_directions_and_lists_in_one_request(monkeypatch):
     authors = {

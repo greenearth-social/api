@@ -3,6 +3,7 @@
 import base64
 import logging
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -21,10 +22,13 @@ from .preview_pile import (
     MAX_PILE_BYTES,
     PILE_TTL_SECONDS,
     build_pile,
+    clear_block_statuses,
     estimated_size,
     generation_inputs,
     generation_key,
+    read_block_statuses,
     read_pile,
+    store_block_statuses,
     store_pile,
 )
 from .rankers.predict import CollectedScores
@@ -141,6 +145,11 @@ class _Doc:
         if self._db.fail_writes:
             raise RuntimeError("firestore unavailable")
         self._db.store[self.path] = data
+
+    async def delete(self):
+        if self._db.fail_writes:
+            raise RuntimeError("firestore unavailable")
+        self._db.store.pop(self.path, None)
 
     async def get(self):
         if self._db.fail_reads:
@@ -373,3 +382,95 @@ async def test_a_write_error_is_logged_and_swallowed(caplog):
     with caplog.at_level(logging.ERROR, logger="app.lib.preview_pile"):
         assert await store_pile(db, _pile()) == "error"
     assert "Preview pile write failed" in caplog.text
+
+
+# --- block statuses ---------------------------------------------------------------
+
+STATUSES_PATH = ("users", "pileuser", "preview_block_statuses", FEED)
+
+
+@pytest.fixture
+def block_check(monkeypatch) -> AsyncMock:
+    """Fake Bluesky lookup: author0 clear, author1 blocked, author2 gone, author3 failed."""
+    check = AsyncMock(
+        return_value={
+            "did:plc:author0": "clear",
+            "did:plc:author1": "blocked",
+            "did:plc:author2": "unavailable",
+        }
+    )
+    monkeypatch.setattr(preview_pile, "get_author_block_statuses", check)
+    return check
+
+
+@pytest.mark.asyncio
+async def test_block_statuses_keep_only_clear_and_blocked_and_expire_with_the_pile(block_check):
+    db = FakeDb()
+    pile = _pile(4)
+
+    await store_block_statuses(db, pile)
+
+    block_check.assert_awaited_once_with(USER_DID, [f"did:plc:author{i}" for i in range(4)])
+    expected = {"did:plc:author0": "clear", "did:plc:author1": "blocked"}
+    assert db.store == {
+        STATUSES_PATH: {
+            "user_did": USER_DID,
+            "feed_name": FEED,
+            "expires_at": pile.expires_at,
+            "statuses": expected,
+        }
+    }
+    last_moment = pile.expires_at - timedelta(seconds=1)
+    assert await read_block_statuses(db, USER_DID, FEED, now=last_moment) == expected
+    assert await read_block_statuses(db, USER_DID, FEED, now=pile.expires_at) == {}
+
+
+@pytest.mark.asyncio
+async def test_missing_and_invalid_block_statuses_read_as_empty(block_check):
+    db = FakeDb()
+    assert await read_block_statuses(db, USER_DID, FEED, now=GENERATED_AT) == {}
+
+    await store_block_statuses(db, _pile())
+    db.store[STATUSES_PATH]["statuses"]["did:plc:author0"] = "unavailable"
+    assert await read_block_statuses(db, USER_DID, FEED, now=GENERATED_AT) == {}
+
+
+@pytest.mark.asyncio
+async def test_a_block_statuses_read_error_reads_as_empty(caplog):
+    db = FakeDb()
+    db.fail_reads = True
+
+    with caplog.at_level(logging.ERROR, logger="app.lib.preview_pile"):
+        assert await read_block_statuses(db, USER_DID, FEED, now=GENERATED_AT) == {}
+    assert "Preview block statuses read failed" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["check", "write"])
+async def test_a_failed_block_check_or_write_is_logged_and_swallowed(block_check, caplog, failure):
+    db = FakeDb()
+    if failure == "check":
+        block_check.side_effect = RuntimeError("bluesky down")
+    else:
+        db.fail_writes = True
+
+    with caplog.at_level(logging.ERROR, logger="app.lib.preview_pile"):
+        await store_block_statuses(db, _pile())
+    assert db.store == {}
+    assert "Preview block statuses not stored" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_clearing_block_statuses_deletes_them_and_swallows_errors(block_check, caplog):
+    db = FakeDb()
+    await store_block_statuses(db, _pile())
+
+    db.fail_writes = True
+    with caplog.at_level(logging.ERROR, logger="app.lib.preview_pile"):
+        await clear_block_statuses(db, USER_DID, FEED)
+    assert set(db.store) == {STATUSES_PATH}
+    assert "Preview block statuses delete failed" in caplog.text
+
+    db.fail_writes = False
+    await clear_block_statuses(db, USER_DID, FEED)
+    assert db.store == {}

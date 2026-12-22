@@ -39,6 +39,30 @@ USER_DID = "did:plc:testuser"
 FEED = "your-feed"
 
 
+def _all_clear(_viewer: str, authors: list[str]) -> dict[str, str]:
+    return dict.fromkeys(authors, "clear")
+
+
+class _BlockChecks:
+    """Fake Bluesky block checks: after a full run (background) and in the GET (live)."""
+
+    def __init__(self):
+        self.background = AsyncMock(side_effect=_all_clear)
+        self.live = AsyncMock(side_effect=_all_clear)
+
+
+@pytest.fixture(autouse=True)
+def block_checks(monkeypatch) -> _BlockChecks:
+    """Keeps every test here off Bluesky: no block check and no post hydration."""
+    checks = _BlockChecks()
+    monkeypatch.setattr("app.lib.preview_pile.get_author_block_statuses", checks.background)
+    monkeypatch.setattr("app.routers.feed_transparency.get_author_block_statuses", checks.live)
+    monkeypatch.setattr(
+        "app.routers.feed_transparency.hydrate_posts", AsyncMock(return_value={})
+    )
+    return checks
+
+
 async def _preview(capture, *, store_pile=None, build_pile=None, user=None):
     """Run generate_feed_preview with a pipeline that hands *capture* to on_capture.
 
@@ -192,12 +216,21 @@ async def test_a_pile_write_error_does_not_fail_the_preview(caplog):
     assert "Preview pile write failed" in caplog.text
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["oversized", "error"])
+async def test_no_block_check_when_the_pile_was_not_stored(block_checks, outcome):
+    await _preview(make_capture(3), store_pile=AsyncMock(return_value=outcome))
+
+    block_checks.background.assert_not_awaited()
+
+
 # --- re-rank: the real pipeline over fake generators and rankers -------------
 
 GENERATORS = ("followed_users", "two_tower", "popularity", "network_likes", "llm_query_vector")
 POSTS_PER_GENERATOR = 12
 USER_PATH = ("users", "testuser")
 PILE_PATH = (*USER_PATH, "preview_piles", FEED)
+STATUSES_PATH = (*USER_PATH, "preview_block_statuses", FEED)
 ACCEPTED_PATH = (*USER_PATH, "accepted_feed_slates", FEED)
 PROMPT_STATE = LlmPromptStateDocument(active_prompt_key="k1", revision=4)
 LLM_WEIGHTS = SourceWeightsDocument(
@@ -657,6 +690,51 @@ async def test_a_failing_rerank_is_logged_and_runs_in_full(env, caplog):
     assert "Preview re-rank failed; running the full pipeline" in caplog.text
 
 
+# --- block statuses of the pile's authors --------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_full_run_checks_every_pile_author_and_a_rerank_leaves_them_alone(
+    env, block_checks
+):
+    _path, full = await env.preview()
+
+    pile = env.db.store[PILE_PATH]
+    statuses = env.db.store[STATUSES_PATH]
+    block_checks.background.assert_awaited_once()
+    viewer, authors = block_checks.background.await_args.args
+    assert viewer == USER_DID
+    assert set(authors) == {c["author_did"] for c in pile["candidates"]}
+    assert statuses["statuses"] == dict.fromkeys(authors, "clear")
+    assert statuses["expires_at"] == pile["expires_at"]
+    assert full.preview_path == "full"
+
+    path, reranked = await env.preview(purpose=0.9)
+
+    assert path == reranked.preview_path == "rerank"
+    block_checks.background.assert_awaited_once()
+    assert env.db.store[STATUSES_PATH] is statuses
+    assert statuses["expires_at"] == pile["expires_at"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_block_check_keeps_the_pile_and_drops_the_old_statuses(
+    env, block_checks, caplog
+):
+    await env.preview()
+    old_pile = env.db.store[PILE_PATH]
+    block_checks.background.side_effect = RuntimeError("bluesky down")
+
+    with caplog.at_level(logging.ERROR, logger="app.lib.preview_pile"):
+        path, document = await env.preview(freshness=2)
+
+    assert path == "full"
+    assert document.items
+    assert env.db.store[PILE_PATH] is not old_pile
+    assert STATUSES_PATH not in env.db.store
+    assert "Preview block statuses not stored" in caplog.text
+
+
 # --- re-rank over HTTP -------------------------------------------------------
 
 
@@ -714,6 +792,156 @@ def test_both_routes_rerank_and_label_the_metric_and_log(env, preview_api, monke
     ] == ["full", "rerank"]
 
 
+def _get(preview_api, request_id: str) -> dict:
+    client, prefix, headers = preview_api
+    response = client.get(f"{prefix}/previews/{request_id}", headers=headers)
+    assert response.status_code == 200
+    return response.json()
+
+
+def _authors(env, request_id: str) -> set[str]:
+    """The authors of a cached preview's posts."""
+    document = env.db.store[("feed_cache", request_id)]
+    shown = set(document["items"])
+    return {m["author_did"] for m in document["items_meta"] if m["at_uri"] in shown}
+
+
+def test_a_reranked_get_reuses_the_statuses_and_reports_its_path(
+    env, preview_api, block_checks, monkeypatch, caplog
+):
+    records: list[tuple[str, dict]] = []
+
+    class _Collector:
+        def record(self, name, value, **attrs):
+            records.append((name, attrs))
+
+    monkeypatch.setattr("app.lib.metrics.get_metric_collector", _Collector)
+
+    with caplog.at_level(logging.INFO, logger="app.routers.feed_transparency"):
+        full_id = _create(env, preview_api, {})
+        _get(preview_api, full_id)
+        # A full preview is checked live, although its statuses are stored.
+        block_checks.live.assert_awaited_once()
+        assert set(block_checks.live.await_args.args[1]) == _authors(env, full_id)
+        block_checks.live.reset_mock()
+
+        reranked_id = _create(env, preview_api, {"purpose": 0.9})
+        detail = _get(preview_api, reranked_id)
+
+    # Every author has a stored status: nothing is asked of Bluesky.
+    block_checks.live.assert_not_awaited()
+    assert detail["displayed_item_count"] == detail["stored_item_count"] > 0
+    assert [
+        attrs["path"]
+        for name, attrs in records
+        if name == "feed.preview.duration_ms" and attrs["phase"] == "detail"
+    ] == ["full", "rerank"]
+    assert [
+        (record.__dict__["path"], record.__dict__["reused_block_status_count"])
+        for record in caplog.records
+        if record.getMessage() == "Hydrated settings preview"
+    ] == [("full", 0), ("rerank", len(_authors(env, reranked_id)))]
+
+
+def test_a_reranked_get_hides_stored_blocks_and_checks_only_unknown_authors(
+    env, preview_api, block_checks
+):
+    # author1's check failed and author2's account wasn't found.
+    block_checks.background.side_effect = None
+    block_checks.background.return_value = {
+        "did:plc:author0": "blocked",
+        "did:plc:author2": "unavailable",
+        "did:plc:author3": "clear",
+    }
+    _create(env, preview_api, {})
+    request_id = _create(env, preview_api, {"purpose": 0.9})
+    assert _authors(env, request_id) == {f"did:plc:author{i}" for i in range(4)}
+
+    detail = _get(preview_api, request_id)
+
+    block_checks.live.assert_awaited_once()
+    assert set(block_checks.live.await_args.args[1]) == {"did:plc:author1", "did:plc:author2"}
+    assert detail["blocked_item_count"] > 0
+    assert detail["block_check_unavailable_count"] == 0
+    shown = {item["at_uri"].split("/")[2] for item in detail["items"]}
+    assert shown == {"did:plc:author1", "did:plc:author2", "did:plc:author3"}
+
+
+def _drop_statuses(env):
+    del env.db.store[STATUSES_PATH]
+
+
+def _expire_statuses(env):
+    env.db.store[STATUSES_PATH]["expires_at"] = datetime.now(UTC) - timedelta(seconds=1)
+
+
+def _corrupt_statuses(env):
+    env.db.store[STATUSES_PATH]["statuses"] = "not a map"
+
+
+@pytest.mark.parametrize("spoil", [_drop_statuses, _expire_statuses, _corrupt_statuses])
+def test_a_reranked_get_without_usable_statuses_checks_everyone_live(
+    env, preview_api, block_checks, spoil
+):
+    _create(env, preview_api, {})
+    request_id = _create(env, preview_api, {"purpose": 0.9})
+    spoil(env)
+
+    _get(preview_api, request_id)
+
+    block_checks.live.assert_awaited_once()
+    assert set(block_checks.live.await_args.args[1]) == _authors(env, request_id)
+
+
+def test_a_reranked_get_before_the_statuses_are_written_checks_everyone_live(
+    env, preview_api, block_checks, monkeypatch
+):
+    # The first full run's statuses must not stand in for the second one's.
+    _create(env, preview_api, {})
+    assert STATUSES_PATH in env.db.store
+    monkeypatch.setattr("app.routers.xrpc.store_block_statuses", AsyncMock())  # still running
+    _create(env, preview_api, {"freshness": 2})
+    assert env.generator_calls
+    request_id = _create(env, preview_api, {"freshness": 2, "purpose": 0.9})
+    assert env.ran_nothing()
+
+    _get(preview_api, request_id)
+
+    block_checks.live.assert_awaited_once()
+    assert set(block_checks.live.await_args.args[1]) == _authors(env, request_id)
+
+
+def test_a_post_uri_with_a_handle_gets_the_same_author_key_in_both_checks(
+    env, preview_api, block_checks
+):
+    posts = [
+        post.model_copy(update={"at_uri": f"at://user{i % 4}.test/app.bsky.feed.post/{i}"})
+        for i, post in enumerate(_posts("followed_users"))
+    ]
+    env.generators["followed_users"].result = CandidateResult(
+        generator_name="followed_users", candidates=posts
+    )
+    only_following = {
+        "source_weights": {
+            "following": 1.0,
+            "network_likes": 0.0,
+            "authors_topics": 0.0,
+            "popular": 0.0,
+        }
+    }
+    _create(env, preview_api, only_following)
+    request_id = _create(env, preview_api, {**only_following, "purpose": 0.9})
+    assert env.ran_nothing()
+    items = env.db.store[("feed_cache", request_id)]["items"]
+    assert items and all(".test/" in uri for uri in items)
+
+    detail = _get(preview_api, request_id)
+
+    assert set(env.db.store[STATUSES_PATH]["statuses"]) == {p.author_did for p in posts}
+    block_checks.live.assert_not_awaited()
+    assert [item["at_uri"] for item in detail["items"]] == items
+
+
 def test_accept_after_a_rerank_stages_the_shown_uris_and_rejects_changed_settings(
     env, preview_api
 ):
@@ -744,3 +972,6 @@ def test_accept_after_a_rerank_stages_the_shown_uris_and_rejects_changed_setting
     assert accepted["request_id"] == request_id
     assert accepted["slate"]["items"] == shown
     assert accepted["slate"]["mode"] == "accepted"
+    # The path survives accepting, in the handoff and in the cache entry.
+    assert accepted["slate"]["preview_path"] == "rerank"
+    assert env.db.store[("feed_cache", request_id)]["preview_path"] == "rerank"

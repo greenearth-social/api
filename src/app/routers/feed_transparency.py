@@ -15,7 +15,7 @@ POST  /api/feeds/{feed}/previews/{id}/accept
 from __future__ import annotations
 
 import logging
-import re
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, HTTPException, Request, Response, status
@@ -35,8 +35,14 @@ from ..lib.firestore import (
     mark_settings_visited,
 )
 from ..lib.metrics import get_metric_collector
-from ..lib.post_blocks import get_author_block_statuses
+from ..lib.post_blocks import (
+    POST_URI,
+    AuthorBlockStatus,
+    get_author_block_statuses,
+    post_author_did,
+)
 from ..lib.post_hydration import hydrate_posts
+from ..lib.preview_pile import read_block_statuses
 from ..lib.request_context import set_traffic
 from ..lib.telemetry import timed
 from ..lib.user_preferences import get_preferences_for_user, patch_preferences_for_user
@@ -69,7 +75,6 @@ router = APIRouter(tags=["feed-transparency"], prefix="/api/feeds")
 
 CACHE_WINDOW_HOURS = 24
 DEFAULT_LIST_LIMIT = 100
-POST_URI = re.compile(r"^at://([^/]+)/app\.bsky\.feed\.post/([^/]+)$")
 PUBLIC_MODERATION_LABELS = frozenset(
     {
         "porn",
@@ -84,7 +89,7 @@ PUBLIC_MODERATION_LABELS = frozenset(
 # POST .../preview) or ``detail`` (cache read, block check and hydration,
 # GET .../previews/{id}). ``path`` is how the slate was made: ``full`` runs the
 # whole pipeline, ``rerank`` re-ranks the last full preview's candidates.
-# ``detail`` always says ``full``: the cache entry doesn't record the path.
+# ``detail`` takes it from the cache entry, and says ``full`` if there is none.
 # Requests rejected by validation are not recorded.
 PREVIEW_DURATION_METRIC = "feed.preview.duration_ms"
 UNKNOWN_FEED_LABEL = "unknown"
@@ -229,23 +234,33 @@ def _build_items(
     return items, publicly_filtered_count, unavailable_count, partial_item_count
 
 
+def _snapshot_authors(snapshot: FeedSnapshotDocument) -> dict[str, str]:
+    """Author DID by post URI, for the posts whose author can be checked for blocks."""
+    metadata_authors = {meta.at_uri: meta.author_did for meta in snapshot.items_meta}
+    return {
+        uri: did
+        for uri in snapshot.items
+        if (did := post_author_did(uri, metadata_authors.get(uri))) is not None
+    }
+
+
 async def _hydrate_snapshot(
     db: AsyncClient,
     snapshot: FeedSnapshotDocument,
     viewer_did: str,
     *,
     include_unavailable: bool = False,
+    known_statuses: Mapping[str, AuthorBlockStatus] | None = None,
 ) -> FeedDetailResponse:
-    metadata_authors = {meta.at_uri: meta.author_did for meta in snapshot.items_meta}
-    authors: dict[str, str] = {}
-    for uri in snapshot.items:
-        if match := POST_URI.fullmatch(uri):
-            authority = match[1]
-            did = authority if authority.startswith("did:") else metadata_authors.get(uri)
-            if did and did.startswith("did:"):
-                authors[uri] = did
+    """Hydrate the snapshot's posts, leaving out blocked and unverified authors.
 
-    statuses = await get_author_block_statuses(viewer_did, list(authors.values()))
+    Authors in *known_statuses* are not checked again; all others are checked live.
+    """
+    authors = _snapshot_authors(snapshot)
+    statuses = dict(known_statuses or {})
+    to_check = [did for did in authors.values() if did not in statuses]
+    if to_check:
+        statuses.update(await get_author_block_statuses(viewer_did, to_check))
     visible_uris: list[str] = []
     blocked = unchecked = unavailable = 0
     for uri in snapshot.items:
@@ -447,6 +462,7 @@ async def _preview_detail(
     ):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Feed preview not found")
     metric_attrs["feed_name"] = cache_doc.feed_name
+    metric_attrs["path"] = cache_doc.preview_path
 
     snapshot = FeedSnapshotDocument(
         request_id=request_id,
@@ -459,12 +475,25 @@ async def _preview_detail(
         items_meta=cache_doc.items_meta,
     )
     db: AsyncClient = request.app.state.firestore
-    detail = await _hydrate_snapshot(db, snapshot, user_did, include_unavailable=True)
+    # A re-ranked slate only holds posts from the pile, whose authors were
+    # checked after its full run. A full preview is always checked live.
+    known_statuses = (
+        await read_block_statuses(db, user_did, cache_doc.feed_name)
+        if cache_doc.preview_path == "rerank"
+        else {}
+    )
+    detail = await _hydrate_snapshot(
+        db, snapshot, user_did, include_unavailable=True, known_statuses=known_statuses
+    )
     logger.info(
         "Hydrated settings preview",
         extra={
             "request_id": request_id,
             "feed_name": snapshot.feed_name,
+            "path": cache_doc.preview_path,
+            "reused_block_status_count": len(
+                known_statuses.keys() & set(_snapshot_authors(snapshot).values())
+            ),
             "stored_item_count": len(snapshot.items),
             "displayed_item_count": detail.displayed_item_count,
             "partial_item_count": detail.partial_item_count,

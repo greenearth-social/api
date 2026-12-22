@@ -225,6 +225,11 @@ class FeedCacheDocument(BaseModel):
         default=None,
         description="Deterministic fingerprint of the effective generation preferences.",
     )
+    preview_path: Literal["full", "rerank"] = Field(
+        default="full",
+        description="Settings previews: whether the whole pipeline made the slate or the last "
+        "full preview's stored candidates were re-ranked.",
+    )
     prefetch_started_at: datetime | None = Field(
         default=None,
         description="Lease on generating this session's next batch ahead of the reader; "
@@ -904,4 +909,24 @@ class PreviewPileDocument(BaseModel):
     generator_diagnostics: list[GeneratorDiagnostic] = Field(default_factory=list)
     candidates: list[PreviewPileCandidate] = Field(
         default_factory=list, description="Rank input, in generation order"
+    )
+
+
+class PreviewBlockStatusesDocument(BaseModel):
+    """Block statuses of a preview pile's authors, reused by re-ranked previews.
+
+    Stored at ``users/{user_doc_id(did)}/preview_block_statuses/{feed_name}``,
+    apart from the pile so that reading a preview doesn't load the pile.
+    Written once after a full run's pile is stored; a re-rank never writes it.
+    ``expires_at`` is the pile's and is checked in code; no TTL policy covers
+    this collection.
+    """
+
+    user_did: str
+    feed_name: str = Field(..., description="Feed name (also the document ID)")
+    expires_at: datetime
+    statuses: dict[str, Literal["clear", "blocked"]] = Field(
+        default_factory=dict,
+        description="Status per author DID. An author whose check failed, or whose account "
+        "wasn't found, is absent and must be checked live",
     )
