@@ -65,7 +65,7 @@ from ..lib.firestore import (
     get_user,
     merge_feed_snapshot,
     record_discarded_posts,
-    record_interaction,
+    record_interactions,
     record_seen_posts,
     record_user_post_seen,
     stamp_feed_activity,
@@ -601,7 +601,7 @@ async def _run_pipeline_capturing(
             )
         )
 
-    return capture.snapshot, capture.low_score_uris
+    return capture.snapshot, capture.discarded_uris
 
 
 def _feed_request_timeout_sec() -> float:
@@ -950,7 +950,7 @@ async def user_exclusions(
     include_seen: bool,
     include_discarded: bool,
 ) -> list[str]:
-    """The user's recently-seen posts and posts discarded for low rank score.
+    """The user's recently-seen posts and discarded unusable or low-scoring posts.
 
     Fail-soft on each source: a Firestore hiccup should degrade the feature
     (possible repeats) rather than break feed serving, so errors are logged and
@@ -991,7 +991,7 @@ async def _generation_exclusions(
     """Fetch post URIs to exclude from candidate generation, de-duped.
 
     Combines every contextual top-post URI, the user's recently-seen posts (for feeds with
-    ``exclude_seen_posts``) and posts previously discarded for low rank score
+    ``exclude_seen_posts``) and previously discarded unusable or low-scoring posts
     (for feeds with a ``min_rank_score`` floor).
     """
     user_uris = await user_exclusions(
@@ -1068,7 +1068,7 @@ async def generate_feed_preview(
     )
 
     request_id = uuid.uuid4().hex
-    snapshot, _low_score_uris = await _run_pipeline_capturing_with_timeout(
+    snapshot, _discarded_uris = await _run_pipeline_capturing_with_timeout(
         request,
         db,
         configured.feed_cfg,
@@ -1133,7 +1133,7 @@ async def generate_feed_preview(
 async def _record_discarded(
     db, user_did: str, post_uris: list[str], *, load_test: bool = False
 ) -> None:
-    """Persist low-rank-score post URIs in the background; failures are logged.
+    """Persist discarded post URIs in the background; failures are logged.
 
     Load-test traffic writes to the user's separate load-test bucket so the
     exclusion path is exercised without polluting their real discarded set.
@@ -1276,7 +1276,7 @@ async def _prefetch_next_batch(
     """Generate and append the session's next batch ahead of the reader.
 
     Mirrors the end-of-batch regeneration on the cursor path (same exclusions,
-    batch size and session cap), except that low-score discards are held on
+    batch size and session cap), except that discards are held on
     the session until the batch is served.
     """
     # Label this work's metrics as a prefetch without relabelling the cursor
@@ -1312,7 +1312,7 @@ async def _prefetch_next_batch(
                 **generators_override,
             }
         )
-        generated_snapshot, low_score_uris = await _run_pipeline_capturing_with_timeout(
+        generated_snapshot, discarded_uris = await _run_pipeline_capturing_with_timeout(
             request,
             db,
             feed_cfg,
@@ -1337,7 +1337,7 @@ async def _prefetch_next_batch(
                 request_id,
                 new_uris,
                 [meta_by_uri[uri] for uri in new_uris if uri in meta_by_uri],
-                pending_discards=low_score_uris,
+                pending_discards=discarded_uris,
             )
         appended = updated is not None
         record("appended" if appended else "expired")
@@ -1641,6 +1641,9 @@ async def _record_interactions(db, interactions: list[Interaction]) -> None:
     post_seen_users: set[str] = set()
     request_less_by_user: dict[str, dict[str, datetime]] = {}
 
+    # Written together after the loop: one Firestore commit, not one per item.
+    docs: list[InteractionDocument] = []
+
     # Handles for the PostHog identity properties, memoized so a batch of
     # interactions from one user costs one Firestore read rather than one per
     # item. Read from the user doc that _record_session already wrote, rather
@@ -1712,14 +1715,15 @@ async def _record_interactions(db, interactions: list[Interaction]) -> None:
             heavy_ranker_score=payload.hrs if metadata_matches else None,
             author_did=payload.adid if metadata_matches else None,
         )
+        docs.append(doc)
+
         if event == "requestLess" and ix.item and not payload.lt:
             # Feedback recency comes from receipt time, not feed generation time.
-            items = request_less_by_user.setdefault(payload.did, {})
-            items[ix.item] = max(items.get(ix.item, doc.created_at), doc.created_at)
-        try:
-            await record_interaction(db, doc)
-        except Exception:
-            logger.exception("Failed to record interaction for user '%s'", payload.did)
+            request_less_by_user.setdefault(payload.did, {})
+            request_less_by_user[payload.did][ix.item] = max(
+                request_less_by_user[payload.did].get(ix.item, doc.created_at),
+                doc.created_at
+            )
 
         # Load-test interactions are never sent to PostHog — test traffic must
         # not inflate real analytics.
@@ -1741,6 +1745,7 @@ async def _record_interactions(db, interactions: list[Interaction]) -> None:
                     "Failed to track PostHog interaction '%s' for user '%s'", event, payload.did
                 )
 
+    # use the history service to write to the request less store
     history_service = get_request_less_history_service()
     if history_service is not None:
         for did, items in request_less_by_user.items():
@@ -1749,11 +1754,29 @@ async def _record_interactions(db, interactions: list[Interaction]) -> None:
             except Exception:
                 logger.exception("Failed to record requestLess history for user '%s'", did)
 
-    for (did, load_test), uris in seen_by_user.items():
+    async def _write_interactions() -> None:
+        if not docs:
+            return
+        try:
+            await record_interactions(db, docs)
+        except Exception:
+            logger.exception(
+                "Failed to record %d interaction(s) for %d user(s)",
+                len(docs),
+                len({doc.user_did for doc in docs}),
+            )
+
+    async def _write_seen(did: str, load_test: bool, uris: list[str]) -> None:
         try:
             await record_seen_posts(db, did, uris, load_test=load_test)
         except Exception:
             logger.exception("Failed to record seen posts for user '%s'", did)
+
+    # The writes are independent, and each logs its own failure.
+    await asyncio.gather(
+        _write_interactions(),
+        *(_write_seen(did, lt, uris) for (did, lt), uris in seen_by_user.items()),
+    )
 
     for did in post_seen_users:
         try:
@@ -2124,7 +2147,7 @@ async def get_feed_skeleton(
                             **generators_override,
                         }
                     )
-                    generated_snapshot, low_score_uris = await _run_pipeline_capturing_with_timeout(
+                    generated_snapshot, discarded_uris = await _run_pipeline_capturing_with_timeout(
                         request,
                         db,
                         feed_cfg,
@@ -2139,12 +2162,12 @@ async def get_feed_skeleton(
                         _spawn_background(
                             _stamp_feed_activity(db, user_did, feed_name, "last_render_at")
                         )
-                    if low_score_uris and not is_anonymous:
+                    if discarded_uris and not is_anonymous:
                         _spawn_background(
                             _record_discarded(
                                 db,
                                 user_did,
-                                low_score_uris,
+                                discarded_uris,
                                 load_test=is_load_test,
                             )
                         )
@@ -2364,7 +2387,7 @@ async def get_feed_skeleton(
                     }
                 )
 
-                generated_snapshot, low_score_uris = await _run_pipeline_capturing_with_timeout(
+                generated_snapshot, discarded_uris = await _run_pipeline_capturing_with_timeout(
                     request,
                     db,
                     feed_cfg,
@@ -2379,9 +2402,9 @@ async def get_feed_skeleton(
                     _spawn_background(
                         _stamp_feed_activity(db, user_did, feed_name, "last_render_at")
                     )
-                if low_score_uris and not is_anonymous:
+                if discarded_uris and not is_anonymous:
                     _spawn_background(
-                        _record_discarded(db, user_did, low_score_uris, load_test=is_load_test)
+                        _record_discarded(db, user_did, discarded_uris, load_test=is_load_test)
                     )
                 new_uris = [
                     uri for uri in generated_snapshot.items if uri not in contextual_pin_uris
@@ -2613,7 +2636,7 @@ async def get_feed_skeleton(
             # Pass the feed load type to all the function nested function calls so that the user
             # history cache (used for two tower and heavy ranker models) can use it.
             with user_history_policy_scope("explore" if is_explore_preview else "normal"):
-                generated_snapshot, low_score_uris = await _run_pipeline_capturing_with_timeout(
+                generated_snapshot, discarded_uris = await _run_pipeline_capturing_with_timeout(
                     request,
                     db,
                     feed_cfg,
@@ -2626,13 +2649,13 @@ async def get_feed_skeleton(
                 )
             # An Explore load's rejected candidates should not affect future feed loads.
             if (
-                low_score_uris
+                discarded_uris
                 and not is_anonymous
                 and not is_appview_one_item_check
                 and not is_explore_preview
             ):
                 _spawn_background(
-                    _record_discarded(db, user_did, low_score_uris, load_test=is_load_test)
+                    _record_discarded(db, user_did, discarded_uris, load_test=is_load_test)
                 )
             all_uris = [uri for uri in generated_snapshot.items if uri not in contextual_pin_uris]
 

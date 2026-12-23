@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
+from fastapi.middleware.gzip import GZipMiddleware
 
 def _is_deployed_environment() -> bool:
     """True when running in a deployed environment (stage/prod) rather than local dev or tests."""
@@ -48,7 +49,8 @@ from .lib.average_user_embedding import (  # noqa: E402 - configure logging befo
     set_average_user_embedding,
 )
 from .lib.firebase_auth import init_firebase_auth
-from .lib.es_client import SlowQueryLoggingES
+from .lib.api_keys import get_usage_meter
+from .lib.es_client import SlowQueryLoggingES, install_retry_counter
 from .lib.eventloop_monitor import start_eventloop_monitor, stop_eventloop_monitor
 from .lib.candidates.popularity_cache import PopularityCache, set_popularity_cache
 from .lib.candidates.llm_query_vector import set_llm_query_vector_db
@@ -188,6 +190,7 @@ async def lifespan(app: FastAPI):
         raise RuntimeError("GE_POSTHOG_API_KEY environment variable is required in stage/prod")
 
     app.state.es = SlowQueryLoggingES(es)
+    install_retry_counter()
     app.state.id_resolver = init_id_resolver()
     app.state.firestore = init_firestore_client()
     app.state.feed_cache = FirestoreFeedCache(app.state.firestore)
@@ -258,6 +261,11 @@ async def lifespan(app: FastAPI):
         set_user_history_cache(None)
         try:
             await app.state.user_history_cache.drain()
+        except Exception:
+            pass
+        # API-key usage is counted in process; write what is pending.
+        try:
+            await get_usage_meter().drain()
         except Exception:
             pass
         try:
@@ -475,6 +483,14 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+
+# Compress JSON for callers that accept gzip. A first slate page from
+# POST /slate/generate is about 70 KB, which BridgEU fetches across the
+# Atlantic; uncompressed, it takes several more round trips to arrive.
+# Registered before every other middleware so it is the innermost, and the
+# timing and in-flight middlewares enclose the compression too. Level 6 is
+# zlib's default: Starlette's 9 costs more CPU for little smaller output.
+app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=6)
 
 # Register profiling middleware first so that when both are stacked it ends up
 # *inside* request_id_mw. Starlette runs the last-registered middleware first

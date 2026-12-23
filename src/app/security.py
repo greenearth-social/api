@@ -17,7 +17,7 @@ async def _authenticate(
     api_key: Annotated[str | None, Depends(api_key_header)],
 ) -> ApiKeyDocument:
     # FastAPI reuses this result within a request, so multiple permission checks
-    # authenticate the key and increment its usage counter only once.
+    # authenticate the key and count its use only once.
     db = request.app.state.firestore
     doc = await authenticate_api_key(db, api_key)
     if doc is None:

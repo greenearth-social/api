@@ -21,8 +21,10 @@ instead of from ``feeds.py``, in one call (issue #542).
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 
@@ -51,7 +53,7 @@ from ..lib.posthog_client import get_posthog_client, track_slate_generated
 from ..lib.rankers import get_ranker
 from ..lib.request_context import set_request_shape, set_traffic, start_feed_timing
 from ..lib.slate_pipeline import record_render_metrics, run_pipeline_capturing_with_timeout
-from ..lib.telemetry import timed
+from ..lib.telemetry import firestore_op, timed
 from ..models import (
     EXTERNAL_GENERATOR_NAME,
     CandidateGenerateRequest,
@@ -69,10 +71,14 @@ from .xrpc import (
     _skeleton_items,
     _spawn_background,
     _write_feed_debug,
+    load_test_did,
     user_exclusions,
 )
 
 router = APIRouter(tags=["slate"])
+
+# The slates a load test may generate: BridgEU's feeds, by the names it files them under.
+LOAD_TEST_FEED_NAMES = frozenset({"beu-main-feed", "beu-passthrough", "beu-diverse-approval"})
 
 # A slate is generated on behalf of a named user: it reads their seen and
 # discarded history and writes discards and their last load and preview. That
@@ -117,8 +123,9 @@ class SlateGenerateResponse(BaseModel):
     """One page of a generated slate."""
 
     request_id: str = Field(
-        ..., description="Identifies the generation run; the cursor session and feed_context "
-        "tokens are keyed on it."
+        ...,
+        description="Identifies the generation run; the cursor session and feed_context "
+        "tokens are keyed on it.",
     )
     feed_name: str
     served_from: ServedFrom = Field(
@@ -168,6 +175,7 @@ def _page_items(
     user_did: str,
     feed_name: str,
     request_id: str,
+    load_test: bool = False,
 ) -> list[SlateItem]:
     meta_by_uri = {meta.at_uri: meta for meta in items_meta}
     return [
@@ -183,6 +191,7 @@ def _page_items(
             user_did=user_did,
             feed_name=feed_name,
             request_id=request_id,
+            load_test=load_test,
         )
     ]
 
@@ -195,9 +204,7 @@ def _page_diagnostics(
         diagnostic.model_copy(
             update={
                 "contributed_count": sum(
-                    1
-                    for item in items
-                    if any(g.name == diagnostic.name for g in item.generators)
+                    1 for item in items if any(g.name == diagnostic.name for g in item.generators)
                 )
             }
         )
@@ -263,6 +270,7 @@ def _session_page(
         user_did=body.user_did,
         feed_name=body.feed_name,
         request_id=request_id,
+        load_test=cache_doc.load_test,
     )
     return SlateGenerateResponse(
         request_id=request_id,
@@ -350,9 +358,17 @@ async def slate_generate(
     analytics and is bound into the cursor session and `feed_context` tokens.
     """
     # The API key was checked as a dependency: from here on is feed generation.
+    is_load_test = "X-Load-Test-Secret" in request.headers or "X-Load-Test-DID" in request.headers
+    if is_load_test:
+        if (
+            load_test_did(request) != body.user_did
+            or body.feed_name not in LOAD_TEST_FEED_NAMES
+            or body.preview
+        ):
+            raise HTTPException(status_code=403, detail="Invalid slate load-test request")
     start_feed_timing()
-    set_traffic("preview" if body.preview else "real")
-    set_request_shape(page="cursor" if body.cursor is not None else "first")
+    set_traffic("load_test" if is_load_test else "preview" if body.preview else "real")
+    set_request_shape(page="cursor" if body.cursor is not None else "first", surface="slate")
 
     db = getattr(request.app.state, "firestore", None)
     if db is None:
@@ -367,11 +383,26 @@ async def slate_generate(
         metric_attrs={"feed_name": body.feed_name},
     ):
         if body.cursor is not None:
-            response = await _serve_cursor_page(body, key_id, feed_cache)
+            response = await _serve_cursor_page(body, key_id, feed_cache, load_test=is_load_test)
         elif body.preview:
             response = await _preview(request, body, key_id, db, feed_cache)
+        elif is_load_test:
+            _validate_component_names(body)
+            response, _ = await _generate_and_store(
+                request,
+                body,
+                key_id,
+                db,
+                feed_cache,
+                body.settings_fingerprint(),
+                preview=False,
+                load_test=True,
+            )
         else:
             response = await _feed_load(request, body, key_id, db, feed_cache)
+
+    if is_load_test:
+        return response
 
     try:
         track_slate_generated(
@@ -396,7 +427,7 @@ async def slate_generate(
 
 
 async def _serve_cursor_page(
-    body: SlateGenerateRequest, key_id: str, feed_cache
+    body: SlateGenerateRequest, key_id: str, feed_cache, *, load_test: bool = False
 ) -> SlateGenerateResponse:
     assert body.cursor is not None
     try:
@@ -404,10 +435,13 @@ async def _serve_cursor_page(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="Invalid cursor") from exc
 
-    cache_doc = await feed_cache.retrieve_document(parsed.id)
+    async with firestore_op(logger, "feed_cache_get", cache_id=parsed.id):
+        cache_doc = await feed_cache.retrieve_document(parsed.id)
     if cache_doc is None:
         raise _gone(CURSOR_EXPIRED, "This slate session has expired; request a new slate")
-    if not _owned_session(cache_doc, key_id, body.user_did, body.feed_name):
+    if cache_doc.load_test != load_test or not _owned_session(
+        cache_doc, key_id, body.user_did, body.feed_name
+    ):
         # Don't say which check failed: the cursor was minted for someone else.
         logger.warning(
             "Rejected slate cursor outside its originating key/user/feed context",
@@ -429,13 +463,19 @@ async def _feed_load(
     _validate_component_names(body)
     fingerprint = body.settings_fingerprint()
 
-    served = await _serve_saved_preview(body, key_id, db, feed_cache, fingerprint)
-    if served is not None:
-        response, cache_doc = served
-    else:
-        response, cache_doc = await _generate_and_store(
-            request, body, key_id, db, feed_cache, fingerprint, preview=False
-        )
+    # Start generation's reads now, alongside the preview claim; a load served
+    # from a saved preview discards them.
+    reads = _GenerationReads.start(db, body.user_did, preview=False)
+    try:
+        served = await _serve_saved_preview(body, key_id, db, feed_cache, fingerprint)
+        if served is not None:
+            response, cache_doc = served
+        else:
+            response, cache_doc = await _generate_and_store(
+                request, body, key_id, db, feed_cache, fingerprint, preview=False, reads=reads
+            )
+    finally:
+        reads.discard()
     # Remembered even when empty: a preview of unchanged settings must show the
     # feed the user actually has, not an older non-empty load.
     # Off the load's latency: only the next preview reads it.
@@ -453,9 +493,10 @@ async def _preview(
     fingerprint = body.settings_fingerprint()
 
     try:
-        last_load = await get_api_slate(
-            db, body.user_did, api_key_id=key_id, feed_name=body.feed_name, kind="last_load"
-        )
+        async with firestore_op(logger, "slate_last_load_get"):
+            last_load = await get_api_slate(
+                db, body.user_did, api_key_id=key_id, feed_name=body.feed_name, kind="last_load"
+            )
     except Exception:
         logger.exception("Failed to read last feed load for feed '%s'", body.feed_name)
         last_load = None
@@ -474,7 +515,8 @@ async def _preview(
             }
         )
         if cache_doc.items:
-            await feed_cache.store_document(request_id, cache_doc)
+            async with firestore_op(logger, "feed_cache_set", cache_id=request_id):
+                await feed_cache.store_document(request_id, cache_doc)
         return _session_page(body, request_id, cache_doc, 0)
 
     response, cache_doc = await _generate_and_store(
@@ -504,21 +546,23 @@ async def _serve_saved_preview(
     request_id: str | None
     outcome: str
     try:
-        request_id, outcome = await claim_api_preview(
-            db,
-            body.user_did,
-            api_key_id=key_id,
-            feed_name=body.feed_name,
-            settings_fingerprint=fingerprint,
-            cache_ttl_seconds=DEFAULT_TTL_SECONDS,
-        )
+        async with firestore_op(logger, "slate_preview_claim"):
+            request_id, outcome = await claim_api_preview(
+                db,
+                body.user_did,
+                api_key_id=key_id,
+                feed_name=body.feed_name,
+                settings_fingerprint=fingerprint,
+                cache_ttl_seconds=DEFAULT_TTL_SECONDS,
+            )
     except Exception:
         logger.exception("Failed to claim preview for feed '%s'", body.feed_name)
         request_id, outcome = None, "error"
 
     cache_doc = None
     if request_id is not None:
-        cache_doc = await feed_cache.retrieve_document(request_id)
+        async with firestore_op(logger, "feed_cache_get", cache_id=request_id):
+            cache_doc = await feed_cache.retrieve_document(request_id)
         if not _owned_session(cache_doc, key_id, body.user_did, body.feed_name):
             cache_doc, outcome = None, "missing"
 
@@ -531,6 +575,49 @@ async def _serve_saved_preview(
     return _session_page(body, request_id, cache_doc, 0), cache_doc
 
 
+@dataclass
+class _GenerationReads:
+    """Firestore reads a fresh generation needs, started before it is known to run.
+
+    The exclusions gate generation; the debug flag is only needed after it,
+    so reading it alongside the pipeline keeps it off the response time.
+    """
+
+    exclusions: asyncio.Task[list[str]]
+    debug_enabled: asyncio.Task[bool] | None
+
+    @classmethod
+    def start(cls, db, user_did: str, *, preview: bool) -> _GenerationReads:
+        return cls(
+            exclusions=asyncio.create_task(
+                user_exclusions(db, user_did, include_seen=not preview, include_discarded=True)
+            ),
+            # Previews never write debug records.
+            debug_enabled=None if preview else asyncio.create_task(_debug_enabled(db, user_did)),
+        )
+
+    def discard(self) -> None:
+        """Cancel reads still running; consume the outcome of finished ones."""
+        for task in (self.exclusions, self.debug_enabled):
+            if task is None:
+                continue
+            if not task.done():
+                task.cancel()
+            elif not task.cancelled():
+                task.exception()
+
+
+async def _debug_enabled(db, user_did: str) -> bool:
+    """Whether the user opted into pipeline debug records. Fail-soft: ``False``."""
+    try:
+        async with firestore_op(logger, "get_user"):
+            user_doc = await get_user(db, user_did)
+    except Exception:
+        logger.exception("Failed to read debug flag for user '%s'", user_did)
+        return False
+    return bool(user_doc and user_doc.debug_feeds)
+
+
 async def _generate_and_store(
     request: Request,
     body: SlateGenerateRequest,
@@ -540,6 +627,8 @@ async def _generate_and_store(
     fingerprint: str,
     *,
     preview: bool,
+    reads: _GenerationReads | None = None,
+    load_test: bool = False,
 ) -> tuple[SlateGenerateResponse, FeedCacheDocument]:
     """Run the pipeline and store the result as a paging session.
 
@@ -549,9 +638,13 @@ async def _generate_and_store(
     is not stored for paging, but is still returned so a feed load can be
     remembered as empty.
     """
-    excluded = await user_exclusions(
-        db, body.user_did, include_seen=not preview, include_discarded=True
-    )
+    if reads is None:
+        reads = _GenerationReads.start(db, body.user_did, preview=preview)
+    try:
+        excluded = await reads.exclusions
+    except BaseException:
+        reads.discard()
+        raise
     gen_request = CandidateGenerateRequest(
         generators=body.generators,
         user_did=body.user_did,
@@ -599,19 +692,18 @@ async def _generate_and_store(
         regenerated=False,
         extra_generators=extra_generators,
     )
-    if capture.low_score_uris and not preview:
-        _spawn_background(_record_discarded(db, body.user_did, capture.low_score_uris))
+    if capture.discarded_uris and not preview:
+        discard = _record_discarded(db, body.user_did, capture.discarded_uris, load_test=load_test)
+        if load_test:
+            # The runner cleans up right after its last response, so finish first.
+            await discard
+        else:
+            _spawn_background(discard)
 
-    if not preview:
+    if reads.debug_enabled is not None and not load_test:
         # Use the same opt-in record and background writer as MySky's feeds,
         # so feed_debug.py can inspect partner feeds by user DID too.
-        debug_enabled = False
-        try:
-            user_doc = await get_user(db, body.user_did)
-            debug_enabled = bool(user_doc and user_doc.debug_feeds)
-        except Exception:
-            logger.exception("Failed to read debug flag for user '%s'", body.user_did)
-        if debug_enabled:
+        if await reads.debug_enabled:
             _spawn_background(
                 _write_feed_debug(
                     request,
@@ -634,13 +726,15 @@ async def _generate_and_store(
         api_release_sha=snapshot.api_release_sha,
         expires_at=datetime.now(UTC) + timedelta(seconds=DEFAULT_TTL_SECONDS),
         mode="preview" if preview else "api",
+        load_test=load_test,
         api_key_id=key_id,
         served_from="generated",
         preference_fingerprint=fingerprint,
     )
     if cache_doc.items:
         # Only a non-empty slate has pages to cursor through.
-        await feed_cache.store_document(request_id, cache_doc)
+        async with firestore_op(logger, "feed_cache_set", cache_id=request_id):
+            await feed_cache.store_document(request_id, cache_doc)
     response = _session_page(body, request_id, cache_doc, 0)
     response.degraded = [
         DegradationMeta(stage=event.stage.value, component=event.component)
@@ -729,11 +823,12 @@ async def slate_interactions(
         logger.error("Firestore client not initialized")
         raise HTTPException(status_code=500, detail="Firestore unavailable")
 
-    accepted = sum(
-        1 for ix in body.interactions if decode_feed_context(ix.feed_context or "") is not None
-    )
-    _spawn_background(_record_interactions(db, body.interactions))
+    contexts = [decode_feed_context(ix.feed_context or "") for ix in body.interactions]
+    accepted = sum(context is not None for context in contexts)
+    if any(context is not None and context.lt for context in contexts):
+        # The runner can safely clean up after the final interaction response.
+        await _record_interactions(db, body.interactions)
+    else:
+        _spawn_background(_record_interactions(db, body.interactions))
 
-    return SlateInteractionsResponse(
-        accepted=accepted, dropped=len(body.interactions) - accepted
-    )
+    return SlateInteractionsResponse(accepted=accepted, dropped=len(body.interactions) - accepted)

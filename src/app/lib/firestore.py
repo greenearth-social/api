@@ -36,6 +36,7 @@ from ..documents import (
     StoredSlateDocument,
     UserDocument,
 )
+from ..feed_presets import reported_preset
 from .feed_cache import FEED_CACHE_COLLECTION
 from .feed_preferences import preference_source, resolve_feed_preferences
 from .telemetry import firestore_op
@@ -502,6 +503,10 @@ async def patch_user_feed_preferences(
     User and service saves both upsert a missing user and clear the load-test
     deletion flag. These writes and preview invalidation also happen when the
     supplied values already match the stored preferences.
+
+    The preset key is stored as sent; a patch without one clears a stored key.
+    The returned document carries the preset only while the saved controls
+    still match its current definition.
     """
     ref = db.collection(USERS_COLLECTION).document(user_doc_id(user_did))
     accepted_ref = ref.collection(ACCEPTED_FEED_SLATES_COLLECTION).document(feed_name)
@@ -512,16 +517,23 @@ async def patch_user_feed_preferences(
         snapshot = await ref.get(transaction=transaction)
         data = snapshot.to_dict() if snapshot.exists else None
         user = UserDocument.model_validate(data) if data is not None else None
+        source = preference_source(feed_name)
         resolved = resolve_feed_preferences(user, feed_name)
         values = resolved.model_dump(exclude_none=True)
         values.update(patch.model_dump(exclude_none=True))
         updated = FeedPreferencesDocument.model_validate(values)
+        stored_values = updated.model_dump(exclude_none=True)
+        stored = user.feed_preferences.get(source) if user is not None else None
+        if updated.preset is None and stored is not None and stored.preset is not None:
+            # The merge keeps any field left out, so clearing needs an explicit
+            # null. Users who never picked a preset get no preset field at all.
+            stored_values["preset"] = None
         transaction.set(
             ref,
             {
                 "user_did": user_did,
                 "feed_preferences": {
-                    preference_source(feed_name): updated.model_dump(exclude_none=True),
+                    source: stored_values,
                 },
                 "created_by_load_test": False,
                 "updated_at": datetime.now(UTC),
@@ -532,7 +544,7 @@ async def patch_user_feed_preferences(
         # this write. Removing it in the same transaction closes the race where
         # an older Preview finishes accepting while a newer save is in flight.
         transaction.delete(accepted_ref)
-        return updated
+        return updated.model_copy(update={"preset": reported_preset(feed_name, updated)})
 
     return await _patch(transaction)
 
@@ -661,7 +673,18 @@ async def accept_feed_preview(
                 slate=accepted_cache,
             ).model_dump(exclude_none=True),
         )
-        return current, None
+        # Controls only were compared above; the stored preset is reported,
+        # never written, here.
+        stored = (
+            user.feed_preferences.get(preference_source(feed_name)) if user is not None else None
+        )
+        with_preset = current.model_copy(
+            update={"preset": stored.preset if stored is not None else None}
+        )
+        return (
+            current.model_copy(update={"preset": reported_preset(feed_name, with_preset)}),
+            None,
+        )
 
     return await _accept(transaction)
 
@@ -1035,13 +1058,23 @@ async def update_survey_post_seen(db: AsyncClient, user_did: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-async def record_interaction(db: AsyncClient, interaction: InteractionDocument) -> None:
-    """Append an interaction event as a new auto-ID document.
+async def record_interactions(db: AsyncClient, interactions: list[InteractionDocument]) -> None:
+    """Append interaction events as new auto-ID documents.
 
     Each interaction is its own document in the top-level ``interactions``
     collection so the data is easy to query and export (e.g. to Elasticsearch).
+
+    They are written in batches, one commit for up to ``FIRESTORE_WRITE_BATCH_LIMIT``,
+    rather than one request each: an AppView or a load test can report a
+    hundred at once, and writing them one after another took seconds. A
+    batch is atomic, so a failed commit records none of its interactions.
     """
-    await db.collection(INTERACTIONS_COLLECTION).add(interaction.model_dump())
+    collection = db.collection(INTERACTIONS_COLLECTION)
+    for start in range(0, len(interactions), FIRESTORE_WRITE_BATCH_LIMIT):
+        batch = db.batch()
+        for interaction in interactions[start : start + FIRESTORE_WRITE_BATCH_LIMIT]:
+            batch.set(collection.document(), interaction.model_dump())
+        await batch.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -1173,10 +1206,9 @@ async def delete_most_recent_seen_bucket(db: AsyncClient, user_did: str) -> None
 async def record_discarded_posts(
     db: AsyncClient, user_did: str, post_uris: list[str], *, load_test: bool = False
 ) -> None:
-    """Append low-ranker-score post URIs to the user's bucket for the current UTC day.
+    """Append unusable or low-scoring post URIs to the user's current UTC-day bucket.
 
-    Discarded posts scored below a feed's ``min_rank_score`` and will never be
-    displayed, so future candidate generation excludes them.
+    Future candidate generation excludes these posts until the bucket expires.
     """
     await _record_daily_bucket_uris(
         db,

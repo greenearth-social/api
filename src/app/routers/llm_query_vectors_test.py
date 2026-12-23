@@ -509,6 +509,7 @@ def test_remove_returns_saved_preferences_without_model_work_or_quota(
         "politics": None,
         "author_penalty": None,
         "topic_penalty": None,
+        "preset": None,
     }
     mock_remove.assert_awaited_once_with(app.state.firestore, "did:plc:test-user", "v1")
     quota.assert_not_awaited()
@@ -562,3 +563,55 @@ def test_superseded_fit_returns_conflict_and_records_one_outcome(
         call("llm_query_vector.fit.attempted_count", 1),
         call("llm_query_vector.fit.failed_exc_count", 1, reason="prompt_changed"),
     ]
+
+
+def test_remove_reports_the_picked_preset_again_once_values_match(client, monkeypatch):
+    """frontend#144: Balanced, then a prompt, then removal gives Balanced back."""
+    db = MagicMock()
+    transaction = db.transaction.return_value
+    user_ref = db.collection.return_value.document.return_value
+    snapshot = MagicMock()
+    snapshot.exists = True
+    snapshot.to_dict.return_value = {
+        "user_did": "did:plc:test-user",
+        "llm_prompt_state": {"active_prompt_key": "v1", "revision": 2},
+        "feed_preferences": {
+            "your-feed": {
+                # Balanced's sources, scaled down to make room for a 10% prompt share.
+                "source_weights": {
+                    "following": 0.27,
+                    "network_likes": 0.18,
+                    "authors_topics": 0.225,
+                    "popular": 0.225,
+                    "llm": 0.1,
+                },
+                "freshness": 5,
+                "purpose": 0.5,
+                "politics": 0.5,
+                "author_penalty": 0.7,
+                "topic_penalty": 0.7,
+                "preset": "balanced",
+            }
+        },
+    }
+    user_ref.get = AsyncMock(return_value=snapshot)
+    app.state.firestore = db
+    monkeypatch.setattr("app.lib.llm_prompt_state.async_transactional", lambda fn: fn)
+    monkeypatch.setattr(
+        "app.routers.llm_query_vectors.record_feed_settings_state", AsyncMock()
+    )
+
+    response = client.delete(CURRENT_PATH, params={"prompt_key": "v1"})
+
+    assert response.status_code == 200
+    assert response.json()["preset"] == "balanced"
+    assert response.json()["source_weights"] == {
+        "following": 0.3,
+        "network_likes": 0.2,
+        "authors_topics": 0.25,
+        "popular": 0.25,
+        "llm": 0.0,
+    }
+    written = transaction.set.call_args.args[1]["feed_preferences"]["your-feed"]
+    assert "preset" not in written
+    assert transaction.set.call_args.kwargs == {"merge": True}

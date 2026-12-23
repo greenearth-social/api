@@ -812,14 +812,23 @@ class TestObservability:
                 assert point.attributes["feed_name"] == FEED_NAME, name
                 assert point.attributes["traffic"] == "real", name
                 assert point.attributes["page"] == "first", name
+                assert point.attributes["surface"] == "slate", name
 
             (point,) = metrics["feed.request.duration_ms"].data.data_points
             assert dict(point.attributes) == {
                 "endpoint": "slate_generate",
                 "traffic": "real",
                 "page": "first",
+                "surface": "slate",
                 "status": "2xx",
             }
+
+            # The session write and the debug-flag read are timed per op.
+            firestore_ops = {
+                point.attributes["op"]
+                for point in metrics["firestore.op.duration_ms"].data.data_points
+            }
+            assert {"feed_cache_set", "get_user", "slate_preview_claim"} <= firestore_ops
         finally:
             set_metric_collector(None)
 
@@ -1131,6 +1140,19 @@ class TestAuth:
     def test_missing_key_is_401(self):
         assert self._post_with(None).status_code == 401
 
+    @pytest.mark.parametrize("with_key, status", [(False, 401), (True, 403)])
+    def test_da_load_test_still_requires_user_config_key(
+        self, monkeypatch, real_auth, with_key, status
+    ):
+        monkeypatch.setenv("GE_LOAD_TEST_SECRET", "test-secret")
+        headers = {"X-Load-Test-Secret": "test-secret", "X-Load-Test-DID": USER_DID}
+        if with_key:
+            headers["X-API-Key"] = real_auth.raw_key
+        response = client.post(
+            "/slate/generate", json=_body(feed_name="beu-diverse-approval"), headers=headers
+        )
+        assert response.status_code == status
+
     @pytest.mark.parametrize("is_admin", [False, True])
     @pytest.mark.parametrize("extra_scopes", [[], ["other-scope"]])
     def test_default_scope_is_not_enough(self, real_auth, is_admin, extra_scopes):
@@ -1186,7 +1208,7 @@ class TestInteractions:
 
     def test_counts_accepted_and_dropped_and_records_in_background(self):
         with patch("app.routers.slate.decode_feed_context") as decode:
-            decode.side_effect = lambda token: object() if token == "good" else None
+            decode.side_effect = lambda token: SimpleNamespace(lt=False) if token == "good" else None
             with patch("app.routers.slate._record_interactions", new_callable=AsyncMock) as rec:
                 resp = self._post([
                     {"item": "at://p/1", "event": SEEN, "feedContext": "good"},
@@ -1208,7 +1230,7 @@ class TestInteractions:
         service = MagicMock(record=AsyncMock())
         with (
             patch("app.routers.xrpc.get_request_less_history_service", return_value=service),
-            patch("app.routers.xrpc.record_interaction", new_callable=AsyncMock) as raw,
+            patch("app.routers.xrpc.record_interactions", new_callable=AsyncMock) as raw,
             patch("app.routers.xrpc.get_user", new_callable=AsyncMock, return_value=None),
         ):
             resp = self._post([{
@@ -1219,8 +1241,19 @@ class TestInteractions:
         raw.assert_awaited_once()
         assert raw.await_args is not None
         service.record.assert_awaited_once_with(
-            USER_DID, {"at://post/less": raw.await_args.args[1].created_at}
+            USER_DID, {"at://post/less": raw.await_args.args[1][0].created_at}
         )
+
+    def test_load_test_interactions_finish_before_response(self):
+        with (
+            patch("app.routers.slate.decode_feed_context", return_value=SimpleNamespace(lt=True)),
+            patch("app.routers.slate._record_interactions", new_callable=AsyncMock) as record,
+            patch("app.routers.slate._spawn_background") as spawn,
+        ):
+            response = self._post([{"item": "at://p/1", "event": SEEN, "feedContext": "test"}])
+        assert response.json() == {"accepted": 1, "dropped": 0}
+        record.assert_awaited_once()
+        spawn.assert_not_called()
 
     def test_seen_slate_items_are_excluded_from_later_slates(self):
         gen_patch, lookup_patch, _ = _fake_generators(popularity=_candidates("pop", [0.9, 0.5]))
@@ -1230,7 +1263,7 @@ class TestInteractions:
         feed_context = items.json()["items"][0]["feed_context"]
 
         with (
-            patch("app.routers.xrpc.record_interaction", new_callable=AsyncMock),
+            patch("app.routers.xrpc.record_interactions", new_callable=AsyncMock),
             patch("app.routers.xrpc.record_user_post_seen", new_callable=AsyncMock),
             patch("app.routers.xrpc.get_user", new_callable=AsyncMock, return_value=None),
             patch("app.routers.xrpc.get_posthog_client", return_value=MagicMock()),
@@ -1243,6 +1276,67 @@ class TestInteractions:
             app.state.firestore, USER_DID, ["at://pop/0"], load_test=False
         )
 
+    def test_da_load_test_external_candidates_and_interactions_stay_tagged(self, monkeypatch):
+        monkeypatch.setenv("GE_LOAD_TEST_SECRET", "test-secret")
+        headers = {
+            **self.headers,
+            "X-Load-Test-Secret": "test-secret",
+            "X-Load-Test-DID": USER_DID,
+        }
+        app.state.es.search.return_value = {
+            "hits": {
+                "hits": [
+                    {"_source": {"at_uri": uri, "author_did": "did:plc:author"}}
+                    for uri in ("at://ext/b", "at://ext/a")
+                ]
+            }
+        }
+        response = client.post(
+            "/slate/generate",
+            json=_body(
+                feed_name="beu-diverse-approval",
+                limit=1,
+                generators=[{"name": "external", "weight": 1.0}],
+                external_candidates=[
+                    {"at_uri": "at://ext/a", "score": 0.9},
+                    {"at_uri": "at://ext/b", "score": 0.8},
+                ],
+            ),
+            headers=headers,
+        )
+        assert response.status_code == 200, response.text
+        assert _uris(response) == ["at://ext/a"]
+        item = response.json()["items"][0]
+        assert [generator["name"] for generator in item["generators"]] == ["external"]
+        assert item["rank_score"] is None
+        assert item["diversification"] is None
+
+        with (
+            patch("app.routers.xrpc.record_interactions", new_callable=AsyncMock),
+            patch("app.routers.xrpc.record_user_post_seen", new_callable=AsyncMock),
+            patch("app.routers.xrpc.get_user", new_callable=AsyncMock, return_value=None),
+            patch("app.routers.xrpc.get_posthog_client", return_value=MagicMock()) as posthog,
+            patch("app.routers.xrpc.record_seen_posts", new_callable=AsyncMock) as seen,
+        ):
+            interaction = self._post([
+                {"item": item["at_uri"], "event": SEEN, "feedContext": item["feed_context"]}
+            ])
+
+        assert interaction.json() == {"accepted": 1, "dropped": 0}
+        seen.assert_awaited_once_with(
+            app.state.firestore, USER_DID, ["at://ext/a"], load_test=True
+        )
+        posthog.return_value.capture.assert_not_called()
+
+        next_page = client.post(
+            "/slate/generate",
+            json=_cursor_body(response.json()["cursor"], feed_name="beu-diverse-approval"),
+            headers=headers,
+        )
+        assert next_page.status_code == 200, next_page.text
+        assert _uris(next_page) == ["at://ext/b"]
+        app.state.es.search.assert_awaited_once()
+
     def test_requires_api_key(self):
         assert self._post([], headers={}).status_code == 401
 
@@ -1251,3 +1345,89 @@ class TestInteractions:
         resp = self._post([])
         assert resp.status_code == 403
         assert resp.json() == {"detail": "API key missing required scope: user-config"}
+
+
+class TestReadsOverlapThePreviewClaim:
+    """A feed load reads exclusions and the debug flag while the preview claim runs."""
+
+    def test_exclusions_are_requested_before_the_claim_returns(self, stored_slates):
+        started_before_claim_returned = []
+
+        async def claim(*args, **kwargs):
+            # Give the load's other reads a chance to start, as a Firestore
+            # transaction's round trips would.
+            for _ in range(3):
+                await asyncio.sleep(0)
+            started_before_claim_returned.append(seen.await_count > 0)
+            return None, "none"
+
+        gen_patch, lookup_patch, _ = _fake_generators(popularity=_candidates("pop", [0.9, 0.5]))
+        with (
+            gen_patch,
+            lookup_patch,
+            patch("app.routers.slate.claim_api_preview", side_effect=claim),
+            patch(
+                "app.routers.xrpc.get_recent_seen_uris", new_callable=AsyncMock, return_value=[]
+            ) as seen,
+        ):
+            response = _post(_body(limit=2))
+
+        assert response.status_code == 200, response.text
+        assert started_before_claim_returned == [True]
+
+    def test_a_load_served_from_a_preview_does_not_wait_for_them(self, stored_slates):
+        blocked = asyncio.Event()
+
+        async def never_answers(*args, **kwargs):
+            await blocked.wait()
+            return []
+
+        gen_patch, lookup_patch, _ = _fake_generators(popularity=_candidates("pop", [0.9, 0.5]))
+        with gen_patch, lookup_patch:
+            preview = _post(_body(preview=True))
+            assert preview.status_code == 200, preview.text
+            with patch("app.routers.xrpc.get_recent_seen_uris", side_effect=never_answers):
+                load = _post(_body(limit=1))
+
+        assert load.status_code == 200, load.text
+        assert load.json()["served_from"] == "preview"
+
+
+@pytest.mark.parametrize("feed_name", ["beu-main-feed", "beu-passthrough", "beu-diverse-approval"])
+def test_load_test_slate_tags_tokens_and_rejects_real_cursor_access(
+    monkeypatch, stored_slates, feed_name
+):
+    monkeypatch.setenv("GE_LOAD_TEST_SECRET", "test-secret")
+    headers = {"X-Load-Test-Secret": "test-secret", "X-Load-Test-DID": USER_DID}
+    for other_feed in (FEED_NAME, "beu-unknown"):
+        denied = client.post("/slate/generate", json=_body(feed_name=other_feed), headers=headers)
+        assert denied.status_code == 403
+    assert client.post(
+        "/slate/generate",
+        json=_body(feed_name=feed_name),
+        headers={**headers, "X-Load-Test-Secret": "wrong"},
+    ).status_code == 403
+    assert client.post(
+        "/slate/generate", json=_body(feed_name=feed_name, preview=True), headers=headers
+    ).status_code == 403
+
+    gen_patch, lookup_patch, _ = _fake_generators(
+        popularity=_candidates("pop", [1.0, 0.9, 0.8])
+    )
+    with gen_patch, lookup_patch:
+        result = client.post("/slate/generate", json=_body(limit=1, feed_name=feed_name), headers=headers)
+    assert result.status_code == 200, result.text
+    initial = result.json()
+    context = decode_feed_context(initial["items"][0]["feed_context"])
+    assert context is not None and context.lt
+    assert not stored_slates.store
+
+    cursor = _cursor_body(initial["cursor"], feed_name=feed_name)
+    assert _post(cursor).status_code == 400
+    next_page = client.post("/slate/generate", json=cursor, headers=headers)
+    assert next_page.status_code == 200, next_page.text
+    context = decode_feed_context(next_page.json()["items"][0]["feed_context"])
+    assert context is not None and context.lt
+    assert client.post(
+        "/slate/generate", json=_body(feed_name=feed_name), headers={**headers, "X-Load-Test-DID": "did:plc:other"}
+    ).status_code == 403

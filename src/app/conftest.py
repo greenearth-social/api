@@ -68,3 +68,17 @@ def _empty_post_features_cache():
     get_post_features_cache().clear()
     yield
     get_post_features_cache().clear()
+
+
+@pytest.fixture(autouse=True)
+def _reset_api_key_state():
+    """Start every test with no cached API-key documents or pending usage.
+
+    Both live for the process, so one test's key lookups would otherwise
+    satisfy, or be counted against, another's.
+    """
+    from .lib.api_keys import reset_api_key_state
+
+    reset_api_key_state()
+    yield
+    reset_api_key_state()

@@ -6,6 +6,8 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field, model_validator
 
+from .models import PresetKey
+
 # ---------------------------------------------------------------------------
 # GET /api/feeds
 # ---------------------------------------------------------------------------
@@ -79,6 +81,7 @@ class DiversificationView(BaseModel):
 class MediaView(BaseModel):
     image_urls: list[str] = Field(default_factory=list)
     video_url: str | None = None
+    video_thumbnail_url: str | None = None
     link_card_url: str | None = None
     link_card_title: str | None = None
     link_card_description: str | None = None
@@ -162,6 +165,9 @@ class FeedPreferences(BaseModel):
     purpose: float | None = Field(default=None, ge=0.0, le=1.0)
     author_penalty: float | None = Field(default=None, ge=0.0, le=1.0)
     topic_penalty: float | None = Field(default=None, ge=0.0, le=1.0)
+    # Not a control. Requests: the preset picked, or null after a manual change.
+    # Responses: present only while the controls match its current definition.
+    preset: PresetKey | None = None
 
 
 class AcceptFeedPreviewRequest(BaseModel):
@@ -179,3 +185,17 @@ class AcceptedFeedPreviewResponse(BaseModel):
 
 class PreferencesResponse(BaseModel):
     feeds: dict[str, FeedPreferences]
+
+
+# ---------------------------------------------------------------------------
+# GET /api/feeds/presets
+# ---------------------------------------------------------------------------
+
+
+class FeedPresetView(BaseModel):
+    key: PresetKey
+    preferences: FeedPreferences
+
+
+class PresetsResponse(BaseModel):
+    feeds: dict[str, list[FeedPresetView]]
