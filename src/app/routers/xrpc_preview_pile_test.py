@@ -33,7 +33,7 @@ from ..lib.preview_pile import generation_inputs, generation_key
 from ..lib.preview_pile_test import FakeDb, _Collection, _Doc, make_capture
 from ..lib.rankers.base import Ranker, RankerResult
 from ..main import app
-from ..models import CandidatePost, RankedCandidate, RankPredictResult
+from ..models import CandidatePost, MaxAgeHours, RankedCandidate, RankPredictResult
 
 USER_DID = "did:plc:testuser"
 FEED = "your-feed"
@@ -130,11 +130,13 @@ async def test_a_ranked_preview_stores_one_pile_keyed_by_its_generation_inputs()
     assert result.items == ["at://preview/0"]
     assert len(spawned) == 1
     store.assert_awaited_once()
+    assert store.await_args is not None
     db, pile = store.await_args.args
     assert db is app.state.firestore
     assert pile.user_did == USER_DID
     assert pile.feed_name == FEED
     assert len(pile.candidates) == 3
+    assert pipeline.await_args is not None
     gen_request = pipeline.await_args.args[3]
     expected = generation_inputs(
         feed_name=FEED,
@@ -152,6 +154,7 @@ async def test_a_legacy_prompt_state_is_keyed_as_null():
 
     await _preview(make_capture(2), store_pile=store, user=UserDocument(user_did=USER_DID))
 
+    assert store.await_args is not None
     pile = store.await_args.args[1]
     assert pile.generation_inputs["prompt"] is None
 
@@ -273,7 +276,15 @@ class _FakeGenerator(CandidateGenerator):
     def name(self) -> str:
         return self._name
 
-    async def generate(self, es, user_did, num_candidates=100, **_kwargs) -> CandidateResult:
+    async def generate(
+        self,
+        es,
+        user_did: str,
+        num_candidates: int = 100,
+        video_only: bool = False,
+        exclude_uris: list[str] | None = None,
+        max_age_hours: MaxAgeHours = 168,
+    ) -> CandidateResult:
         self._calls.append(self._name)
         if self.error is not None:
             raise self.error
@@ -966,7 +977,7 @@ def test_accept_after_a_rerank_stages_the_shown_uris_and_rejects_changed_setting
     assert accept(settings).status_code == 409
     assert ACCEPTED_PATH not in env.db.store
 
-    env.set_user(feed_preferences={FEED: FeedPreferencesDocument(**settings)})
+    env.set_user(feed_preferences={FEED: FeedPreferencesDocument.model_validate(settings)})
     assert accept(settings).status_code == 200
     accepted = env.db.store[ACCEPTED_PATH]
     assert accepted["request_id"] == request_id

@@ -10,8 +10,8 @@ each ranked full preview. A re-rank never writes it.
 Writes are fail-soft: a pile that can't be built, is too large or fails to
 write is logged and skipped, and the preview is served as usual. Reads
 return ``None`` for a missing, expired, invalid or other-schema pile.
-``expires_at`` is checked here; no Firestore TTL policy covers the
-collection.
+``expires_at`` is checked here, because Firestore's TTL policy (set in the
+frontend repo) deletes expired documents later, not at once.
 
 The block statuses of the pile's authors are stored next to it, at
 ``users/{user_doc_id(did)}/preview_block_statuses/{feed_name}``, so that reading

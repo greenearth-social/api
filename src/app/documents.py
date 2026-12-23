@@ -885,7 +885,8 @@ class PreviewPileDocument(BaseModel):
     Stored at ``users/{user_doc_id(did)}/preview_piles/{feed_name}``, one
     document per user and feed, overwritten by each ranked full preview.
     Written only after a run whose rank models ordered the slate.
-    ``expires_at`` is checked in code; no TTL policy covers this collection.
+    ``expires_at`` is checked in code, because Firestore's TTL policy (set in
+    the frontend repo) deletes expired documents later, not at once.
     """
 
     schema_version: int = 1
@@ -918,8 +919,9 @@ class PreviewBlockStatusesDocument(BaseModel):
     Stored at ``users/{user_doc_id(did)}/preview_block_statuses/{feed_name}``,
     apart from the pile so that reading a preview doesn't load the pile.
     Written once after a full run's pile is stored; a re-rank never writes it.
-    ``expires_at`` is the pile's and is checked in code; no TTL policy covers
-    this collection.
+    ``expires_at`` is the pile's and is checked in code, because Firestore's TTL
+    policy (set in the frontend repo) deletes expired documents later, not at
+    once.
     """
 
     user_did: str

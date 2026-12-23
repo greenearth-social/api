@@ -3,6 +3,7 @@
 import base64
 import logging
 from datetime import UTC, datetime, timedelta
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -301,20 +302,21 @@ def _pile(n: int = 3) -> PreviewPileDocument:
 
 @pytest.mark.asyncio
 async def test_store_then_read_round_trips_the_pile():
-    db = FakeDb()
+    db = cast(Any, FakeDb())
     pile = _pile()
 
     assert await store_pile(db, pile) == "stored"
     assert set(db.store) == {PILE_PATH}
 
     read = await read_pile(db, USER_DID, FEED, now=GENERATED_AT + timedelta(minutes=5))
+    assert read is not None
     assert read == pile
     assert read.candidates[0].embedding == pile.candidates[0].embedding
 
 
 @pytest.mark.asyncio
 async def test_a_new_pile_overwrites_the_last_one_for_the_feed():
-    db = FakeDb()
+    db = cast(Any, FakeDb())
     await store_pile(db, _pile(3))
     await store_pile(db, _pile(5))
 
@@ -324,7 +326,7 @@ async def test_a_new_pile_overwrites_the_last_one_for_the_feed():
 
 @pytest.mark.asyncio
 async def test_an_expired_pile_reads_as_none():
-    db = FakeDb()
+    db = cast(Any, FakeDb())
     await store_pile(db, _pile())
 
     assert await read_pile(db, USER_DID, FEED, now=GENERATED_AT + timedelta(minutes=10)) is None
@@ -332,7 +334,7 @@ async def test_an_expired_pile_reads_as_none():
 
 @pytest.mark.asyncio
 async def test_a_naive_expires_at_is_treated_as_utc():
-    db = FakeDb()
+    db = cast(Any, FakeDb())
     await store_pile(db, _pile())
     db.store[PILE_PATH]["expires_at"] = db.store[PILE_PATH]["expires_at"].replace(tzinfo=None)
 
@@ -342,7 +344,7 @@ async def test_a_naive_expires_at_is_treated_as_utc():
 
 @pytest.mark.asyncio
 async def test_missing_other_schema_and_invalid_piles_read_as_none():
-    db = FakeDb()
+    db = cast(Any, FakeDb())
     assert await read_pile(db, USER_DID, FEED, now=GENERATED_AT) is None
 
     await store_pile(db, _pile())
@@ -355,7 +357,7 @@ async def test_missing_other_schema_and_invalid_piles_read_as_none():
 
 @pytest.mark.asyncio
 async def test_a_read_error_reads_as_none(caplog):
-    db = FakeDb()
+    db = cast(Any, FakeDb())
     db.fail_reads = True
 
     with caplog.at_level(logging.ERROR, logger="app.lib.preview_pile"):
@@ -365,7 +367,7 @@ async def test_a_read_error_reads_as_none(caplog):
 
 @pytest.mark.asyncio
 async def test_an_oversized_pile_is_not_written(monkeypatch, caplog):
-    db = FakeDb()
+    db = cast(Any, FakeDb())
     monkeypatch.setattr(preview_pile, "MAX_PILE_BYTES", 1_000)
 
     with caplog.at_level(logging.WARNING, logger="app.lib.preview_pile"):
@@ -376,7 +378,7 @@ async def test_an_oversized_pile_is_not_written(monkeypatch, caplog):
 
 @pytest.mark.asyncio
 async def test_a_write_error_is_logged_and_swallowed(caplog):
-    db = FakeDb()
+    db = cast(Any, FakeDb())
     db.fail_writes = True
 
     with caplog.at_level(logging.ERROR, logger="app.lib.preview_pile"):
@@ -405,7 +407,7 @@ def block_check(monkeypatch) -> AsyncMock:
 
 @pytest.mark.asyncio
 async def test_block_statuses_keep_only_clear_and_blocked_and_expire_with_the_pile(block_check):
-    db = FakeDb()
+    db = cast(Any, FakeDb())
     pile = _pile(4)
 
     await store_block_statuses(db, pile)
@@ -427,7 +429,7 @@ async def test_block_statuses_keep_only_clear_and_blocked_and_expire_with_the_pi
 
 @pytest.mark.asyncio
 async def test_missing_and_invalid_block_statuses_read_as_empty(block_check):
-    db = FakeDb()
+    db = cast(Any, FakeDb())
     assert await read_block_statuses(db, USER_DID, FEED, now=GENERATED_AT) == {}
 
     await store_block_statuses(db, _pile())
@@ -437,7 +439,7 @@ async def test_missing_and_invalid_block_statuses_read_as_empty(block_check):
 
 @pytest.mark.asyncio
 async def test_a_block_statuses_read_error_reads_as_empty(caplog):
-    db = FakeDb()
+    db = cast(Any, FakeDb())
     db.fail_reads = True
 
     with caplog.at_level(logging.ERROR, logger="app.lib.preview_pile"):
@@ -448,7 +450,7 @@ async def test_a_block_statuses_read_error_reads_as_empty(caplog):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["check", "write"])
 async def test_a_failed_block_check_or_write_is_logged_and_swallowed(block_check, caplog, failure):
-    db = FakeDb()
+    db = cast(Any, FakeDb())
     if failure == "check":
         block_check.side_effect = RuntimeError("bluesky down")
     else:
@@ -462,7 +464,7 @@ async def test_a_failed_block_check_or_write_is_logged_and_swallowed(block_check
 
 @pytest.mark.asyncio
 async def test_clearing_block_statuses_deletes_them_and_swallows_errors(block_check, caplog):
-    db = FakeDb()
+    db = cast(Any, FakeDb())
     await store_block_statuses(db, _pile())
 
     db.fail_writes = True
