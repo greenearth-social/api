@@ -362,6 +362,7 @@ class TestHistogramBoundaries:
         [
             "feed.render.duration_ms",
             "feed.mmr.duration_ms",
+            "feed.preview.duration_ms",
             "candidates.generate.duration_ms",
             "rank.model.duration_ms",
             "perspective.score.duration_ms",

@@ -22,6 +22,7 @@ import os
 import random
 import time
 import uuid
+from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -88,6 +89,17 @@ from ..lib.posthog_client import (
     track_interaction,
     track_session,
 )
+from ..lib.preview_pile import (
+    build_pile,
+    can_rerank,
+    clear_block_statuses,
+    generation_inputs,
+    prompt_is_untracked,
+    read_pile,
+    rerank_pile,
+    store_block_statuses,
+    store_pile,
+)
 from ..lib.request_context import (
     detach_feed_timing,
     set_request_shape,
@@ -95,6 +107,7 @@ from ..lib.request_context import (
     start_feed_timing,
 )
 from ..lib.slate_pipeline import (
+    PipelineCapture,
     feed_request_timeout_sec,
     record_render_metrics,
     run_pipeline_capturing,
@@ -574,6 +587,7 @@ async def _run_pipeline_capturing(
     request_id: str,
     regenerated: bool,
     debug_enabled: bool,
+    on_capture: Callable[[PipelineCapture], None] | None = None,
 ) -> tuple[FeedSnapshotDocument, list[str]]:
     """Run the ranking pipeline, capturing a lightweight snapshot for every
     feed load and a full debug document for debug-flagged users.
@@ -581,7 +595,8 @@ async def _run_pipeline_capturing(
     The snapshot is written inline (no handle resolution needed) so the
     transparency API can re-render any served feed.  The full debug document
     (for the CLI tool) is written in a background task only when
-    ``debug_enabled`` is true.
+    ``debug_enabled`` is true.  ``on_capture``, when given, receives the
+    whole capture (the settings preview builds its pile from it).
     """
     capture = await run_pipeline_capturing(
         request.app.state.es,
@@ -591,6 +606,8 @@ async def _run_pipeline_capturing(
         request_id=request_id,
         regenerated=regenerated,
     )
+    if on_capture is not None:
+        on_capture(capture)
 
     # Full debug document only for debug-flagged users, in background.
     if debug_enabled:
@@ -619,6 +636,7 @@ async def _run_pipeline_capturing_with_timeout(
     request_id: str,
     regenerated: bool,
     debug_enabled: bool,
+    on_capture: Callable[[PipelineCapture], None] | None = None,
 ) -> tuple[FeedSnapshotDocument, list[str]]:
     """Enforce ``GE_FEED_REQUEST_TIMEOUT_SEC`` around ``_run_pipeline_capturing``."""
     try:
@@ -633,6 +651,7 @@ async def _run_pipeline_capturing_with_timeout(
                 request_id=request_id,
                 regenerated=regenerated,
                 debug_enabled=debug_enabled,
+                on_capture=on_capture,
             ),
             timeout=_feed_request_timeout_sec(),
         )
@@ -1002,6 +1021,66 @@ async def _generation_exclusions(
     return list(dict.fromkeys([*sorted(_pinned_post_uris(feed_cfg)), *user_uris]))
 
 
+async def _store_preview_pile(
+    db,
+    capture: PipelineCapture,
+    *,
+    user_did: str,
+    feed_name: str,
+    inputs: dict,
+) -> None:
+    """Store a full run's preview pile, then its authors' block statuses.
+
+    Fail-soft: never raises, and the pile is kept if the block check fails.
+    """
+    try:
+        pile = build_pile(capture, user_did=user_did, feed_name=feed_name, inputs=inputs)
+    except Exception:
+        logger.exception("Preview pile build failed", extra={"feed_name": feed_name})
+        return
+    if pile is None:
+        logger.info(
+            "Preview pile not stored: slate not model-ranked",
+            extra={"feed_name": feed_name},
+        )
+        return
+    await clear_block_statuses(db, user_did, feed_name)
+    if await store_pile(db, pile) == "stored":
+        await store_block_statuses(db, pile)
+
+
+async def _rerank_preview(
+    db,
+    feed_cfg: FeedConfig,
+    gen_request: CandidateGenerateRequest,
+    *,
+    user_did: str,
+    feed_name: str,
+    request_id: str,
+    inputs: dict,
+) -> FeedSnapshotDocument | None:
+    """Re-rank the user's preview pile, or ``None`` if the full pipeline must run.
+
+    Fail-soft: an error is logged and also gives ``None``.
+    """
+    if feed_cfg.rank_request_template is None:
+        return None
+    pile = await read_pile(db, user_did, feed_name)
+    if pile is None:
+        return None
+    try:
+        if not can_rerank(pile, slate=feed_cfg, inputs=inputs):
+            return None
+        return await rerank_pile(
+            pile, slate=feed_cfg, gen_request=gen_request, request_id=request_id
+        )
+    except Exception:
+        logger.exception(
+            "Preview re-rank failed; running the full pipeline", extra={"feed_name": feed_name}
+        )
+        return None
+
+
 async def generate_feed_preview(
     request: Request,
     user_did: str,
@@ -1017,6 +1096,11 @@ async def generate_feed_preview(
     low-quality posts remain excluded. Preview/MySky parity is provided by the
     accepted-slate handoff, which serves this exact organic sequence on the next
     fresh load.
+
+    When only ranking controls changed since the user's last full preview, its
+    stored candidates (``lib.preview_pile``) are re-ranked instead of running
+    the pipeline. ``request.state.preview_path`` tells the caller which one
+    made the slate: ``rerank`` or ``full``.
     """
     db = getattr(request.app.state, "firestore", None)
     if db is None:
@@ -1047,12 +1131,6 @@ async def generate_feed_preview(
         user_doc,
         preference_patch=preference_patch,
     )
-    exclude_uris = await _generation_exclusions(
-        db,
-        user_did,
-        configured.feed_cfg,
-        include_seen=False,
-    )
     gen_request = configured.feed_cfg.gen_request_template.model_copy(
         update={
             "user_did": user_did,
@@ -1060,24 +1138,52 @@ async def generate_feed_preview(
             # initial ranked batch instead of sizing generation around only
             # the first visible page.
             "num_candidates": MAX_BATCH_SIZE,
-            "exclude_uris": exclude_uris,
             "max_age_hours": configured.max_age_hours,
             **configured.generators_override,
         }
     )
+    prompt_state = user_doc.llm_prompt_state if user_doc is not None else None
+    pile_inputs = generation_inputs(
+        feed_name=feed_name,
+        generators=gen_request.generators,
+        max_age_hours=gen_request.max_age_hours,
+        prompt_state=prompt_state,
+    )
 
     request_id = uuid.uuid4().hex
-    snapshot, _discarded_uris = await _run_pipeline_capturing_with_timeout(
-        request,
-        db,
-        configured.feed_cfg,
-        gen_request,
-        feed_name=feed_name,
-        user_did=user_did,
-        request_id=request_id,
-        regenerated=False,
-        debug_enabled=False,
-    )
+    captures: list[PipelineCapture] = []
+    snapshot = None
+    if not prompt_is_untracked(gen_request.generators, prompt_state):
+        snapshot = await _rerank_preview(
+            db,
+            configured.feed_cfg,
+            gen_request,
+            user_did=user_did,
+            feed_name=feed_name,
+            request_id=request_id,
+            inputs=pile_inputs,
+        )
+    path = "full" if snapshot is None else "rerank"
+    request.state.preview_path = path
+    if snapshot is None:
+        exclude_uris = await _generation_exclusions(
+            db,
+            user_did,
+            configured.feed_cfg,
+            include_seen=False,
+        )
+        snapshot, _discarded_uris = await _run_pipeline_capturing_with_timeout(
+            request,
+            db,
+            configured.feed_cfg,
+            gen_request.model_copy(update={"exclude_uris": exclude_uris}),
+            feed_name=feed_name,
+            user_did=user_did,
+            request_id=request_id,
+            regenerated=False,
+            debug_enabled=False,
+            on_capture=captures.append,
+        )
 
     preview_pin_uris = _pinned_post_uris(configured.feed_cfg)
     cached_uris = [uri for uri in snapshot.items if uri not in preview_pin_uris]
@@ -1106,14 +1212,31 @@ async def generate_feed_preview(
             preference_patch=preference_patch,
             effective_preferences=configured.effective_preferences,
             preference_fingerprint=configured.preference_fingerprint,
+            preview_path=path,
         ),
     )
+    if captures:
+        # Full runs only: a re-rank never rewrites the pile or its authors'
+        # block statuses, or extends their expiry. Off the response path: the
+        # pile is about 400 KB and only the next settings change
+        # (_rerank_preview) reads it.
+        _spawn_background(
+            _store_preview_pile(
+                db,
+                captures[0],
+                user_did=user_did,
+                feed_name=feed_name,
+                inputs=pile_inputs,
+            )
+        )
     log_preview = logger.warning if not cached_uris else logger.info
     log_preview(
         "Generated settings preview",
         extra={
             "request_id": request_id,
             "feed_name": feed_name,
+            # How the slate was made; matches feed.preview.duration_ms's path label.
+            "path": path,
             "preference_fingerprint": configured.preference_fingerprint,
             "source_weights": (
                 configured.effective_preferences.source_weights.model_dump()

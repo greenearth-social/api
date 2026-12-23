@@ -393,6 +393,28 @@ def test_service_reads_the_target_users_preview(client, scoped_headers, monkeypa
     assert hydrate.await_args.args[2] == USER_DID
 
 
+def test_service_preview_read_records_the_preview_duration(client, scoped_headers, monkeypatch):
+    records: list[tuple[str, float, dict[str, str]]] = []
+
+    class _Collector:
+        def record(self, name, value, **attrs):
+            records.append((name, value, attrs))
+
+    monkeypatch.setattr("app.lib.metrics.get_metric_collector", _Collector)
+    monkeypatch.setitem(app.state._state, "feed_cache", _preview_cache(USER_DID))
+    monkeypatch.setattr(
+        "app.routers.feed_transparency._hydrate_snapshot", AsyncMock(return_value=DETAIL)
+    )
+
+    response = client.get(f"/users/{USER_DID}/feeds/previews/preview-1", headers=scoped_headers)
+
+    assert response.status_code == 200
+    durations = [attrs for name, _value, attrs in records if name == "feed.preview.duration_ms"]
+    assert durations == [
+        {"phase": "detail", "path": "full", "feed_name": "your-feed", "outcome": "success"}
+    ]
+
+
 @pytest.mark.parametrize(
     ("feed_name", "body", "status_code"),
     [

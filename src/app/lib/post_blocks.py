@@ -1,6 +1,7 @@
 """Live Bluesky author relationships for post display."""
 
 import asyncio
+import re
 from typing import Literal
 
 import httpx
@@ -14,6 +15,20 @@ _RETRY_DELAY_SECONDS = 0.1
 _BLOCK_FIELDS = ("blocking", "blockedBy", "blockingByList", "blockedByList")
 
 AuthorBlockStatus = Literal["clear", "blocked", "unavailable"]
+
+POST_URI = re.compile(r"^at://([^/]+)/app\.bsky\.feed\.post/([^/]+)$")
+
+
+def post_author_did(at_uri: str, author_did: str | None) -> str | None:
+    """The DID to check blocks for: the post URI's own, else *author_did*.
+
+    ``None`` when *at_uri* isn't a post URI or neither gives a DID.
+    """
+    match = POST_URI.fullmatch(at_uri)
+    if match is None:
+        return None
+    did = match[1] if match[1].startswith("did:") else author_did
+    return did if did and did.startswith("did:") else None
 
 
 def _parse_relationships(
