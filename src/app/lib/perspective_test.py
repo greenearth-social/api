@@ -474,6 +474,20 @@ class TestScoreCandidates:
 
         assert result == {"at://a/1": None, "at://a/2": 0.7}
 
+    def test_recovered_timeout_returns_score(self, monkeypatch):
+        monkeypatch.setenv("GE_PERSPECTIVE_API_KEY", "test-key")
+        client = perspective_module.PerspectiveClient()
+        response = _fake_response(status=200, json_body=_SUCCESS_BODY)
+        session = MagicMock()
+        session.post.side_effect = [_TimeoutCM(), _FakeResponseCM(response)]
+        monkeypatch.setattr(client, "_get_session", lambda: session)
+        monkeypatch.setattr(perspective_module, "_client", client)
+
+        result = asyncio.run(score_candidates([_make_candidate("at://a/1", content="hi")]))
+
+        assert result == {"at://a/1": pytest.approx(_prc_score({name: 0.5 for name in _ALL_PRC_ATTRS}))}
+        assert session.post.call_count == 2
+
     def test_language_not_supported_gets_missing_score(self):
         """A LANGUAGE_NOT_SUPPORTED_BY_ATTRIBUTE 400 should return None without
         logging at ERROR level — it's expected for non-English content."""
@@ -626,9 +640,12 @@ class TestScoreCandidatesFailureCounters:
         mock_client.score = AsyncMock(side_effect=TimeoutError())
         monkeypatch.setattr(perspective_module, "_client", mock_client)
 
-        await score_candidates([_make_candidate("at://a", content="hi")])
+        with pytest.raises(TimeoutError):
+            await score_candidates([_make_candidate("at://a", content="hi")])
 
-        assert ("perspective.score.failure_count", 1, {"status_code": "timeout"}) in collector.records
+        assert collector.records.count(
+            ("perspective.score.failure_count", 1, {"status_code": "timeout"})
+        ) == 1
 
     @pytest.mark.asyncio
     async def test_counts_connection_errors(self, monkeypatch):
@@ -712,6 +729,58 @@ class TestScoreCandidatesDegradation:
 
     def _candidate(self, uri: str) -> CandidatePost:
         return _make_candidate(uri, content="some text")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fail_fast", [False, True])
+    async def test_timeout_propagates_regardless_of_fail_fast(self, monkeypatch, fail_fast):
+        failure = TimeoutError("Perspective retries exhausted")
+        mock_client = MagicMock()
+        mock_client.score = AsyncMock(side_effect=failure)
+        monkeypatch.setattr(perspective_module, "_client", mock_client)
+
+        ctx = PipelineContext(feed_name="your-feed", fail_fast=fail_fast)
+        with pipeline_context_scope(ctx), pytest.raises(TimeoutError) as exc_info:
+            await score_candidates([self._candidate("at://a/1")])
+
+        assert exc_info.value is failure
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", ["timeout", "cancelled"])
+    async def test_failure_drains_sibling_calls(self, monkeypatch, failure):
+        started = [asyncio.Event(), asyncio.Event()]
+        finished = []
+        score_tasks = []
+
+        async def score(content):
+            index = int(content)
+            score_tasks.append(asyncio.current_task())
+            started[index].set()
+            if index == 0 and failure == "timeout":
+                await started[1].wait()
+                raise TimeoutError("Perspective retries exhausted")
+            try:
+                await asyncio.Event().wait()
+            finally:
+                # Cleanup may itself yield; the batch must wait for it.
+                await asyncio.sleep(0)
+                finished.append(index)
+
+        mock_client = MagicMock()
+        mock_client.score = AsyncMock(side_effect=score)
+        monkeypatch.setattr(perspective_module, "_client", mock_client)
+        batch = asyncio.create_task(score_candidates([
+            _make_candidate(f"at://a/{index}", content=str(index)) for index in range(2)
+        ]))
+        await asyncio.wait_for(asyncio.gather(*(event.wait() for event in started)), 1)
+        if failure == "cancelled":
+            batch.cancel()
+
+        error_type = TimeoutError if failure == "timeout" else asyncio.CancelledError
+        with pytest.raises(error_type):
+            await asyncio.wait_for(batch, 1)
+
+        assert set(finished) == ({1} if failure == "timeout" else {0, 1})
+        assert all(task.done() for task in score_tasks)
 
     @pytest.mark.asyncio
     async def test_unexpected_http_error_records_degradation(self, monkeypatch):
