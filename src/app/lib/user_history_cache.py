@@ -45,6 +45,7 @@ from .followed_users_cache import is_precompute_user
 from .metrics import get_metric_collector
 from .release import api_release_sha
 from .request_cache import get_request_cache
+from .request_context import get_traffic
 from .telemetry import timed
 
 logger = logging.getLogger(__name__)
@@ -763,6 +764,7 @@ async def fetch_user_history_features(es, user_did: str) -> UserHistory:
     stale-but-servable history uses the shared background refresh path.
     """
     policy = _effective_policy()
+    load_test = get_traffic() == "load_test"
 
     async def _fetch() -> UserHistory:
         cache = get_user_history_cache()
@@ -806,9 +808,8 @@ async def fetch_user_history_features(es, user_did: str) -> UserHistory:
                             else "stale",
                             policy=policy,
                         )
-                        _schedule_user_history_refresh(
-                            cache, es, user_did, policy=policy
-                        )
+                        if not load_test:
+                            _schedule_user_history_refresh(cache, es, user_did, policy=policy)
                         return cached_entry.history
                 _record_cache_count("user_history.cache.lookup_count", "miss", policy=policy)
 
@@ -818,7 +819,7 @@ async def fetch_user_history_features(es, user_did: str) -> UserHistory:
             timeout_seconds=USER_HISTORY_ES_FETCH_TIMEOUT_SECONDS,
         )
 
-        if cache is not None and result.complete:
+        if cache is not None and result.complete and not load_test:
             _schedule_user_history_write(cache, user_did, result.history)
 
         return result.history

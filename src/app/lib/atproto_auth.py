@@ -15,6 +15,7 @@ DID resolution (``atproto_server``, ``atproto_identity``).
 """
 
 import logging
+import time
 from typing import Optional
 
 from atproto_identity.cache.in_memory_cache import AsyncDidInMemoryCache
@@ -32,6 +33,22 @@ from fastapi import Request
 logger = logging.getLogger(__name__)
 
 BEARER_PREFIX = "Bearer "
+
+# Time to verify a JWT, including any DID-document fetch. It runs before the
+# feed's request timing starts, so feed.request.duration_ms does not include it.
+AUTH_METRIC = "auth.jwt.duration_ms"
+
+
+def get_metric_collector():
+    """Indirection point so tests can monkeypatch at module level."""
+    from .metrics import get_metric_collector as _get
+
+    return _get()
+
+
+def _record_verification(started: float, outcome: str) -> None:
+    if (collector := get_metric_collector()) is not None:
+        collector.record(AUTH_METRIC, (time.perf_counter() - started) * 1000, outcome=outcome)
 
 # ---------------------------------------------------------------------------
 # Resolver lifecycle
@@ -91,6 +108,8 @@ async def verify_auth_header(
         logger.error("id_resolver not initialised on app.state")
         return ""
 
+    started = time.perf_counter()
+    outcome = "failed"
     try:
         payload = await verify_jwt_async(
             token,
@@ -99,6 +118,7 @@ async def verify_auth_header(
         )
         user_did = payload.iss or ""
         logger.debug("Authenticated feed request from %s", user_did)
+        outcome = "ok"
         return user_did
     except TokenExpiredSignatureError:
         logger.warning("JWT expired")
@@ -110,6 +130,8 @@ async def verify_auth_header(
         logger.warning("JWT verification failed: %s", exc)
     except Exception:
         logger.exception("Unexpected error verifying JWT")
+    finally:
+        _record_verification(started, outcome)
 
     # Auth failed — treat as unauthenticated rather than rejecting the request.
     return ""

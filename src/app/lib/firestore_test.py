@@ -58,7 +58,7 @@ from ..lib.firestore import (
     patch_user_feed_preferences,
     prune_feed_snapshots,
     record_discarded_posts,
-    record_interaction,
+    record_interactions,
     record_seen_posts,
     record_user_post_seen,
     save_api_slate,
@@ -1024,35 +1024,59 @@ class TestStampFeedActivity:
 
 
 # ---------------------------------------------------------------------------
-# record_interaction
+# record_interactions
 # ---------------------------------------------------------------------------
 
 
-class TestRecordInteraction:
+def _interaction(n: int, *, score: float | None = None, author_did: str | None = None):
+    return InteractionDocument(
+        user_did=USER_DID,
+        item_uri=f"at://post/{n}",
+        event="interactionLike",
+        feed_name=FEED_NAME,
+        request_id="req-1",
+        heavy_ranker_score=score,
+        author_did=author_did,
+    )
+
+
+def _batching_db():
+    """A client whose batches remember what they were given and when they committed."""
+    db = MagicMock()
+    collection_ref = MagicMock()
+    db.collection.return_value = collection_ref
+    collection_ref.document.side_effect = lambda: MagicMock(name="auto-id ref")
+    batches: list[MagicMock] = []
+
+    def new_batch():
+        batch = MagicMock()
+        batch.commit = AsyncMock()
+        batches.append(batch)
+        return batch
+
+    db.batch.side_effect = new_batch
+    return db, collection_ref, batches
+
+
+def _written(batch: MagicMock) -> list[dict]:
+    return [call.args[1] for call in batch.set.call_args_list]
+
+
+class TestRecordInteractions:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("score", [0.0, 0.75, None])
     @pytest.mark.parametrize("author_did", ["did:plc:author", None])
-    async def test_adds_auto_id_doc_to_interactions_collection(self, score, author_did):
-        db = MagicMock()
-        collection_ref = MagicMock()
-        collection_ref.add = AsyncMock()
-        db.collection.return_value = collection_ref
+    async def test_writes_auto_id_docs_to_interactions_collection(self, score, author_did):
+        db, collection_ref, batches = _batching_db()
 
-        doc = InteractionDocument(
-            user_did=USER_DID,
-            item_uri="at://post/1",
-            event="interactionLike",
-            feed_name=FEED_NAME,
-            request_id="req-1",
-            heavy_ranker_score=score,
-            author_did=author_did,
-        )
-
-        await record_interaction(db, doc)
+        await record_interactions(db, [_interaction(1, score=score, author_did=author_did)])
 
         db.collection.assert_called_once_with(INTERACTIONS_COLLECTION)
-        collection_ref.add.assert_called_once()
-        written = collection_ref.add.call_args[0][0]
+        (batch,) = batches
+        batch.commit.assert_awaited_once()
+        # A fresh auto-ID document, as ``add`` would make.
+        collection_ref.document.assert_called_once_with()
+        (written,) = _written(batch)
         assert written["user_did"] == USER_DID
         assert written["item_uri"] == "at://post/1"
         assert written["event"] == "interactionLike"
@@ -1062,6 +1086,54 @@ class TestRecordInteraction:
         assert written["author_did"] == author_did
         assert written["heavy_ranker_score"] == score
         assert "heavy_ranker_prediction" not in written
+
+    @pytest.mark.asyncio
+    async def test_a_large_report_is_one_commit_not_one_write_per_interaction(self):
+        db, collection_ref, batches = _batching_db()
+
+        await record_interactions(db, [_interaction(n) for n in range(110)])
+
+        (batch,) = batches
+        batch.commit.assert_awaited_once()
+        assert [doc["item_uri"] for doc in _written(batch)] == [
+            f"at://post/{n}" for n in range(110)
+        ]
+        # Each interaction is still its own document.
+        assert collection_ref.document.call_count == 110
+        refs = [call.args[0] for call in batch.set.call_args_list]
+        assert len({id(ref) for ref in refs}) == 110
+
+    @pytest.mark.asyncio
+    async def test_more_than_a_batch_holds_is_split_across_commits(self):
+        db, _, batches = _batching_db()
+
+        await record_interactions(
+            db, [_interaction(n) for n in range(FIRESTORE_WRITE_BATCH_LIMIT + 1)]
+        )
+
+        assert [len(_written(batch)) for batch in batches] == [FIRESTORE_WRITE_BATCH_LIMIT, 1]
+        for batch in batches:
+            batch.commit.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_nothing_to_write_makes_no_request(self):
+        db, _, batches = _batching_db()
+
+        await record_interactions(db, [])
+
+        assert batches == []
+
+    @pytest.mark.asyncio
+    async def test_a_failed_commit_propagates(self):
+        db, _, batches = _batching_db()
+        failure = RuntimeError("firestore unavailable")
+        db.batch.side_effect = None
+        db.batch.return_value = MagicMock(commit=AsyncMock(side_effect=failure))
+
+        with pytest.raises(RuntimeError) as error:
+            await record_interactions(db, [_interaction(1)])
+
+        assert error.value is failure
 
 
 class TestPostSeenClassification:
@@ -2175,4 +2247,177 @@ async def test_claim_api_preview_with_no_preview():
         assert await _claim(db) == (None, "none")
 
     transaction.set.assert_not_called()
+    transaction.delete.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Presets (frontend#144): the key is stored as sent, reported only while it matches
+# ---------------------------------------------------------------------------
+
+
+def _preset_bundle(key: str = "calmer", **changes) -> FeedPreferencesDocument:
+    from ..feed_presets import preset_definition
+
+    definition = preset_definition("your-feed", key)
+    assert definition is not None
+    return definition.model_copy(update=changes)
+
+
+def _preset_patch_db(stored_user: dict | None) -> tuple[MagicMock, MagicMock]:
+    db, _, doc_ref = _mock_firestore_client()
+    transaction = MagicMock()
+    db.transaction.return_value = transaction
+    doc_ref.collection = MagicMock()
+    doc_ref.get.return_value = _mock_doc_snapshot(stored_user is not None, stored_user)
+    return db, transaction
+
+
+async def _patch_your_feed(db: MagicMock, patch_doc: FeedPreferencesDocument):
+    with patch("app.lib.firestore.async_transactional", side_effect=lambda fn: fn):
+        return await patch_user_feed_preferences(db, USER_DID, "your-feed", patch_doc)
+
+
+def _written_your_feed(transaction: MagicMock) -> dict:
+    transaction.set.assert_called_once()
+    assert transaction.set.call_args.kwargs == {"merge": True}
+    return transaction.set.call_args.args[1]["feed_preferences"]["your-feed"]
+
+
+@pytest.mark.asyncio
+async def test_patch_user_feed_preferences_stores_and_reports_a_matching_preset():
+    db, transaction = _preset_patch_db({"user_did": USER_DID})
+
+    updated = await _patch_your_feed(db, _preset_bundle(preset="calmer"))
+
+    assert updated.preset == "calmer"
+    assert _written_your_feed(transaction) == {
+        **_preset_bundle().model_dump(exclude_none=True),
+        "preset": "calmer",
+    }
+
+
+@pytest.mark.asyncio
+async def test_patch_user_feed_preferences_stores_a_non_matching_preset_as_sent():
+    db, transaction = _preset_patch_db({"user_did": USER_DID})
+
+    updated = await _patch_your_feed(db, FeedPreferencesDocument(freshness=2, preset="calmer"))
+
+    assert updated.preset is None
+    assert _written_your_feed(transaction)["preset"] == "calmer"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "patch_doc",
+    [FeedPreferencesDocument(freshness=3), FeedPreferencesDocument(freshness=3, preset=None)],
+    ids=["missing", "null"],
+)
+async def test_patch_user_feed_preferences_clears_a_stored_preset_with_explicit_null(patch_doc):
+    stored = {**_preset_bundle().model_dump(exclude_none=True), "preset": "calmer"}
+    db, transaction = _preset_patch_db(
+        {"user_did": USER_DID, "feed_preferences": {"your-feed": stored}}
+    )
+
+    updated = await _patch_your_feed(db, patch_doc)
+
+    assert updated.preset is None
+    written = _written_your_feed(transaction)
+    assert "preset" in written and written["preset"] is None
+    assert written["freshness"] == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored_user",
+    [
+        None,
+        {"user_did": USER_DID},
+        {"user_did": USER_DID, "feed_preferences": {"your-feed": {"freshness": 2}}},
+        {"user_did": USER_DID, "feed_preferences": {"your-feed": {"preset": None}}},
+    ],
+    ids=["missing-user", "no-saved-feed", "never-picked", "already-cleared"],
+)
+async def test_patch_user_feed_preferences_writes_no_preset_field_without_a_stored_key(
+    stored_user,
+):
+    db, transaction = _preset_patch_db(stored_user)
+
+    updated = await _patch_your_feed(db, FeedPreferencesDocument(freshness=4))
+
+    assert updated.preset is None
+    assert "preset" not in _written_your_feed(transaction)
+
+
+def _preset_accept_db(
+    stored: FeedPreferencesDocument, effective: FeedPreferencesDocument
+) -> tuple[MagicMock, MagicMock, MagicMock]:
+    now = datetime.now(UTC)
+    db = MagicMock()
+    transaction = MagicMock()
+    db.transaction.return_value = transaction
+    users_collection = MagicMock()
+    cache_collection = MagicMock()
+    db.collection.side_effect = lambda name: (
+        users_collection if name == USERS_COLLECTION else cache_collection
+    )
+    user_ref = MagicMock()
+    cache_ref = MagicMock()
+    users_collection.document.return_value = user_ref
+    cache_collection.document.return_value = cache_ref
+    user_ref.collection.return_value.document.return_value = MagicMock()
+    cache_ref.get = AsyncMock(
+        return_value=_mock_doc_snapshot(
+            True,
+            FeedCacheDocument(
+                items=[],
+                user_did=USER_DID,
+                feed_name="your-feed",
+                generated_at=now,
+                expires_at=now + timedelta(minutes=5),
+                mode="preview",
+                preference_patch=FeedPreferencesDocument(freshness=2),
+                effective_preferences=effective,
+            ).model_dump(),
+        )
+    )
+    user_ref.get = AsyncMock(
+        return_value=_mock_doc_snapshot(
+            True,
+            {
+                "user_did": USER_DID,
+                "feed_preferences": {"your-feed": stored.model_dump(exclude_none=True)},
+            },
+        )
+    )
+    return db, transaction, user_ref
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("saved", "expected"),
+    [(_preset_bundle(), "calmer"), (_preset_bundle(freshness=5), None)],
+    ids=["still-matches", "changed-since"],
+)
+async def test_accept_feed_preview_reports_the_stored_preset_without_writing_it(saved, expected):
+    db, transaction, user_ref = _preset_accept_db(
+        saved.model_copy(update={"preset": "calmer"}), saved
+    )
+
+    with patch("app.lib.firestore.async_transactional", side_effect=lambda fn: fn):
+        result = await accept_feed_preview(
+            db,
+            USER_DID,
+            "your-feed",
+            "preview-id",
+            FeedPreferencesDocument(freshness=2),
+            [],
+            ttl_seconds=600,
+        )
+
+    assert result is not None
+    preferences, _ = result
+    assert preferences.preset == expected
+    assert preferences.model_dump(exclude={"preset"}) == saved.model_dump(exclude={"preset"})
+    assert transaction.set.call_count == 2
+    assert all(call.args[0] is not user_ref for call in transaction.set.call_args_list)
     transaction.delete.assert_not_called()

@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException, status
 from fastapi.testclient import TestClient
 
 from .documents import ApiKeyDocument
-from .lib.api_keys import generate_key
+from .lib.api_keys import generate_key, get_usage_meter
 from .main import app
 from .security import (
     RequireAdminApiKey,
@@ -219,8 +219,11 @@ class TestRequireApiScope:
             response = scope_client.get(path, headers={"X-API-Key": full_key})
 
             assert response.status_code == 200
-            assert key_lookup.await_count == request_count
-            assert key_ref.update.await_count == request_count
+            # Each request is counted once, however many guards it passes...
+            assert get_usage_meter().pending_uses(key_doc.key_id) == request_count
+        # ...and the key document is read once, then served from the cache.
+        assert key_lookup.await_count == 1
+        key_ref.update.assert_not_awaited()
 
 
 class TestVerifyAdminApiKey:

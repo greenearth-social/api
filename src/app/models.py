@@ -15,6 +15,9 @@ FeedControlName = Literal[
     "topic_penalty",
 ]
 
+# Settings presets: named bundles of controls, defined in feed_presets.py.
+PresetKey = Literal["calmer", "people", "ideas", "balanced"]
+
 # What a feed does when the AppView calls getFeedSkeleton with no (or an
 # unverifiable) AT Protocol JWT — i.e. someone viewing the feed logged out.
 #
@@ -367,6 +370,15 @@ class SlateConfig(SlateCutoffs):
         le=1.0,
         description="Request-local topic-diversity setting exposed to users as 0..1.",
     )
+
+    @property
+    def needs_post_features(self) -> bool:
+        """Whether a stage reads candidates' embeddings and topic scores.
+
+        Only ranking and MMR do; a slate with neither is ordered by generator
+        score and served as retrieved.
+        """
+        return self.rank_request_template is not None or self.diversify
 
 
 class FeedConfig(SlateConfig):

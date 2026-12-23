@@ -13,6 +13,10 @@ Records metrics:
 - ``es.client.in_flight``: concurrent in-flight ``.search()`` calls sampled
   per call (histogram, labeled by ``op``) — the queue-position signal for
   this wrapper (see issue #344)
+- ``es.client.retry_count``: attempts the transport retried, labeled by
+  ``op`` and ``error`` (the exception type, or ``status_<code>``). A retried
+  attempt that then succeeds raises nothing, so ``es.query.error_count``
+  never sees it; its cost only shows up as extra ``es.query.duration_ms``.
 
 Other attributes (e.g. ``close``, ``indices``) are exposed transparently
 via ``__getattr__`` so the wrapper is a drop-in for the underlying
@@ -25,6 +29,7 @@ import json
 import logging
 import os
 import time
+from contextvars import ContextVar
 
 from elastic_transport import ConnectionTimeout
 from elastic_transport import ConnectionError as EsConnectionError
@@ -32,6 +37,9 @@ from elastic_transport import ConnectionError as EsConnectionError
 from .request_context import get_request_id
 
 logger = logging.getLogger(__name__)
+
+# The op of the search running in this task, for retries the transport logs.
+_current_op: ContextVar[str] = ContextVar("es_current_op", default="unlabeled")
 
 
 def get_metric_collector():
@@ -94,6 +102,7 @@ class SlowQueryLoggingES:
         collector = get_metric_collector()
         if collector is not None:
             collector.record("es.client.in_flight", self._in_flight, op=op)
+        op_token = _current_op.set(op)
         try:
             resp = await self._wrapped.search(*args, **kwargs)
             took_ms = _extract_took(resp)
@@ -112,12 +121,46 @@ class SlowQueryLoggingES:
             _record_query_error(op, "other")
             raise
         finally:
+            _current_op.reset(op_token)
             self._in_flight -= 1
             if not timed_out:
                 elapsed_ms = (time.monotonic() - start) * 1000
                 _record_query_metrics(op, elapsed_ms, took_ms)
                 if elapsed_ms >= _slow_threshold_ms():
                     _log_slow_search(elapsed_ms, args, kwargs)
+
+
+class _RetryCounter(logging.Filter):
+    """Count the transport's retries from the warning it logs for each one.
+
+    ``elastic_transport`` retries a failed attempt (e.g. a connection reset on
+    a reused keep-alive connection) inside the awaited call and only logs it,
+    so this is the one place a recovered failure is visible.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not isinstance(record.msg, str) or not record.msg.startswith("Retrying request"):
+            return True
+        if record.exc_info and record.exc_info[1] is not None:
+            error = type(record.exc_info[1]).__name__
+        elif "non-successful status" in record.msg and isinstance(record.args, tuple):
+            error = f"status_{record.args[0]}"
+        else:
+            error = "unknown"
+        collector = get_metric_collector()
+        if collector is not None:
+            collector.record("es.client.retry_count", 1, op=_current_op.get(), error=error)
+        return True
+
+
+_retry_counter = _RetryCounter()
+
+
+def install_retry_counter() -> None:
+    """Attach the retry counter to the transport's logger (idempotent)."""
+    transport_logger = logging.getLogger("elastic_transport.transport")
+    if _retry_counter not in transport_logger.filters:
+        transport_logger.addFilter(_retry_counter)
 
 
 def _log_timeout_search(elapsed_ms: float, args: tuple, kwargs: dict) -> None:

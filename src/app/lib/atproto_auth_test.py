@@ -243,3 +243,62 @@ class TestVerifyAuthHeader:
                 headers={"Authorization": "Bearer valid.jwt.token"},
             )
         assert resp.json()["user_did"] == ""
+
+
+# ---------------------------------------------------------------------------
+# Verification timing
+# ---------------------------------------------------------------------------
+
+
+class _RecordingCollector:
+    def __init__(self):
+        self.records: list[tuple[str, float, dict]] = []
+
+    def record(self, name, value, **attrs):
+        self.records.append((name, value, attrs))
+
+
+class TestVerificationTiming:
+    """Auth runs before the feed's request timing, so it is measured on its own."""
+
+    @pytest.fixture()
+    def collector(self, monkeypatch):
+        collector = _RecordingCollector()
+        monkeypatch.setattr("app.lib.atproto_auth.get_metric_collector", lambda: collector)
+        return collector
+
+    def test_successful_verification_is_timed(self, collector):
+        mock_payload = MagicMock()
+        mock_payload.iss = USER_DID
+        with patch(
+            "app.lib.atproto_auth.verify_jwt_async",
+            new_callable=AsyncMock,
+            return_value=mock_payload,
+        ):
+            TestClient(_build_app_with_auth_endpoint()).get(
+                "/auth-test", headers={"Authorization": "Bearer valid.jwt.token"}
+            )
+
+        assert [(name, attrs) for name, _, attrs in collector.records] == [
+            ("auth.jwt.duration_ms", {"outcome": "ok"})
+        ]
+        assert collector.records[0][1] >= 0
+
+    def test_failed_verification_is_timed(self, collector):
+        from atproto_server.exceptions import TokenInvalidSignatureError
+
+        with patch(
+            "app.lib.atproto_auth.verify_jwt_async",
+            new_callable=AsyncMock,
+            side_effect=TokenInvalidSignatureError("bad"),
+        ):
+            TestClient(_build_app_with_auth_endpoint()).get(
+                "/auth-test", headers={"Authorization": "Bearer bad.jwt.token"}
+            )
+
+        assert [attrs for _, _, attrs in collector.records] == [{"outcome": "failed"}]
+
+    def test_requests_without_a_token_are_not_timed(self, collector):
+        TestClient(_build_app_with_auth_endpoint()).get("/auth-test")
+
+        assert collector.records == []
