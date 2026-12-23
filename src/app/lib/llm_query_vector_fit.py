@@ -22,6 +22,7 @@ This module is pure library code: no FastAPI, no Firestore. The router
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import logging
 import math
@@ -30,10 +31,13 @@ import re
 import ssl
 import time
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import certifi  # transitive via requests/httpx; adding it to Pipfile relocks 20 packages
 import numpy as np
-from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
+
+if TYPE_CHECKING:
+    from anthropic import AsyncAnthropic
 
 from .elasticsearch import (
     POSTS_KNN_INDEX,
@@ -111,6 +115,31 @@ _ANTHROPIC_TIMEOUT_S = 30.0
 _client: AsyncAnthropic | None = None
 
 
+async def load_anthropic_sdk() -> None:
+    """Import the anthropic SDK in a worker thread; near-instant once loaded.
+
+    The SDK is ~2,300 small files and takes 5-8 s to import on a cold Cloud Run
+    instance (greenearth-social/api#689). Importing it at module load delays
+    readiness by that much, and importing it on the event loop stalls every
+    request on the instance. Await this before _get_anthropic_client(): if the
+    startup preload is still running, the wait on Python's import lock then
+    also happens in the worker thread.
+    """
+    await asyncio.to_thread(importlib.import_module, "anthropic")
+
+
+async def preload_anthropic_sdk() -> None:
+    """Load the SDK in the background at startup so the first fit is fast.
+
+    Never raises: a failure here must not affect the rest of the API, and
+    fit_query_vector tries the import again.
+    """
+    try:
+        await load_anthropic_sdk()
+    except Exception:
+        logger.warning("anthropic SDK preload failed; the first fit will retry", exc_info=True)
+
+
 def _get_anthropic_client() -> AsyncAnthropic:
     global _client
     if _client is None:
@@ -128,6 +157,10 @@ def _get_anthropic_client() -> AsyncAnthropic:
         # heap on Cloud Run (SIGABRT, "realloc(): invalid next size"; stage,
         # 2026-09-06). A plain stdlib context with certifi's bundle avoids it.
         ssl_context = ssl.create_default_context(cafile=certifi.where())
+        # Not at module load: see load_anthropic_sdk, which has already done the
+        # slow part by the time this runs.
+        from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
+
         _client = AsyncAnthropic(
             api_key=key,
             max_retries=_ANTHROPIC_MAX_RETRIES,
@@ -873,6 +906,7 @@ async def fit_query_vector(es, prompt: str) -> FitResult:
     ExpansionError or ScoringError for the pipeline's own failures; client
     errors from Elasticsearch or Anthropic propagate as they are."""
     started = time.monotonic()
+    await load_anthropic_sdk()
     client = _get_anthropic_client()
     usage = Usage()
 

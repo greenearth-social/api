@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import uuid
@@ -59,7 +60,7 @@ from .lib.followed_users_cache import FollowedUsersCache, set_followed_users_cac
 from .lib.firestore import init_firestore_client
 from .lib.http_client import close_http_client, init_http_client
 from .lib.perspective import close_perspective_client
-from .lib.llm_query_vector_fit import close_anthropic_client
+from .lib.llm_query_vector_fit import close_anthropic_client, preload_anthropic_sdk
 from .lib import inflight
 from .lib.metrics import MetricCollector, get_metric_collector, set_metric_collector
 from .lib.posthog_client import get_posthog_client, init_posthog_client, set_posthog_client
@@ -206,9 +207,18 @@ async def lifespan(app: FastAPI):
     # Load once per worker before requests are served. The loader handles an
     # unavailable optional prior so it does not prevent the API from starting.
     await init_average_user_embedding()
+    # Last, and not awaited, so it does not delay readiness. Without a key no fit
+    # can run, so local and test runs skip it.
+    anthropic_preload = (
+        asyncio.create_task(preload_anthropic_sdk())
+        if os.environ.get("GE_ANTHROPIC_API_KEY")
+        else None
+    )
     try:
         yield
     finally:
+        if anthropic_preload is not None:
+            anthropic_preload.cancel()
         # Feed snapshot, session and discard writes run after their responses are
         # sent. Give them a bounded window inside Cloud Run's 10 s SIGTERM grace
         # before the Firestore client below is closed.

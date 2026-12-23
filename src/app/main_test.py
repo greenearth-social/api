@@ -1,5 +1,6 @@
 """Tests for app-level middleware in main.py."""
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -346,6 +347,39 @@ def test_deployed_api_requires_the_posthog_secret_key(monkeypatch, secret_key):
         init_posthog.assert_called_once_with(
             "phc_test", "https://us.i.posthog.com", secret_key="phs_test"
         )
+
+
+@pytest.mark.parametrize("api_key", [None, "sk-test"])
+def test_lifespan_preloads_anthropic_in_background_when_configured(monkeypatch, api_key):
+    """The slow SDK import neither delays readiness nor runs without a key."""
+    monkeypatch.setenv("GE_ELASTICSEARCH_API_KEY", "test-key")
+    monkeypatch.setenv("GE_FEED_CONTEXT_SECRET", "test-secret")
+    monkeypatch.setenv("ENVIRONMENT", "test")
+    for name in ("GE_POSTHOG_API_KEY", "GE_DEV_SESSION_SECRET", "GE_AVERAGE_USER_EMBEDDING_URI"):
+        monkeypatch.delenv(name, raising=False)
+    if api_key is None:
+        monkeypatch.delenv("GE_ANTHROPIC_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("GE_ANTHROPIC_API_KEY", api_key)
+    _stub_startup_services(monkeypatch)
+    events: list[str] = []
+
+    async def never_finishes():
+        events.append("started")
+        try:
+            await asyncio.Event().wait()
+        finally:
+            events.append("cancelled")
+
+    monkeypatch.setattr(main, "preload_anthropic_sdk", never_finishes)
+
+    local_app = FastAPI(lifespan=main.lifespan)
+    local_app.include_router(main.health.router)
+    with TestClient(local_app) as client:
+        # Serves requests although the preload is still running.
+        assert client.get("/health").status_code == 200
+        assert events == ([] if api_key is None else ["started"])
+    assert events == ([] if api_key is None else ["started", "cancelled"])
 
 
 @pytest.mark.parametrize(
