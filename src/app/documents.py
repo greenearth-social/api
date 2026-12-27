@@ -70,8 +70,9 @@ class FeedPreferencesDocument(BaseModel):
     # affects generation, and responses report it only while the saved controls
     # still match that preset's current definition (see feed_presets).
     preset: str | None = None
-    # Whether the ranking filter prompt (#566) is applied; the strength is the api's.
-    llm_filter: bool | None = None
+    # Multiplier for posts matching the second prompt (#566), shaped like politics:
+    # below 1 they sink, above 1 they rise, 1 changes nothing.
+    llm_filter: float | None = Field(default=None, ge=0.0, le=2.0)
 
 
 # The LLM prompt candidate generator ("cg") and the LLM ranking filter (#566).

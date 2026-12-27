@@ -655,26 +655,26 @@ SCORING_TEMPLATE = (
     "and nothing else."
 )
 
-# The ranking filter's judge (#566). It scores every candidate in the feed, so
-# unrelated posts sit in the middle, not at the bottom as for the source prompt.
+# The second prompt's judge (#566). The prompt describes a kind of post and a
+# slider moves matching posts up or down, so the judge only says how well a
+# post matches: unrelated posts sit at the bottom and get no push either way.
 FILTER_SCORING_SYSTEM = (
-    "Someone has described what most of the posts in their feed should be "
-    "like. For each post, rate how well it fits that description.\n\n"
-    f"{MAX_SCORE} = fits every part of it. {MIN_SCORE} = breaks part of it: it "
-    "is a kind of post they said they do not want, or the opposite of what "
-    "they asked for. An ordinary post about something else, which neither "
-    "fits nor breaks the description, belongs in the middle of the scale; do "
-    "not push it to either end. Judge the post as the thing they will actually "
-    "read: if the description names an effect - funny, uplifting, calming - "
-    "the post has to have that effect on someone reading it.\n\n"
+    "Someone has described a kind of social media post. For each post, rate "
+    "how well it matches that description. You are not judging whether the "
+    "post is good, only whether it is the kind of post described.\n\n"
+    f"{MAX_SCORE} = exactly the kind of post described. {MIN_SCORE} = nothing "
+    "to do with it. Use the middle of the scale for posts that match in part "
+    "or only touch on it. If the description names an effect - funny, "
+    "uplifting, angry - the post has to have that effect on someone reading "
+    "it.\n\n"
     f"Empty, truncated or unintelligible posts score {MIN_SCORE}. Judge "
     "content, not language. Never decline to rate."
 )
 
 FILTER_SCORING_TEMPLATE = (
-    "Most of their feed should:\n{prompt}\n\n"
+    "The description: posts that\n{prompt}\n\n"
     "Candidate post:\n{text}\n\n"
-    f"How well does this post fit that? Score {MIN_SCORE}-{MAX_SCORE}. "
+    f"How well does this post match the description? Score {MIN_SCORE}-{MAX_SCORE}. "
     "Reply with ONLY a JSON object of the form "
     '{{"explanation": "<one or two sentences>", "score": <integer>}} '
     "and nothing else."

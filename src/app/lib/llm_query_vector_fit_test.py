@@ -600,7 +600,7 @@ async def test_filter_fit_judges_the_random_posts_with_the_filter_rubric(small_s
         if "output_config" in kw:
             return _reply(json.dumps({"keywords": bag}))
         systems.append(kw["system"])
-        assert "Most of their feed should:\nbe funny, no airplanes" in kw["messages"][0]["content"]
+        assert "The description: posts that\nbe funny, no airplanes" in kw["messages"][0]["content"]
         text = _post_text(kw)
         return _score_reply(1 if "airplane" in text else 9 if "funny" in text else 5)
 

@@ -618,7 +618,7 @@ async def test_accept_feed_preview_stages_cache_without_rewriting_preferences(
         purpose=0.5,
         author_penalty=0.7,
         topic_penalty=0.7,
-        llm_filter=True,
+        llm_filter=0.5,
     )
     cache_ref.get = AsyncMock(
         return_value=_mock_doc_snapshot(
@@ -2261,7 +2261,8 @@ def _preset_bundle(key: str = "calmer", **changes) -> FeedPreferencesDocument:
 
     definition = preset_definition("your-feed", key)
     assert definition is not None
-    return definition.model_copy(update=changes)
+    # A full set of saved controls: the preset's values plus the one no preset sets.
+    return definition.model_copy(update={"llm_filter": 0.5, **changes})
 
 
 def _preset_patch_db(stored_user: dict | None) -> tuple[MagicMock, MagicMock]:

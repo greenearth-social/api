@@ -243,10 +243,10 @@ class RankPredictRequest(BaseModel):
     )
     llm_filter: float = Field(
         default=1.0,
-        ge=1.0,
-        le=3.0,
-        description="Multiplier a post earns at a perfect match with the user's active LLM "
-        "filter prompt (#566), scaled down linearly with the match; 1.0 leaves scores unchanged",
+        ge=0.0,
+        le=2.0,
+        description="Multiplier a post gets at a perfect match with the user's second LLM "
+        "prompt (#566), scaled linearly with the match like politics; 1.0 leaves scores unchanged",
     )
 
     @model_validator(mode="after")

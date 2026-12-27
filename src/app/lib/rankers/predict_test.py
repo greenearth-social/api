@@ -817,7 +817,17 @@ def _filter_vector():
     )
 
 
-def test_run_predict_applies_llm_filter_multiplier_like_politics(monkeypatch):
+@pytest.mark.parametrize(
+    ("setting", "expected"),
+    [
+        # More: 2x at a full match, 1.5x halfway, 1x unrelated.
+        (2.0, [("matching", 0.6), ("halfway", 0.525), ("unrelated", 0.4)]),
+        # Fewer: 0.5x at a full match, 0.75x halfway, 1x unrelated.
+        (0.5, [("unrelated", 0.4), ("halfway", 0.2625), ("matching", 0.15)]),
+    ],
+    ids=["more", "fewer"],
+)
+def test_run_predict_applies_llm_filter_multiplier_like_politics(monkeypatch, setting, expected):
     candidates = [
         CandidatePost(at_uri="at://post/unrelated", minilm_l12_embedding=b64([0.0, 1.0])),
         CandidatePost(at_uri="at://post/matching", minilm_l12_embedding=b64([1.0, 0.0])),
@@ -841,17 +851,14 @@ def test_run_predict_applies_llm_filter_multiplier_like_politics(monkeypatch):
             _request(
                 models=[RankModelSpec(name="x", weight=1.0)],
                 candidates=candidates,
-                llm_filter=2.0,
+                llm_filter=setting,
             ),
             es=object(),
         )
     )
 
-    # Multiplier 2x at a full match, 1.5x halfway, 1x unrelated.
-    assert [(ranking.at_uri, ranking.rank, ranking.rank_score) for ranking in result.rankings] == [
-        ("at://post/matching", 1, pytest.approx(0.6)),
-        ("at://post/halfway", 2, pytest.approx(0.525)),
-        ("at://post/unrelated", 3, pytest.approx(0.4)),
+    assert [(ranking.at_uri, ranking.rank_score) for ranking in result.rankings] == [
+        (f"at://post/{name}", pytest.approx(score)) for name, score in expected
     ]
     fetch.assert_awaited_once_with("did:plc:user1")
 

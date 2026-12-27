@@ -20,11 +20,6 @@ from ..llm_query_vector_fit import MAX_SCORE, MIN_SCORE
 
 logger = logging.getLogger(__name__)
 
-# The one strength the filter runs at (the preference is a switch): a post the
-# prompt fully describes keeps 3x its rank score, one it does not keeps 1x.
-# Raised from 2.0 on 2026-11-03: on prod data predictions rarely near 10.
-LLM_FILTER_MULTIPLIER = 3.0
-
 
 def llm_filter_scores(
     candidates: Sequence[CandidatePost], query_vector: Sequence[float], intercept: float
@@ -56,8 +51,7 @@ def llm_filter_scores(
 def llm_filter_multiplier(setting: float, filter_score: float) -> float:
     """Same shape as the politics multiplier: 1.0 at score 0, ``setting`` at score 1.
 
-    ``setting`` is never below 1 (RankPredictRequest enforces it): the prompt says
-    what the person wants, so matching posts only ever move up.
+    ``setting`` runs 0..2: below 1 matching posts sink, above 1 they rise.
     """
     return (setting - 1.0) * filter_score + 1.0
 

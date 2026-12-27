@@ -22,14 +22,21 @@ from .models import PresetKey
 # the same as the source-weights sum check. Integers (freshness) match exactly.
 PRESET_MATCH_TOLERANCE = 1e-6
 
+# Controls no preset sets. The second-prompt multiplier (#566) acts on the
+# person's own prompt, so picking a preset leaves it where they put it.
+PRESET_EXEMPT_CONTROLS: frozenset[str] = frozenset({"llm_filter"})
+
 _BALANCED = FeedPreferencesDocument.model_validate(
-    {control: CONTROL_DEFAULTS[control] for control in FEEDS["your-feed"].controls}
+    {
+        control: CONTROL_DEFAULTS[control]
+        for control in FEEDS["your-feed"].controls
+        if control not in PRESET_EXEMPT_CONTROLS
+    }
 )
 
 # Per feed, in display order. Values from the prototype's "Tune, on top of your
 # feed" screen, source shares normalized to 100 with its largest-remainder rule.
-# Every bundle sets each your-feed control, so each carries the ranking filter
-# switch (#566) at its default, on.
+# Every bundle sets each your-feed control except the exempt ones.
 _PRESETS: dict[str, tuple[tuple[PresetKey, FeedPreferencesDocument], ...]] = {
     "your-feed": (
         (
@@ -43,7 +50,6 @@ _PRESETS: dict[str, tuple[tuple[PresetKey, FeedPreferencesDocument], ...]] = {
                 freshness=2,
                 author_penalty=0.9,
                 topic_penalty=0.9,
-                llm_filter=True,
             ),
         ),
         (
@@ -57,7 +63,6 @@ _PRESETS: dict[str, tuple[tuple[PresetKey, FeedPreferencesDocument], ...]] = {
                 freshness=5,
                 author_penalty=0.5,
                 topic_penalty=0.1,
-                llm_filter=True,
             ),
         ),
         (
@@ -71,7 +76,6 @@ _PRESETS: dict[str, tuple[tuple[PresetKey, FeedPreferencesDocument], ...]] = {
                 freshness=2,
                 author_penalty=0.9,
                 topic_penalty=0.5,
-                llm_filter=True,
             ),
         ),
         # MySky's default: kept equal to CONTROL_DEFAULTS so the two cannot drift.

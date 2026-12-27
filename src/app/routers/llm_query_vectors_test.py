@@ -675,10 +675,10 @@ def test_current_takes_a_role(mock_current, client, metrics):
 
 @patch("app.routers.llm_query_vectors.remove_llm_prompt", new_callable=AsyncMock)
 def test_remove_takes_a_role(mock_remove, client, quota, metrics):
-    mock_remove.return_value = FeedPreferencesDocument(llm_filter=True)
+    mock_remove.return_value = FeedPreferencesDocument(llm_filter=0.5)
 
     response = client.delete(CURRENT_PATH, params={"prompt_key": "f1", "role": "filter"})
 
     assert response.status_code == 200
-    assert response.json()["llm_filter"] is True
+    assert response.json()["llm_filter"] == 0.5
     mock_remove.assert_awaited_once_with(app.state.firestore, "did:plc:test-user", "f1", "filter")

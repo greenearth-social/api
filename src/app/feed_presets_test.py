@@ -9,6 +9,7 @@ import pytest
 from . import feed_presets as presets_module
 from .documents import FeedPreferencesDocument, SourceWeightsDocument, UserDocument
 from .feed_presets import (
+    PRESET_EXEMPT_CONTROLS,
     PRESET_MATCH_TOLERANCE,
     feed_presets,
     matches_preset,
@@ -60,7 +61,7 @@ def test_every_bundle_validates_and_sets_exactly_your_feed_controls(key):
     assert definition is not None
     dumped = definition.model_dump(exclude_none=True)
 
-    assert set(dumped) == set(FEEDS["your-feed"].controls)
+    assert set(dumped) == set(FEEDS["your-feed"].controls) - PRESET_EXEMPT_CONTROLS
     assert FeedPreferencesDocument.model_validate(dumped) == definition
     api = FeedPreferences.model_validate(dumped)
     assert api.preset is None
@@ -86,7 +87,7 @@ def test_balanced_equals_control_defaults():
             value.model_dump() if isinstance(value, SourceWeightsDocument) else value
         )
         for control, value in CONTROL_DEFAULTS.items()
-        if control in FEEDS["your-feed"].controls
+        if control in FEEDS["your-feed"].controls and control not in PRESET_EXEMPT_CONTROLS
     }
 
 
