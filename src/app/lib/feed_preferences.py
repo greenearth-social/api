@@ -29,6 +29,8 @@ CONTROL_DEFAULTS: dict[FeedControlName, int | float | bool | SourceWeightsDocume
     "purpose": 0.5,
     "author_penalty": 0.7,
     "topic_penalty": 0.7,
+    # On by default (#566) so a freshly fitted filter prompt shows an effect at once.
+    "llm_filter": True,
 }
 
 
@@ -132,6 +134,14 @@ def control_value(
     feed_name: str,
     control: Literal["politics", "purpose", "author_penalty", "topic_penalty"],
 ) -> float: ...
+
+
+@overload
+def control_value(
+    user: UserDocument | None,
+    feed_name: str,
+    control: Literal["llm_filter"],
+) -> bool: ...
 
 
 def control_value(

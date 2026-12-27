@@ -168,6 +168,7 @@ class FeedPreferences(BaseModel):
     # Not a control. Requests: the preset picked, or null after a manual change.
     # Responses: present only while the controls match its current definition.
     preset: PresetKey | None = None
+    llm_filter: bool | None = None
 
 
 class AcceptFeedPreviewRequest(BaseModel):
