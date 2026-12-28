@@ -574,8 +574,10 @@ setup_secrets() {
     fi
 
     # API key for authentication
-    # If not provided, try to fetch from the base api-key secret (for creating prod from stage)
-    if [ -z "$API_KEY" ] && [ "$ENVIRONMENT" = "prod" ]; then
+    # If not provided, and prod has no key yet, start it off with stage's. Never
+    # when prod has one: that would replace the key its callers are using.
+    if [ -z "$API_KEY" ] && [ "$ENVIRONMENT" = "prod" ] \
+        && ! gcloud secrets describe "$api_key_secret" > /dev/null 2>&1; then
         if gcloud secrets describe "api-key" > /dev/null 2>&1; then
             log_info "Fetching API key from existing 'api-key' secret..."
             API_KEY=$(gcloud secrets versions access latest --secret="api-key" 2>/dev/null)
