@@ -471,11 +471,17 @@ def test_generate_default_num_candidates():
     assert resp.status_code == 200
 
 
-def test_generate_complete_detail_returns_perspective_scores():
+def test_generate_complete_detail_returns_attribute_scores():
     client = TestClient(app, headers=HEADERS)
-    scores = {"at://popular/1": {"toxicity": 0.1, "reasoning_experimental": 0.7}}
+    scores = {
+        "at://popular/1": {
+            "perspective_scores": {"toxicity": 0.1, "reasoning_experimental": 0.7},
+            "constructive_scores": {"toxicity": 0.2, "reasoning_experimental": 0.6},
+            "constructive_model_id": "keepmesane-v1",
+        }
+    }
     with patch(
-        "app.lib.candidates.generate.fetch_post_perspective_scores",
+        "app.lib.candidates.generate.fetch_post_attribute_scores",
         AsyncMock(return_value=scores),
     ):
         resp = client.post(
@@ -489,27 +495,30 @@ def test_generate_complete_detail_returns_perspective_scores():
         )
     assert resp.status_code == 200
     by_uri = {c["at_uri"]: c for c in resp.json()["candidates"]}
-    assert by_uri["at://popular/1"]["perspective_scores"] == scores["at://popular/1"]
-    assert by_uri["at://popular/2"]["perspective_scores"] is None
+    for field, value in scores["at://popular/1"].items():
+        assert by_uri["at://popular/1"][field] == value
+        assert by_uri["at://popular/2"][field] is None
 
 
-def test_generate_essential_detail_omits_perspective_scores():
+def test_generate_essential_detail_omits_attribute_scores():
     client = TestClient(app, headers=HEADERS)
     fetch = AsyncMock(return_value={})
-    with patch("app.lib.candidates.generate.fetch_post_perspective_scores", fetch):
+    with patch("app.lib.candidates.generate.fetch_post_attribute_scores", fetch):
         resp = client.post(
             "/candidates/generate",
             json={"generators": [{"name": "popularity"}], "user_did": "did:plc:user1"},
         )
     assert resp.status_code == 200
     fetch.assert_not_called()
-    assert all(c["perspective_scores"] is None for c in resp.json()["candidates"])
+    for candidate in resp.json()["candidates"]:
+        assert candidate["perspective_scores"] is None
+        assert candidate["constructive_scores"] is None
 
 
 def test_generate_complete_detail_fetch_failure_returns_502():
     client = TestClient(app, headers=HEADERS)
     with patch(
-        "app.lib.candidates.generate.fetch_post_perspective_scores",
+        "app.lib.candidates.generate.fetch_post_attribute_scores",
         AsyncMock(side_effect=RuntimeError("es down")),
     ):
         resp = client.post(

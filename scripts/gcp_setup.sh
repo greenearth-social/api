@@ -23,8 +23,8 @@ API_KEY=""
 BSKY_APP_PASSWORD=""
 NOTIFY_BSKY_APP_PASSWORD=""
 
-# Perspective API key for post-ranking
-GE_PERSPECTIVE_API_KEY=""
+# DiD API key for post-ranking
+GE_DID_API_KEY=""
 
 # Anthropic API key for LLM query-vector fitting (ingex#482)
 GE_ANTHROPIC_API_KEY=""
@@ -102,10 +102,10 @@ validate_config() {
         log_warn "Bluesky app password not provided - skipping secret creation (assuming it already exists)"
     fi
 
-    if [ -n "$GE_PERSPECTIVE_API_KEY" ]; then
-        log_info "Perspective API key provided - will be stored/updated in Secret Manager"
+    if [ -n "$GE_DID_API_KEY" ]; then
+        log_info "DiD API key provided - will be stored/updated in Secret Manager"
     else
-        log_warn "Perspective API key not provided - skipping secret creation (assuming it already exists)"
+        log_warn "DiD API key not provided - skipping secret creation (assuming it already exists)"
     fi
 
     if [ -n "$GE_ANTHROPIC_API_KEY" ]; then
@@ -198,11 +198,11 @@ get_load_test_secret() {
     fi
 }
 
-get_perspective_api_key_secret() {
+get_did_api_key_secret() {
     if [ "$ENVIRONMENT" = "prod" ]; then
-        echo "perspective-api-key-prod"
+        echo "did-api-key-prod"
     else
-        echo "perspective-api-key-stage"
+        echo "did-api-key-stage"
     fi
 }
 
@@ -574,8 +574,10 @@ setup_secrets() {
     fi
 
     # API key for authentication
-    # If not provided, try to fetch from the base api-key secret (for creating prod from stage)
-    if [ -z "$API_KEY" ] && [ "$ENVIRONMENT" = "prod" ]; then
+    # If not provided, and prod has no key yet, start it off with stage's. Never
+    # when prod has one: that would replace the key its callers are using.
+    if [ -z "$API_KEY" ] && [ "$ENVIRONMENT" = "prod" ] \
+        && ! gcloud secrets describe "$api_key_secret" > /dev/null 2>&1; then
         if gcloud secrets describe "api-key" > /dev/null 2>&1; then
             log_info "Fetching API key from existing 'api-key' secret..."
             API_KEY=$(gcloud secrets versions access latest --secret="api-key" 2>/dev/null)
@@ -616,37 +618,37 @@ setup_secrets() {
     log_info "Secret setup complete"
 }
 
-setup_perspective_secret() {
-    log_info "Setting up Perspective API key secret..."
+setup_did_secret() {
+    log_info "Setting up DiD API key secret..."
 
-    local perspective_secret
-    perspective_secret="$(get_perspective_api_key_secret)"
+    local did_secret
+    did_secret="$(get_did_api_key_secret)"
     local sa_email="api-runner-$ENVIRONMENT@$PROJECT_ID.iam.gserviceaccount.com"
 
-    if [ -n "$GE_PERSPECTIVE_API_KEY" ]; then
-        if ! gcloud secrets describe "$perspective_secret" --project="$PROJECT_ID" > /dev/null 2>&1; then
-            echo -n "$GE_PERSPECTIVE_API_KEY" | gcloud secrets create "$perspective_secret" \
+    if [ -n "$GE_DID_API_KEY" ]; then
+        if ! gcloud secrets describe "$did_secret" --project="$PROJECT_ID" > /dev/null 2>&1; then
+            echo -n "$GE_DID_API_KEY" | gcloud secrets create "$did_secret" \
                 --data-file=- --project="$PROJECT_ID"
-            log_info "Perspective API key secret created: $perspective_secret"
+            log_info "DiD API key secret created: $did_secret"
         else
-            echo -n "$GE_PERSPECTIVE_API_KEY" | gcloud secrets versions add "$perspective_secret" \
+            echo -n "$GE_DID_API_KEY" | gcloud secrets versions add "$did_secret" \
                 --data-file=- --project="$PROJECT_ID"
-            log_info "Perspective API key secret updated: $perspective_secret"
+            log_info "DiD API key secret updated: $did_secret"
         fi
     else
-        if gcloud secrets describe "$perspective_secret" --project="$PROJECT_ID" > /dev/null 2>&1; then
-            log_info "Perspective API key secret already exists: $perspective_secret"
+        if gcloud secrets describe "$did_secret" --project="$PROJECT_ID" > /dev/null 2>&1; then
+            log_info "DiD API key secret already exists: $did_secret"
         else
-            log_warn "Perspective API key not provided and secret does not exist: $perspective_secret"
-            log_warn "Run with --perspective-api-key '<key>' to create it, or create manually:"
-            log_warn "  echo -n '<key>' | gcloud secrets create $perspective_secret --data-file=- --project=$PROJECT_ID"
+            log_warn "DiD API key not provided and secret does not exist: $did_secret"
+            log_warn "Run with --did-api-key '<key>' to create it, or create manually:"
+            log_warn "  echo -n '<key>' | gcloud secrets create $did_secret --data-file=- --project=$PROJECT_ID"
         fi
     fi
 
-    gcloud secrets add-iam-policy-binding "$perspective_secret" \
+    gcloud secrets add-iam-policy-binding "$did_secret" \
         --member="serviceAccount:$sa_email" \
         --role="roles/secretmanager.secretAccessor" \
-        --condition=None > /dev/null 2>&1 || log_info "Service account already has access to $perspective_secret"
+        --condition=None > /dev/null 2>&1 || log_info "Service account already has access to $did_secret"
 }
 
 setup_anthropic_secret() {
@@ -972,7 +974,7 @@ main() {
 
     setup_secrets
     setup_bsky_secret
-    setup_perspective_secret
+    setup_did_secret
     setup_anthropic_secret
     setup_posthog_secret
     setup_posthog_secret_key_secret
@@ -1033,8 +1035,8 @@ while [[ $# -gt 0 ]]; do
             BSKY_APP_PASSWORD="$2"
             shift 2
             ;;
-        --perspective-api-key)
-            GE_PERSPECTIVE_API_KEY="$2"
+        --did-api-key)
+            GE_DID_API_KEY="$2"
             shift 2
             ;;
         --anthropic-api-key)
@@ -1069,8 +1071,8 @@ while [[ $# -gt 0 ]]; do
             echo "  --notify-bsky-app-password PWD"
             echo "                           App password for notify.mysky.social, which"
             echo "                           publishes UX posts (stored in Secret Manager)"
-            echo "  --perspective-api-key KEY"
-            echo "                           Perspective API key (stored in Secret Manager)"
+            echo "  --did-api-key KEY"
+            echo "                           DiD API key (stored in Secret Manager)"
             echo "  --anthropic-api-key KEY  Anthropic API key for LLM query-vector fitting"
             echo "                           (stored in Secret Manager)"
             echo "  --posthog-api-key KEY    PostHog project API key for this environment"

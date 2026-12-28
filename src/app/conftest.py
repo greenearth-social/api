@@ -35,8 +35,8 @@ def _default_firebase_auth_override():
 
 
 @pytest.fixture(autouse=True)
-def _set_perspective_api_key(monkeypatch):
-    monkeypatch.setenv("GE_PERSPECTIVE_API_KEY", "test-dummy-key")
+def _set_did_api_key(monkeypatch):
+    monkeypatch.setenv("GE_DID_API_KEY", "test-dummy-key")
 
 
 @pytest.fixture(autouse=True)

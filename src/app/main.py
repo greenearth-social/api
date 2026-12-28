@@ -54,11 +54,11 @@ from .lib.es_client import SlowQueryLoggingES, install_retry_counter
 from .lib.eventloop_monitor import start_eventloop_monitor, stop_eventloop_monitor
 from .lib.candidates.popularity_cache import PopularityCache, set_popularity_cache
 from .lib.candidates.llm_query_vector import set_llm_query_vector_db
+from .lib.did import close_did_client
 from .lib.feed_cache import FirestoreFeedCache
 from .lib.followed_users_cache import FollowedUsersCache, set_followed_users_cache
 from .lib.firestore import init_firestore_client
 from .lib.http_client import close_http_client, init_http_client
-from .lib.perspective import close_perspective_client
 from .lib.llm_query_vector_fit import close_anthropic_client
 from .lib import inflight
 from .lib.metrics import MetricCollector, get_metric_collector, set_metric_collector
@@ -140,6 +140,9 @@ async def lifespan(app: FastAPI):
 
     if not os.environ.get("GE_FEED_CONTEXT_SECRET"):
         raise RuntimeError("GE_FEED_CONTEXT_SECRET environment variable is required")
+
+    if not os.environ.get("GE_DID_API_KEY"):
+        raise RuntimeError("GE_DID_API_KEY environment variable is required")
 
     _reject_dev_session_secret_in_deployment()
     _reject_llm_cg_open_in_deployment()
@@ -255,7 +258,7 @@ async def lifespan(app: FastAPI):
         except Exception:
             pass
         try:
-            await close_perspective_client()
+            await close_did_client()
         except Exception:
             pass
         try:
@@ -294,7 +297,7 @@ independently or chained together:
 1. **Candidates** – retrieve posts from one or more named generators
    (popularity, two-tower, followed users, network likes, random …).
    Set `detail: "complete"` to also get data ranking doesn't need, such as
-   each post's per-attribute Perspective scores.
+   each post's per-attribute scores.
 2. **Rank** – score the candidate list with a trained engagement-prediction
    model and return posts in descending score order.
 3. **Diversify** – rerank the ordered list with Maximal Marginal Relevance

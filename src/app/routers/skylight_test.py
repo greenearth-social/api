@@ -76,8 +76,12 @@ def test_search_returns_embedding():
                 "like_count": None,
                 "politics_score": None,
                 "combined_perspective_score": None,
+                "combined_perspective_model_id": None,
+                "language": None,
                 "perspective_scored_at": None,
                 "perspective_scores": None,
+                "constructive_scores": None,
+                "constructive_model_id": None,
             }
         ]
     }

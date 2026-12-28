@@ -160,7 +160,12 @@ def test_candidate_metadata_fields_requested_from_es():
 def test_perspective_fields_requested_from_es():
     """Every generator reads CANDIDATE_SOURCE_FIELDS, so this one list is what
     makes ingest-computed scores reach the ranker from all of them."""
-    for field in ("combined_perspective_score", "perspective_scored_at"):
+    for field in (
+        "combined_perspective_score",
+        "combined_perspective_score_metadata.model_id",
+        "perspective_scored_at",
+        "language",
+    ):
         assert field in CANDIDATE_SOURCE_FIELDS
 
 
@@ -170,10 +175,14 @@ def test_candidate_post_from_hit_reads_perspective_scores():
             "at_uri": "at://post/1",
             "content": "hello",
             "combined_perspective_score": 0.73,
+            "combined_perspective_score_metadata": {"model_id": "keepmesane-v1"},
             "perspective_scored_at": "2026-08-28T00:00:00Z",
+            "language": "en",
         }
     })
     assert candidate.combined_perspective_score == 0.73
+    assert candidate.combined_perspective_model_id == "keepmesane-v1"
+    assert candidate.language == "en"
     assert candidate.perspective_scored_at == "2026-08-28T00:00:00Z"
 
 
@@ -192,14 +201,14 @@ def test_candidate_post_from_hit_keeps_zero_perspective_score():
 
 
 def test_candidate_post_from_hit_without_perspective_fields():
-    """An index that has never seen these fields — i.e. this api deployed
-    ahead of the ingest change — must produce candidates that simply fall
-    back to live scoring."""
+    """An index that has never seen these fields must still produce candidates."""
     candidate = candidate_post_from_hit({
         "_source": {"at_uri": "at://post/1", "content": "hello"}
     })
     assert candidate.combined_perspective_score is None
+    assert candidate.combined_perspective_model_id is None
     assert candidate.perspective_scored_at is None
+    assert candidate.language is None
 
 
 def test_candidate_post_from_hit_unscorable_post():

@@ -441,7 +441,7 @@ This script will:
 - Grant `api-runner-<environment>@<project-id>.iam.gserviceaccount.com` bucket-scoped
   `roles/storage.objectViewer` on that environment's existing model bucket
 - Configure the Elasticsearch connection using `GE_ELASTICSEARCH_URL` as non-secret config and `GE_ELASTICSEARCH_API_KEY` as a Secret Manager secret
-- Create Secret Manager secrets for `GE_FEED_CONTEXT_SECRET` (auto-generated), `GE_POSTHOG_API_KEY`, `GE_PERSPECTIVE_API_KEY`, `GE_ANTHROPIC_API_KEY`, and `GE_BSKY_APP_PASSWORD`
+- Create Secret Manager secrets for `GE_FEED_CONTEXT_SECRET` (auto-generated), `GE_POSTHOG_API_KEY`, `GE_DID_API_KEY`, `GE_ANTHROPIC_API_KEY`, and `GE_BSKY_APP_PASSWORD`
 - Verify VPC connector for internal network access
 - Ensure the environment's Firestore database exists
 
@@ -647,9 +647,9 @@ Available configuration inputs across `gcp_setup.sh` and `deploy.sh`:
 - `GE_POSTHOG_API_KEY` - PostHog project API key (required in stage/prod; pass to `gcp_setup.sh` via `--posthog-api-key`)
 - `GE_POSTHOG_SECRET_KEY` - PostHog project secret API key with read access to feature flags (required in stage/prod). Feature flags are evaluated in process from definitions polled every 30 s instead of a PostHog `/flags` call per feed request. Flags whose targeting the SDK cannot evaluate locally still fall back to that call. Pass it to `gcp_setup.sh` via `--posthog-secret-key`; it is stored as `posthog-secret-key-<env>`. Every evaluation sends the person property `is_internal`, true for the team accounts listed in `src/app/internal_users.json`; flags meant for the team should target `is_internal` equals `true` rather than a cohort, so they stay locally evaluable
 - `GE_LLM_CG_OPEN` - Set to `true` to open the prompt source (`llm-cg` PostHog flag) to every user of the instance. Local development only; unset in stage/prod
-- `GE_PERSPECTIVE_API_KEY` - Perspective API key for toxicity scoring (pass to `gcp_setup.sh` via `--perspective-api-key`)
-- `GE_PERSPECTIVE_QPM` - Serving's share of the Perspective quota, in requests per minute (default: `3000`). The quota is 36 000 RPM per GCP project, shared with `ingex` (prod and stage), which scores nearly every post at ingest, and with offline scoring jobs on the same key. Serving is only a backstop for posts ingest has not scored, so its slice is small; the full split is in the comment on `_QUOTA_RPM` in `src/app/lib/perspective.py`. This limiter is per-process and the api runs several processes, so the true ceiling is a multiple of this number.
-- `GE_PERSPECTIVE_HOST` - Perspective API host override (default: `https://commentanalyzer.googleapis.com`), used by the local dev stub
+- `GE_DID_API_KEY` - Dignity in Difference (DiD) API key, for scoring posts that ingest has not scored (required at startup; pass to `gcp_setup.sh` via `--did-api-key`, which stores it as `did-api-key-<env>`). `ingex` reads the same secret
+- `GE_DID_TPM` - Serving's share of the DiD rate limit, in **texts** per minute (default: `2400`). The limit is per account, shared with `ingex` (prod and stage) and with backfills; the full split is in the comment on `quota` in `src/app/lib/did.py`. Ingest scores nearly every post, so serving's slice is small. This limiter is per process and the api runs several, so the true ceiling is a multiple of this number.
+- `GE_DID_HOST` - DiD host override (default: `https://models.dignityindifference.org`), used by the local dev stub
 - `GE_ANTHROPIC_API_KEY` - Anthropic API key for LLM query-vector fitting, `POST /api/feeds/llm-query-vectors/fit` (pass to `gcp_setup.sh` via `--anthropic-api-key`)
 - `GE_BSKY_APP_PASSWORD` - Bluesky app password for feed publishing (pass to `gcp_setup.sh` via `--bsky-app-password`)
 - `GE_INFERENCE_BASE_URL` - Explicit inference endpoint override (highest priority)
@@ -713,7 +713,7 @@ cat >> .env <<EOF
 export GE_ELASTICSEARCH_API_KEY="$GE_ELASTICSEARCH_API_KEY"
 export GE_INFERENCE_API_KEY="$GE_INFERENCE_API_KEY"
 export GE_FEED_CONTEXT_SECRET="$GE_FEED_CONTEXT_SECRET"
-export GE_PERSPECTIVE_API_KEY="$GE_PERSPECTIVE_API_KEY"
+export GE_DID_API_KEY="$GE_DID_API_KEY"
 export GE_ANTHROPIC_API_KEY="$GE_ANTHROPIC_API_KEY"
 EOF
 source .env

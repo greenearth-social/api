@@ -6,6 +6,7 @@ routers and candidate generators.
 
 import logging
 import os
+from typing import TypedDict
 
 from elastic_transport import ObjectApiResponse
 from fastapi import HTTPException
@@ -280,36 +281,57 @@ async def fetch_post_embeddings_and_politics_scores(
     return await cache.get_or_compute(key, _fetch)
 
 
-async def fetch_post_perspective_scores(
+class AttributeScores(TypedDict, total=False):
+    """The per-attribute scores of one post, under their stored field names."""
+
+    perspective_scores: dict[str, float]
+    constructive_scores: dict[str, float]
+    constructive_model_id: str
+
+
+async def fetch_post_attribute_scores(
     es,
     at_uris: list[str],
     index: str = "posts",
-) -> dict[str, dict[str, float]]:
-    """Fetch the per-attribute Perspective scores stored at ingest, keyed by AT URI.
+) -> dict[str, AttributeScores]:
+    """Fetch the per-attribute scores stored at ingest, keyed by AT URI.
 
     Reads ``posts`` rather than wherever a candidate came from: the quality
-    corpus does not carry the per-attribute map, but the same post in
+    corpus does not carry the per-attribute maps, but the same post in
     ``posts`` does. Posts that are missing or have no scores are omitted.
     """
     if not at_uris:
         return {}
 
-    async with timed(logger, "es_post_perspective_scores", n_uris=len(at_uris)):
+    async with timed(logger, "es_post_attribute_scores", n_uris=len(at_uris)):
         resp = await es.search(
             index=index,
             op="hydrate",
             query={"terms": {"at_uri": at_uris}},
             size=len(at_uris),
-            _source=["at_uri", "perspective_scores"],
+            _source=[
+                "at_uri",
+                "perspective_scores",
+                "constructive_scores",
+                "constructive_model_id",
+            ],
         )
 
-    scores_by_uri: dict[str, dict[str, float]] = {}
+    scores_by_uri: dict[str, AttributeScores] = {}
     for hit in unwrap_es_response(resp).get("hits", {}).get("hits", []):
         src = hit.get("_source") or {}
         at_uri = src.get("at_uri")
-        scores = src.get("perspective_scores")
-        if at_uri and isinstance(scores, dict) and scores:
-            scores_by_uri[at_uri] = scores
+        found: AttributeScores = {}
+        perspective = src.get("perspective_scores")
+        if isinstance(perspective, dict) and perspective:
+            found["perspective_scores"] = perspective
+        constructive = src.get("constructive_scores")
+        if isinstance(constructive, dict) and constructive:
+            found["constructive_scores"] = constructive
+            if model_id := src.get("constructive_model_id"):
+                found["constructive_model_id"] = model_id
+        if at_uri and found:
+            scores_by_uri[at_uri] = found
     return scores_by_uri
 
 
