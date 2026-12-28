@@ -1107,12 +1107,21 @@ service updates and requests whose values already match the saved preferences:
   sequence designated for the next fresh feed load; removing it prevents older
   settings from determining that load and coordinates with concurrent preview
   acceptance. This does not delete all cached previews.
-- After committing, it attempts to delete the user's regular `seen_posts`
-  bucket for the current UTC day, allowing candidates to be reconsidered under
-  the saved settings. The bucket is shared across feeds, so posts seen earlier
-  that day may appear again in other feeds as well. Older daily buckets and raw
-  interaction records remain. This cleanup is best-effort: failures are logged
-  and the preference save still succeeds.
+
+Saving settings no longer deletes any seen_posts records. When a control
+or a prompt with nonzero weight changes, the API reads the latest nonempty,
+unexpired `feed_snapshots` entry for that feed. It stores the organic post URIs
+in `pending_feed_changes` on the user document. If no snapshot is available,
+normal exclusions apply. The exception expires 30 minutes after the last
+effective change. Edits within that window keep the original comparison slate
+and restart the timer. Saving unchanged values does not extend it. Reverting
+all changes cancels it.
+
+The next full Bluesky load of that feed can reconsider those URIs once. They
+remain subject to current retrieval, ranking, and discarded-post exclusions.
+Cursor pages, Explore previews, and one-item checks do not consume the exception.
+Accepting a Settings preview replaces the exception with the exact preview handoff.
+Later refreshes use normal seen history.
 
 ### Debugging Feeds (CLI)
 

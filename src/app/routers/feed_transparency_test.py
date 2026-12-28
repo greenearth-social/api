@@ -1029,10 +1029,6 @@ def test_saved_preview_acceptance_mysky_and_waist_share_one_organic_slate(client
             return_value=preferences,
         ),
         patch(
-            "app.lib.user_preferences.delete_most_recent_seen_bucket",
-            new_callable=AsyncMock,
-        ),
-        patch(
             "app.routers.feed_transparency.generate_feed_preview",
             new_callable=AsyncMock,
             side_effect=generate_preview,
@@ -1533,12 +1529,9 @@ def test_get_preferences_returns_stored_value(mock_get_user, client):
     }
 
 
-@patch("app.lib.user_preferences.delete_most_recent_seen_bucket")
 @patch("app.lib.user_preferences.patch_user_feed_preferences")
 @pytest.mark.parametrize("presumed_pinned", [False, True])
-def test_patch_preferences_updates_only_selected_feed(
-    mock_patch_prefs, mock_delete_seen, client, presumed_pinned
-):
+def test_patch_preferences_updates_only_selected_feed(mock_patch_prefs, client, presumed_pinned):
     mock_patch_prefs.return_value = FeedPreferencesDocument(
         freshness=4,
         purpose=0.65,
@@ -1569,15 +1562,35 @@ def test_patch_preferences_updates_only_selected_feed(
     args = mock_patch_prefs.await_args.args
     assert args[1:3] == ("did:plc:test-user", "best-of-friends")
     assert args[3].model_dump(exclude_none=True) == {"freshness": 4}
-    mock_delete_seen.assert_awaited_once()
 
 
-@patch("app.lib.user_preferences.delete_most_recent_seen_bucket")
+@pytest.mark.parametrize("freshness", [3, 4], ids=["unchanged", "changed"])
+def test_patch_preferences_preserves_seen_history(client, preset_db, freshness):
+    now = datetime(2026, 12, 15, 12, tzinfo=UTC)
+    _store_your_feed(preset_db, {"freshness": 3})
+    seen_buckets = {
+        ("users", PRESET_USER_DOC, "seen_posts", day.strftime("%Y-%m-%d")): {
+            "post_uris": [f"at://did:plc:author/app.bsky.feed.post/{day:%Y%m%d}"],
+            "expires_at": day + timedelta(days=14),
+        }
+        for day in [now, now - timedelta(days=1)]
+    }
+    for path, bucket in seen_buckets.items():
+        preset_db.write(path, bucket, merge=False)
+
+    with patch("app.lib.firestore.datetime", wraps=datetime) as mock_datetime:
+        mock_datetime.now.return_value = now
+        response = client.patch("/api/feeds/preferences/your-feed", json={"freshness": freshness})
+
+    assert response.status_code == 200
+    assert preset_db.user_feed()["freshness"] == freshness
+    for path, bucket in seen_buckets.items():
+        assert preset_db.docs[path] == bucket
+
+
 @patch("app.lib.user_preferences.patch_user_feed_preferences")
 @pytest.mark.parametrize("politics", [0.0, 2.0])
-def test_patch_preferences_updates_politics_for_your_feed(
-    mock_patch_prefs, mock_delete_seen, politics, client
-):
+def test_patch_preferences_updates_politics_for_your_feed(mock_patch_prefs, politics, client):
     mock_patch_prefs.return_value = FeedPreferencesDocument(politics=politics)
 
     response = client.patch(
@@ -1590,16 +1603,14 @@ def test_patch_preferences_updates_politics_for_your_feed(
     args = mock_patch_prefs.await_args.args
     assert args[1:3] == ("did:plc:test-user", "your-feed")
     assert args[3].model_dump(exclude_none=True) == {"politics": politics}
-    mock_delete_seen.assert_awaited_once_with(app.state.firestore, "did:plc:test-user")
 
 
-@patch("app.lib.user_preferences.delete_most_recent_seen_bucket")
 @patch("app.lib.user_preferences.patch_user_feed_preferences")
 @pytest.mark.parametrize("feed_name", ["your-feed", "best-of-friends"])
 @pytest.mark.parametrize("field", ["author_penalty", "topic_penalty"])
 @pytest.mark.parametrize("value", [0.0, 1.0])
 def test_patch_preferences_accepts_penalty_boundaries(
-    mock_patch_prefs, mock_delete_seen, feed_name, field, value, client
+    mock_patch_prefs, feed_name, field, value, client
 ):
     mock_patch_prefs.return_value = FeedPreferencesDocument.model_validate({field: value})
 
@@ -1613,16 +1624,12 @@ def test_patch_preferences_accepts_penalty_boundaries(
     args = mock_patch_prefs.await_args.args
     assert args[1:3] == ("did:plc:test-user", feed_name)
     assert args[3].model_dump(exclude_none=True) == {field: value}
-    mock_delete_seen.assert_awaited_once_with(app.state.firestore, "did:plc:test-user")
 
 
-@patch("app.lib.user_preferences.delete_most_recent_seen_bucket")
 @patch("app.lib.user_preferences.patch_user_feed_preferences")
 @pytest.mark.parametrize("feed_name", ["your-feed", "best-of-friends"])
 @pytest.mark.parametrize("purpose", [0.0, 1.0])
-def test_patch_preferences_accepts_pure_purpose(
-    mock_patch_prefs, mock_delete_seen, feed_name, purpose, client
-):
+def test_patch_preferences_accepts_pure_purpose(mock_patch_prefs, feed_name, purpose, client):
     mock_patch_prefs.return_value = FeedPreferencesDocument(purpose=purpose)
 
     response = client.patch(
@@ -1635,7 +1642,6 @@ def test_patch_preferences_accepts_pure_purpose(
     args = mock_patch_prefs.await_args.args
     assert args[1:3] == ("did:plc:test-user", feed_name)
     assert args[3].model_dump(exclude_none=True) == {"purpose": purpose}
-    mock_delete_seen.assert_awaited_once_with(app.state.firestore, "did:plc:test-user")
 
 
 @patch("app.lib.user_preferences.patch_user_feed_preferences")
@@ -1660,24 +1666,6 @@ def test_patch_preferences_rejects_out_of_range_purpose(mock_patch_prefs, purpos
 
     assert response.status_code == 422
     mock_patch_prefs.assert_not_awaited()
-
-
-@patch("app.lib.user_preferences.delete_most_recent_seen_bucket")
-@patch("app.lib.user_preferences.patch_user_feed_preferences")
-def test_patch_preferences_succeeds_when_seen_cleanup_fails(
-    mock_patch_prefs, mock_delete_seen, client
-):
-    mock_patch_prefs.return_value = FeedPreferencesDocument(freshness=4, purpose=0.65)
-    mock_delete_seen.side_effect = RuntimeError("cleanup unavailable")
-
-    response = client.patch(
-        "/api/feeds/preferences/best-of-friends",
-        json={"freshness": 4},
-    )
-
-    assert response.status_code == 200
-    assert response.json() == {"freshness": 4, "purpose": 0.65}
-    mock_delete_seen.assert_awaited_once()
 
 
 @patch("app.lib.user_preferences.patch_user_feed_preferences")
@@ -1712,11 +1700,8 @@ def test_patch_preferences_rejects_out_of_range(mock_patch_prefs, client):
         },
     ],
 )
-@patch("app.lib.user_preferences.delete_most_recent_seen_bucket")
 @patch("app.lib.user_preferences.patch_user_feed_preferences")
-def test_patch_preferences_accepts_atomic_source_weights(
-    mock_patch_prefs, mock_delete_seen, weight_values, client
-):
+def test_patch_preferences_accepts_atomic_source_weights(mock_patch_prefs, weight_values, client):
     from ..documents import FeedPreferencesDocument, SourceWeightsDocument
 
     weights = SourceWeightsDocument(**weight_values)
@@ -2081,6 +2066,7 @@ def test_get_feed_detail_diverse_pipeline_metadata(mock_get_snapshot, mock_hydra
 
 PRESET_USER_DOC = "test-user"
 PRESET_PREVIEW_ID = "preset-preview"
+PREVIOUS_DELIVERED_ITEMS = ["at://author/post/previous-1", "at://author/post/previous-2"]
 
 
 class _FakeFirestore:
@@ -2165,15 +2151,23 @@ def preset_db(client, monkeypatch) -> _FakeFirestore:
     db = _FakeFirestore()
     app.state.firestore = db
     monkeypatch.setattr("app.lib.firestore.async_transactional", lambda fn: fn)
+    monkeypatch.setattr(
+        "app.lib.firestore._last_delivered_items",
+        AsyncMock(return_value=PREVIOUS_DELIVERED_ITEMS),
+    )
     monkeypatch.setattr("app.lib.user_preferences.record_feed_settings_state", AsyncMock())
     return db
 
 
 def _store_your_feed(db: _FakeFirestore, values: dict) -> None:
-    db.docs[("users", PRESET_USER_DOC)] = {
-        "user_did": "did:plc:test-user",
-        "feed_preferences": {"your-feed": values},
-    }
+    db.write(
+        ("users", PRESET_USER_DOC),
+        {
+            "user_did": "did:plc:test-user",
+            "feed_preferences": {"your-feed": values},
+        },
+        merge=False,
+    )
 
 
 @pytest.fixture
@@ -2213,6 +2207,7 @@ def preset_preview(preset_db, monkeypatch) -> AsyncMock:
 def test_preset_round_trips_preview_save_accept_and_get(client, preset_db, preset_preview):
     from ..lib.feed_cache import FEED_CACHE_COLLECTION
 
+    _store_your_feed(preset_db, _preset_json("balanced"))
     picked = _preset_json(preset="calmer")
 
     created = client.post("/api/feeds/your-feed/preview", json=picked)
@@ -2225,6 +2220,8 @@ def test_preset_round_trips_preview_save_accept_and_get(client, preset_db, prese
     assert saved.status_code == 200
     assert saved.json() == picked
     assert preset_db.user_feed()["preset"] == "calmer"
+    pending = preset_db.docs[("users", PRESET_USER_DOC)]["pending_feed_changes"]["your-feed"]
+    assert pending["items"] == PREVIOUS_DELIVERED_ITEMS
 
     accepted = client.post(
         f"/api/feeds/your-feed/previews/{PRESET_PREVIEW_ID}/accept",
@@ -2233,12 +2230,84 @@ def test_preset_round_trips_preview_save_accept_and_get(client, preset_db, prese
     assert accepted.status_code == 200
     assert accepted.json()["preferences"] == picked
     assert preset_db.user_feed()["preset"] == "calmer"
+    assert preset_db.docs[("users", PRESET_USER_DOC)]["pending_feed_changes"]["your-feed"] is None
 
     read = client.get("/api/feeds/preferences")
     assert read.status_code == 200
     assert read.json()["feeds"]["your-feed"] == picked
     assert "preset" not in read.json()["feeds"]["random"]
     assert preset_db.user_feed()["preset"] == "calmer"
+
+
+@patch("app.lib.firestore.datetime", wraps=datetime)
+def test_consecutive_edits_keep_original_slate_until_full_undo(clock, client, preset_db):
+    start = datetime(2026, 12, 17, 12, tzinfo=UTC)
+    clock.now.return_value = start
+    baseline = _preset_json("balanced")
+    _store_your_feed(preset_db, baseline)
+    user_path = ("users", PRESET_USER_DOC)
+
+    changed = client.patch("/api/feeds/preferences/your-feed", json={"freshness": 3})
+    assert changed.status_code == 200
+    pending = UserDocument.model_validate(preset_db.docs[user_path]).pending_feed_changes[
+        "your-feed"
+    ]
+    assert pending is not None
+    assert pending.previous_preferences == FeedPreferencesDocument.model_validate(baseline)
+    assert pending.items == PREVIOUS_DELIVERED_ITEMS
+
+    # The duplicate save at minute 25 must not extend the window. At minute 35
+    # the comparison is still active because of the actual edit at minute 20.
+    for minute, body, last_edit in [
+        (20, {"purpose": 0.9}, 20),
+        (25, {"purpose": 0.9}, 20),
+        (35, {"freshness": baseline["freshness"]}, 35),
+    ]:
+        clock.now.return_value = start + timedelta(minutes=minute)
+        saved = client.patch("/api/feeds/preferences/your-feed", json=body)
+        assert saved.status_code == 200
+        assert (
+            UserDocument.model_validate(preset_db.docs[user_path]).pending_feed_changes["your-feed"]
+            == pending.model_copy(update={"changed_at": start + timedelta(minutes=last_edit)})
+        )
+
+    undone = client.patch("/api/feeds/preferences/your-feed", json=baseline)
+    assert undone.status_code == 200
+    assert preset_db.docs[user_path]["pending_feed_changes"]["your-feed"] is None
+
+
+@patch("app.lib.firestore.datetime", wraps=datetime)
+def test_edit_after_expiration_starts_a_new_comparison(clock, client, preset_db):
+    start = datetime(2026, 12, 17, 12, tzinfo=UTC)
+    clock.now.return_value = start
+    _store_your_feed(preset_db, {"freshness": 5})
+    url = "/api/feeds/preferences/your-feed"
+    assert client.patch(url, json={"freshness": 3}).status_code == 200
+
+    clock.now.return_value = start + timedelta(minutes=30)
+    with patch("app.lib.firestore._last_delivered_items", return_value=["at://newer"]):
+        assert client.patch(url, json={"freshness": 2}).status_code == 200
+
+    pending = preset_db.docs[("users", PRESET_USER_DOC)]["pending_feed_changes"]["your-feed"]
+    assert pending["items"] == ["at://newer"]
+    assert pending["previous_preferences"]["freshness"] == 3
+    assert pending["changed_at"] == clock.now.return_value
+
+
+@pytest.mark.parametrize(
+    ("stored_preset", "preset"),
+    [(None, None), (None, "calmer"), ("calmer", None)],
+    ids=["same-controls", "add-preset-label", "remove-preset-label"],
+)
+def test_saves_without_control_changes_do_not_reopen_previous_slate(
+    client, preset_db, stored_preset, preset
+):
+    _store_your_feed(preset_db, _preset_json(preset=stored_preset))
+
+    saved = client.patch("/api/feeds/preferences/your-feed", json=_preset_json(preset=preset))
+
+    assert saved.status_code == 200
+    assert preset_db.docs[("users", PRESET_USER_DOC)].get("pending_feed_changes", {}) == {}
 
 
 @pytest.mark.parametrize(

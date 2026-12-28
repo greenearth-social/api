@@ -19,6 +19,7 @@ from .firestore import (
     USERS_COLLECTION,
     get_latest_llm_query_vector,
     get_llm_query_vector,
+    pending_feed_change_update,
     user_doc_id,
 )
 
@@ -83,10 +84,20 @@ async def save_fitted_llm_prompt(
     @async_transactional
     async def _save(transaction) -> LlmQueryVectorDocument:
         snapshot = await user_ref.get(transaction=transaction)
-        state = _state(snapshot.to_dict() if snapshot.exists else None)
+        data = snapshot.to_dict() if snapshot.exists else None
+        state = _state(data)
         revision = state.revision if state is not None else 0
         if revision != expected_revision:
             raise PromptChangedError
+        user = UserDocument.model_validate(data) if data is not None else None
+        preferences = resolve_feed_preferences(user, "your-feed")
+        assert preferences.source_weights is not None
+        pending_update = {}
+        # A fitted prompt changes candidates only while its source has a share.
+        if preferences.source_weights.llm > 0:
+            pending_update = await pending_feed_change_update(
+                db, user, "your-feed", preferences, prompt_changed=True
+            )
         transaction.set(vector_ref, record.model_dump())
         transaction.set(
             user_ref,
@@ -98,6 +109,7 @@ async def save_fitted_llm_prompt(
                 },
                 "created_by_load_test": False,
                 "updated_at": now,
+                **pending_update,
             },
             merge=True,
         )
@@ -154,6 +166,11 @@ async def remove_llm_prompt(
         updated = preferences.model_copy(
             update={"source_weights": without_prompt_weight(preferences.source_weights)}
         )
+        pending_update = {}
+        if updated.source_weights != preferences.source_weights:
+            pending_update = await pending_feed_change_update(
+                db, user, "your-feed", updated, prompt_changed=active_key is not None
+            )
         revision = state.revision if state is not None else 0
         # An idempotent retry must not invalidate a fit started after the first removal.
         if active_key is not None or state is None:
@@ -166,6 +183,7 @@ async def remove_llm_prompt(
                 "feed_preferences": {"your-feed": updated.model_dump(exclude_none=True)},
                 "created_by_load_test": False,
                 "updated_at": datetime.now(UTC),
+                **pending_update,
             },
             merge=True,
         )

@@ -72,6 +72,15 @@ class FeedPreferencesDocument(BaseModel):
     preset: str | None = None
 
 
+class PendingFeedChangeDocument(BaseModel):
+    """The original slate and controls for a series of edits before the next full load."""
+
+    changed_at: datetime = Field(description="Time of the last effective settings change.")
+    previous_preferences: FeedPreferencesDocument
+    previous_prompt_revision: int | None = None
+    items: list[str] = Field(description="Organic posts delivered before the first edit.")
+
+
 class LlmPromptStateDocument(BaseModel):
     """Explicit activation state; an absent state keeps legacy newest-vector behavior."""
 
@@ -137,6 +146,10 @@ class UserDocument(BaseModel):
     feed_preferences: dict[str, FeedPreferencesDocument] = Field(
         default_factory=dict,
         description="Per-feed control values keyed by canonical feed name.",
+    )
+    pending_feed_changes: dict[str, PendingFeedChangeDocument | None] = Field(
+        default_factory=dict,
+        description="Per-feed changes awaiting a one-time comparison with the last served slate.",
     )
     survey_post_last_seen_at: datetime | None = Field(
         default=None,

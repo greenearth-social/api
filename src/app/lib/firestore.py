@@ -32,11 +32,13 @@ from ..documents import (
     GeneratorDiagnostic,
     InteractionDocument,
     LlmQueryVectorDocument,
+    PendingFeedChangeDocument,
     RedirectDocument,
     StoredSlateDocument,
     UserDocument,
 )
 from ..feed_presets import reported_preset
+from ..feeds import FEEDS
 from .feed_cache import FEED_CACHE_COLLECTION
 from .feed_preferences import preference_source, resolve_feed_preferences
 from .telemetry import firestore_op
@@ -55,6 +57,7 @@ MAX_FEED_SNAPSHOT_ITEMS = 500
 MAX_FEED_SNAPSHOT_DOCUMENTS = 100
 FIRESTORE_WRITE_BATCH_LIMIT = 500
 POST_SEEN_WINDOW_DAYS = 7
+SEEN_EXEMPTION_WINDOW = timedelta(minutes=30)
 
 # Suffix appended to a daily-bucket document ID (``YYYY-MM-DD``) for load-test
 # traffic. Test buckets live in the same subcollection as real ones so the
@@ -492,6 +495,72 @@ async def set_user_preferences(
     )
 
 
+async def _last_delivered_items(db: AsyncClient, user_did: str, feed_name: str) -> list[str]:
+    """Read only the delivered URIs, skipping empty loads and other feeds."""
+    try:
+        query = (
+            db.collection(USERS_COLLECTION)
+            .document(user_doc_id(user_did))
+            .collection(FEED_SNAPSHOTS_COLLECTION)
+            .order_by("generated_at", direction=Query.DESCENDING)
+            .select(["feed_name", "items", "expires_at"])
+        )
+        async for snapshot in query.stream():
+            data = snapshot.to_dict()
+            if not data or data.get("feed_name") != feed_name or not data.get("items"):
+                continue
+            # Firestore's TTL cleanup may not have removed an expired snapshot yet.
+            return data["items"] if data["expires_at"] > datetime.now(UTC) else []
+    except Exception:
+        # A missing comparison must never prevent a settings save.
+        logger.exception("Failed to read previous slate for '%s' on '%s'", user_did, feed_name)
+    return []
+
+
+async def pending_feed_change_update(
+    db: AsyncClient,
+    user: UserDocument | None,
+    feed_name: str,
+    updated: FeedPreferencesDocument,
+    *,
+    prompt_changed: bool = False,
+) -> dict:
+    """Fields to merge into the same user write as a control or active prompt change."""
+    if user is None or not FEEDS[feed_name].exclude_seen_posts:
+        return {}
+    previous = resolve_feed_preferences(user, feed_name)
+    controls = updated.model_copy(update={"preset": None})
+    if controls == previous and not prompt_changed:
+        return {}
+
+    # Within the comparison window, edits refresh only the timestamp. After
+    # inactivity, start a new comparison against the latest delivered slate.
+    now = datetime.now(UTC)
+    revision = user.llm_prompt_state.revision if user.llm_prompt_state else 0
+    pending = user.pending_feed_changes.get(feed_name)
+    if pending is not None and now < pending.changed_at + SEEN_EXEMPTION_WINDOW:
+        same_prompt = pending.previous_prompt_revision is None or (
+            not prompt_changed and revision == pending.previous_prompt_revision
+        )
+        if controls == pending.previous_preferences and same_prompt:
+            return {"pending_feed_changes": {feed_name: None}}
+        return {"pending_feed_changes": {feed_name: {"changed_at": now}}}
+
+    items = await _last_delivered_items(db, user.user_did, feed_name)
+    if not items:
+        return {"pending_feed_changes": {feed_name: None}} if pending else {}
+    pending = PendingFeedChangeDocument(
+        changed_at=now,
+        previous_preferences=previous,
+        previous_prompt_revision=(
+            revision if previous.source_weights and previous.source_weights.llm else None
+        ),
+        items=items,
+    )
+    # Include nulls so a merge also clears an expired comparison's prompt revision.
+    return {"pending_feed_changes": {feed_name: pending.model_dump()}}
+
+
 async def patch_user_feed_preferences(
     db: AsyncClient,
     user_did: str,
@@ -537,6 +606,7 @@ async def patch_user_feed_preferences(
                 },
                 "created_by_load_test": False,
                 "updated_at": datetime.now(UTC),
+                **await pending_feed_change_update(db, user, feed_name, updated),
             },
             merge=True,
         )
@@ -547,6 +617,34 @@ async def patch_user_feed_preferences(
         return updated.model_copy(update={"preset": reported_preset(feed_name, updated)})
 
     return await _patch(transaction)
+
+
+async def claim_seen_exemption(
+    db: AsyncClient,
+    user_did: str,
+    feed_name: str,
+    pending: PendingFeedChangeDocument,
+    preferences: FeedPreferencesDocument,
+) -> bool:
+    """Only one fresh request using the current controls may reconsider the old slate."""
+    ref = db.collection(USERS_COLLECTION).document(user_doc_id(user_did))
+
+    @async_transactional
+    async def _claim(transaction) -> bool:
+        snapshot = await ref.get(transaction=transaction)
+        if not snapshot.exists:
+            return False
+        user = UserDocument.model_validate(snapshot.to_dict())
+        if (
+            user.pending_feed_changes.get(feed_name) != pending
+            or resolve_feed_preferences(user, feed_name) != preferences
+        ):
+            return False
+        # Consume expired entries too, without making their posts eligible.
+        transaction.set(ref, {"pending_feed_changes": {feed_name: None}}, merge=True)
+        return datetime.now(UTC) < pending.changed_at + SEEN_EXEMPTION_WINDOW
+
+    return await _claim(db.transaction())
 
 
 class StaleFeedPreviewError(Exception):
@@ -666,6 +764,9 @@ async def accept_feed_preview(
         )
 
         transaction.set(cache_ref, accepted_cache.model_dump())
+        # The accepted sequence replaces the one-time comparison on the next load.
+        if user is not None and user.pending_feed_changes.get(feed_name):
+            transaction.set(user_ref, {"pending_feed_changes": {feed_name: None}}, merge=True)
         transaction.set(
             accepted_ref,
             AcceptedFeedSlateDocument(
@@ -1183,24 +1284,6 @@ async def get_recent_seen_uris(
 ) -> list[str]:
     """Return the user's most-recently-seen post URIs, de-duped and capped."""
     return await _get_recent_bucket_uris(db, user_did, SEEN_POSTS_COLLECTION, max_uris)
-
-
-async def delete_most_recent_seen_bucket(db: AsyncClient, user_did: str) -> None:
-    """Delete the current UTC day's seen-posts bucket for the user.
-
-    Idempotent: no-op if the bucket does not exist. Called on settings changes so
-    the user sees fresh candidates after adjusting their feed controls; repeated
-    settings changes within the same day are safe because the document is already
-    gone after the first call.
-    """
-    bucket_id = datetime.now(UTC).strftime("%Y-%m-%d")
-    ref = (
-        db.collection(USERS_COLLECTION)
-        .document(user_doc_id(user_did))
-        .collection(SEEN_POSTS_COLLECTION)
-        .document(bucket_id)
-    )
-    await ref.delete()
 
 
 async def record_discarded_posts(
