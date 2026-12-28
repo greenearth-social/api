@@ -27,12 +27,13 @@ CANDIDATE_SOURCE_FIELDS = [
     "like_count",           # used for popularity scoring
     "topic_scores",         # used for politics multiplier
     # Combined score computed at ingest (ingex), so the perspective ranker does
-    # not have to call DiD on the serving path. Two fields, not one: a post
-    # stamped with `perspective_scored_at` and no score is one Perspective could
-    # not rate, and is not sent for live scoring; a post with neither is. See
-    # lib/perspective.score_candidates.
+    # not have to call DiD on the serving path. The others say whether to trust
+    # the score, or to ask for one if it is missing: see
+    # lib/perspective._stored_score.
     "combined_perspective_score",
+    "combined_perspective_score_metadata.model_id",
     "perspective_scored_at",
+    "language",
 ]
 
 
@@ -83,6 +84,8 @@ def candidate_post_from_hit(
         external_embed.get("uri") if isinstance(external_embed, dict) else None
     )
 
+    score_metadata = src.get("combined_perspective_score_metadata") or {}
+
     return CandidatePost(
         author_did=src.get("author_did"),
         at_uri=src.get("at_uri"),
@@ -98,5 +101,7 @@ def candidate_post_from_hit(
         like_count=src.get("like_count"),
         politics_score=politics_score_from_source(src),
         combined_perspective_score=src.get("combined_perspective_score"),
+        combined_perspective_model_id=score_metadata.get("model_id"),
         perspective_scored_at=src.get("perspective_scored_at"),
+        language=src.get("language"),
     )

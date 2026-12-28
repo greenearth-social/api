@@ -108,7 +108,21 @@ class CandidatePost(BaseModel):
         default=None,
         description="Conversational-quality score in [0, 1], precomputed at ingest from "
         "`perspective_scores` if they are complete, otherwise from `constructive_scores`. "
-        "None when the post has not been scored, or was found to be unscorable.",
+        "None when the post has not been scored, or was found to be unscorable. The "
+        "`perspective` ranker ignores a score that is not Perspective's own unless "
+        "`language` is `en`.",
+    )
+    combined_perspective_model_id: str | None = Field(
+        default=None,
+        description="Model whose attributes `combined_perspective_score` was computed from: "
+        "`perspective`, or another scorer's version such as `keepmesane-v1`. None on older "
+        "posts, whose scores are all Perspective's.",
+    )
+    language: str | None = Field(
+        default=None,
+        description="Language of the post text as detected at ingest (ISO 639-1), or `und` if "
+        "it could not be told. Reliable for telling English from other languages, less so "
+        "between similar ones. None on posts ingested before it was recorded.",
     )
     perspective_scored_at: str | None = Field(
         default=None,
@@ -131,7 +145,8 @@ class CandidatePost(BaseModel):
         default=None,
         description="Raw attribute scores in [0, 1] from the model named in "
         "`constructive_model_id`, under the same attribute names as `perspective_scores`. "
-        "Covers posts in any language. The two models' scores are not interchangeable. "
+        "Covers posts in any language, but is much less reliable outside English. The two "
+        "models' scores are not interchangeable. "
         "Only returned with `detail: complete`; None otherwise, and when the post has not "
         "been scored or was unscorable.",
     )

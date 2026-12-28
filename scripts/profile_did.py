@@ -63,6 +63,7 @@ async def _main_async(n_candidates: int, profile_dir: Path) -> None:
         CandidatePost(
             at_uri=f"at://profile/synthetic/{i}",
             content=f"Synthetic profiling candidate #{i} with enough text to score.",
+            language="en",
             score=0.0,
             minilm_l12_embedding=None,
             generator_name="profile_did",

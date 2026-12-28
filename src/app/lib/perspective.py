@@ -3,9 +3,9 @@
 The score is a weighted sum of Perspective attributes. ingest computes it for
 nearly every post; posts it missed are scored here, at request time, with
 Dignity in Difference (:mod:`app.lib.did`), whose model reproduces the same
-attributes. Google's Perspective API itself shuts down on 2026-12-31 and is no
-longer called; the name stays because the ranker, feed configs and stored fields
-use it.
+attributes. We trust it only for English. Google's Perspective API itself shuts
+down on 2026-12-31 and is no longer called; the name stays because the ranker,
+feed configs and stored fields use it.
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ _TEXTS_PER_REQUEST = 32
 def get_metric_collector():
     """Indirection point so tests can monkeypatch at module level."""
     from .metrics import get_metric_collector as _get
+
     return _get()
 
 
@@ -124,29 +125,26 @@ def _prc_score(attr: dict[str, float], weights: dict[str, float] = _PRC_WEIGHTS)
 def _stored_score(c: CandidatePost) -> tuple[bool, float | None]:
     """Resolve a candidate against what ingest already computed.
 
-    Returns ``(resolved, score)``. ``resolved`` means no API call is needed —
-    either because a score is stored, or because ingest established the post
-    cannot be scored at all.
+    Returns ``(resolved, score)``. ``resolved`` means no DiD call is needed,
+    because there is a usable score or because the post should not have one. A
+    post without a score is ranked neutrally: `run_predict` fills in the median.
 
-    The three document states are distinct on purpose (see ingex's
-    megastream_ingest README):
+    - A score from Perspective is used as it is.
+    - A score from DiD is used only for English posts. In other languages DiD
+      agrees much less well with Perspective, which never gave those posts a
+      combined score either (ingex#579).
+    - With no score, only a post known to be English is worth a live DiD call,
+      and not if ``perspective_scored_at`` is set: Perspective declined it.
 
-    - a stored score: use it, this is the whole point;
-    - ``perspective_scored_at`` with no score: Perspective saw the post and
-      could not fully score it — no text, or a non-English language. ingest now
-      gives those posts DiD's score instead, so the ones left are older posts
-      and any that ingest's own DiD call missed. DiD could score the non-English
-      ones here, but every older one would then cost a live call on every
-      request, so they stay unscored; ingex's backfill_did is how to fill them;
-    - neither: never scored. Fall through to the live call, exactly as before
-      any of this existed.
-
-    That last case is what makes the api safe to deploy before, after, or
-    without the ingest half: absent fields are already the miss path.
+    ``language`` is absent on posts from before ingest recorded it. They are
+    treated like any other post not known to be English.
     """
+    is_english = c.language == "en"
     if c.combined_perspective_score is not None:
-        return True, c.combined_perspective_score
-    if c.perspective_scored_at:
+        # Scores from before the model was recorded are all Perspective's.
+        from_perspective = c.combined_perspective_model_id in (None, "perspective")
+        return True, c.combined_perspective_score if from_perspective or is_english else None
+    if c.perspective_scored_at or not is_english:
         return True, None
     return False, None
 
@@ -181,10 +179,7 @@ async def _score_live(candidates: list[CandidatePost]) -> dict[str, float | None
 
     client = did.get_client()
     results = await asyncio.gather(
-        *(
-            client.score([c.content or "" for c in batch], list(_PRC_WEIGHTS))
-            for batch in batches
-        ),
+        *(client.score([c.content or "" for c in batch], list(_PRC_WEIGHTS)) for batch in batches),
         return_exceptions=True,
     )
 
@@ -226,10 +221,10 @@ def _record_degradation(cause: Exception) -> None:
 async def score_candidates(candidates: list[CandidatePost]) -> dict[str, float | None]:
     """Return combined scores for *candidates*, keyed by ``at_uri``.
 
-    Scores computed at ingest are read straight off the candidate; only posts
-    without one are sent to DiD. A post with no text, or that DiD could not
-    score, gets a missing score of None. Every candidate with an ``at_uri`` is
-    returned — none are dropped.
+    Scores computed at ingest are read straight off the candidate; only English
+    posts without one are sent to DiD. A post that is not English, has no text,
+    or that DiD could not score, gets a missing score of None unless Perspective
+    scored it. Every candidate with an ``at_uri`` is returned — none are dropped.
     """
     if not candidates:
         return {}

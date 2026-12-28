@@ -183,7 +183,7 @@ def _http_error(status: int) -> aiohttp.ClientResponseError:
 
 
 def _unscored(uri: str, content: str | None = "text 0.4") -> CandidatePost:
-    return CandidatePost(at_uri=uri, content=content)
+    return CandidatePost(at_uri=uri, content=content, language="en")
 
 
 def _stored(uri: str, score: float) -> CandidatePost:
@@ -205,8 +205,6 @@ class TestStoredScores:
         monkeypatch.setattr(did, "get_client", MagicMock(side_effect=AssertionError("called")))
         candidates = [_stored("at://a/1", 0.73), _unscorable("at://a/2")]
 
-        # The unscorable post stays unscored: DiD could rate it, but older
-        # non-English posts would then cost a live call on every request.
         assert asyncio.run(score_candidates(candidates)) == {"at://a/1": 0.73, "at://a/2": None}
 
     def test_zero_is_a_score_not_a_miss(self, use_client):
@@ -237,6 +235,50 @@ class TestStoredScores:
         # metric measures.
         assert collector.value("did.score.cached_count") == 2
         assert collector.value("did.score.live_count") == 2
+
+
+class TestLanguage:
+    """DiD is trusted only for English. Perspective made that call itself, by
+    never giving other posts a combined score."""
+
+    @pytest.mark.parametrize(
+        ("model_id", "language", "expected"),
+        [
+            ("keepmesane-v1", "en", 0.7),
+            ("keepmesane-v1", "tr", None),
+            ("keepmesane-v1", "und", None),
+            ("keepmesane-v1", None, None),
+            # Perspective's own scores do not depend on our detection.
+            ("perspective", "tr", 0.7),
+            ("perspective", None, 0.7),
+            (None, None, 0.7),
+        ],
+    )
+    def test_stored_score(self, model_id, language, expected, use_client):
+        client = use_client()
+        candidate = CandidatePost(
+            at_uri="at://a/1",
+            content="text 0.9",
+            combined_perspective_score=0.7,
+            combined_perspective_model_id=model_id,
+            language=language,
+        )
+        assert asyncio.run(score_candidates([candidate])) == {"at://a/1": expected}
+        assert client.batches == []
+
+    def test_only_english_is_scored_live(self, use_client):
+        client = use_client()
+        candidates = [
+            CandidatePost(at_uri=f"at://a/{language}", content="text 0.4", language=language)
+            for language in ("en", "tr", "und", None)
+        ]
+        assert asyncio.run(score_candidates(candidates)) == {
+            "at://a/en": _expected(0.4),
+            "at://a/tr": None,
+            "at://a/und": None,
+            "at://a/None": None,
+        }
+        assert client.batches == [["text 0.4"]]
 
 
 class TestLiveScoring:
