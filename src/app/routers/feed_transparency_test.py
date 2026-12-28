@@ -1480,7 +1480,7 @@ def test_get_preferences_returns_default_for_new_user(mock_get_user, client):
                 "purpose": 0.5,
                 "author_penalty": 0.7,
                 "topic_penalty": 0.7,
-                "llm_filter": 0.5,
+                "llm_filter": 1.0,
             },
             "best-of-friends": {
                 "freshness": 5,
@@ -1523,7 +1523,7 @@ def test_get_preferences_returns_stored_value(mock_get_user, client):
             "purpose": 0.65,
             "author_penalty": 0.7,
             "topic_penalty": 0.7,
-            "llm_filter": 0.5,
+            "llm_filter": 1.0,
         },
         "best-of-friends": {
             "freshness": 3,
@@ -2159,12 +2159,7 @@ def _preset_json(key: str = "calmer", **changes) -> dict:
 
     definition = preset_definition("your-feed", key)
     assert definition is not None
-    # A full set of controls: the preset's values plus the one no preset sets.
-    return {**definition.model_dump(mode="json", exclude_none=True), "llm_filter": 0.5, **changes}
-
-
-def _without(values: dict, field: str) -> dict:
-    return {name: value for name, value in values.items() if name != field}
+    return {**definition.model_dump(mode="json", exclude_none=True), **changes}
 
 
 @pytest.fixture
@@ -2443,7 +2438,7 @@ def test_get_presets_returns_the_four_definitions_in_display_order(client):
     assert response.json() == {
         "feeds": {
             "your-feed": [
-                {"key": key, "preferences": _without(_preset_json(key), "llm_filter")}
+                {"key": key, "preferences": _preset_json(key)}
                 for key in ("calmer", "people", "ideas", "balanced")
             ]
         }

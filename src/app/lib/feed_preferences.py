@@ -29,8 +29,9 @@ CONTROL_DEFAULTS: dict[FeedControlName, int | float | bool | SourceWeightsDocume
     "purpose": 0.5,
     "author_penalty": 0.7,
     "topic_penalty": 0.7,
-    # "Fewer" by default (#566) so a freshly fitted prompt shows an effect at once.
-    "llm_filter": 0.5,
+    # No change until the person moves it (#566); the frontend moves it to
+    # "Fewer" when a prompt is first fitted.
+    "llm_filter": 1.0,
 }
 
 

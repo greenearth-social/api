@@ -8074,5 +8074,5 @@ def test_llm_filter_reaches_the_rank_template_only_with_an_active_prompt(state, 
     # The shared template is never mutated.
     assert FEEDS["your-feed"].rank_request_template is not None
     assert FEEDS["your-feed"].rank_request_template.llm_filter == 1.0
-    assert _configured_generation("your-feed", None).effective_preferences.llm_filter == 0.5
+    assert _configured_generation("your-feed", None).effective_preferences.llm_filter == 1.0
     assert "llm_filter" not in FEEDS["best-of-friends"].controls

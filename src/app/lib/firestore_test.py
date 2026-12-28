@@ -2261,8 +2261,7 @@ def _preset_bundle(key: str = "calmer", **changes) -> FeedPreferencesDocument:
 
     definition = preset_definition("your-feed", key)
     assert definition is not None
-    # A full set of saved controls: the preset's values plus the one no preset sets.
-    return definition.model_copy(update={"llm_filter": 0.5, **changes})
+    return definition.model_copy(update=changes)
 
 
 def _preset_patch_db(stored_user: dict | None) -> tuple[MagicMock, MagicMock]:
