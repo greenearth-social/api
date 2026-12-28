@@ -234,17 +234,17 @@ class MinuteQuota:
 
 
 # DiD's limits count texts, and per account, so prod ingest, stage ingest,
-# backfills and this api all draw on the same 100 texts/s. The split, whose
+# backfills and this api all draw on the same 200 texts/s. The split, whose
 # canonical copy is the DiDTPS comment in ingex's internal/common/config.go:
 #
-#     prod ingest    75/s
-#     stage ingest    5/s
-#     api, backfills 20/s   this limiter, plus backfill_did's --tps
+#     prod ingest    150/s
+#     stage ingest    10/s
+#     api, backfills  40/s   this limiter, plus backfill_did's --tps
 #
 # Serving's slice is small because ingest scores nearly every post before it is
 # a candidate. It is also inexact: this counts per process, and the api runs
 # several, so the true ceiling is a multiple of it.
-quota = MinuteQuota(int(os.environ.get("GE_DID_TPM", "1200")))
+quota = MinuteQuota(int(os.environ.get("GE_DID_TPM", "2400")))
 outage_pause = OutagePause()
 
 _client: DiDClient | None = None
