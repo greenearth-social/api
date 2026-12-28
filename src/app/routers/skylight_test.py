@@ -78,6 +78,8 @@ def test_search_returns_embedding():
                 "combined_perspective_score": None,
                 "perspective_scored_at": None,
                 "perspective_scores": None,
+                "constructive_scores": None,
+                "constructive_model_id": None,
             }
         ]
     }

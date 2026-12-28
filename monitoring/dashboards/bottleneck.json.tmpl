@@ -405,7 +405,7 @@
         "width": 4,
         "height": 8,
         "widget": {
-          "title": "Perspective scoring latency and failures per minute",
+          "title": "DiD scoring latency and failures per minute",
           "xyChart": {
             "dataSets": [
               {
@@ -413,7 +413,7 @@
                 "targetAxis": "Y1",
                 "legendTemplate": "p95 duration",
                 "timeSeriesQuery": {
-                  "prometheusQuery": "histogram_quantile(0.95, sum by (le)(rate({__name__=\"custom.googleapis.com/greenearth-api/perspective.score.duration_ms_bucket\", monitored_resource=\"generic_task\", namespace=\"${NAMESPACE}\"}[5m])))"
+                  "prometheusQuery": "histogram_quantile(0.95, sum by (le)(rate({__name__=\"custom.googleapis.com/greenearth-api/did.score.duration_ms_bucket\", monitored_resource=\"generic_task\", namespace=\"${NAMESPACE}\"}[5m])))"
                 }
               },
               {
@@ -421,7 +421,7 @@
                 "targetAxis": "Y1",
                 "legendTemplate": "p50 duration",
                 "timeSeriesQuery": {
-                  "prometheusQuery": "histogram_quantile(0.5, sum by (le)(rate({__name__=\"custom.googleapis.com/greenearth-api/perspective.score.duration_ms_bucket\", monitored_resource=\"generic_task\", namespace=\"${NAMESPACE}\"}[5m])))"
+                  "prometheusQuery": "histogram_quantile(0.5, sum by (le)(rate({__name__=\"custom.googleapis.com/greenearth-api/did.score.duration_ms_bucket\", monitored_resource=\"generic_task\", namespace=\"${NAMESPACE}\"}[5m])))"
                 }
               },
               {
@@ -429,7 +429,7 @@
                 "targetAxis": "Y2",
                 "legendTemplate": "failures/min status_code=${metric.labels.status_code}",
                 "timeSeriesQuery": {
-                  "prometheusQuery": "60 * sum by (status_code)(rate({__name__=\"custom.googleapis.com/greenearth-api/perspective.score.failure_count\", monitored_resource=\"generic_task\", namespace=\"${NAMESPACE}\"}[5m]))"
+                  "prometheusQuery": "60 * sum by (status_code)(rate({__name__=\"custom.googleapis.com/greenearth-api/did.score.failure_count\", monitored_resource=\"generic_task\", namespace=\"${NAMESPACE}\"}[5m]))"
                 }
               }
             ],
@@ -602,9 +602,9 @@
               {
                 "plotType": "LINE",
                 "targetAxis": "Y1",
-                "legendTemplate": "perspective status_code=${metric.labels.status_code}",
+                "legendTemplate": "did status_code=${metric.labels.status_code}",
                 "timeSeriesQuery": {
-                  "prometheusQuery": "60 * sum by (status_code)(rate({__name__=\"custom.googleapis.com/greenearth-api/perspective.score.failure_count\", monitored_resource=\"generic_task\", namespace=\"${NAMESPACE}\"}[5m]))"
+                  "prometheusQuery": "60 * sum by (status_code)(rate({__name__=\"custom.googleapis.com/greenearth-api/did.score.failure_count\", monitored_resource=\"generic_task\", namespace=\"${NAMESPACE}\"}[5m]))"
                 }
               },
               {

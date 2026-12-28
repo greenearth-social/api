@@ -101,7 +101,7 @@ Read a regression off the dashboard as a decision table.
 | `es.query.took_ms` ↑ + search thread-pool queue/rejected ↑, faults flat | **ES CPU/concurrency ceiling** | row 4 |
 | `rank.model.duration_ms` ↑ with `inference.predict.duration_ms` ↑ | **inference-service capacity** | row 2 gap chart |
 | `rank.model.duration_ms` ↑ with `inference.predict.duration_ms` flat | **api-side queuing to inference** | row 2 gap chart + row 3 client charts |
-| `perspective` duration ↑ with 429s | **external rate limit** | row 2 |
+| `did` duration ↑ with 429s | **external rate limit** | row 2 |
 | `feed.render.degraded_count` ↑ | Group by `stage` and `component` to identify the primary soft-failed dependency without changing the degraded-render total | row 1 |
 | `es.query.duration − took` gap ↑ on every `op`, `took` flat, `eventloop.lag_ms` flat, CPU well below 100%; `es.client.in_flight` pinned at the pool cap | **ES client connection-pool starvation** (client-side queuing per dependency, not loop-wide) | row 4 gap chart + row 3 lag/CPU + row 3 in-flight chart |
 | Any dependency's client-side duration ↑ with its server-side signal flat; that client's `in_flight` pinned at its cap | **client-side queuing for that dependency** (any pooled client or capped parallel workflow) | row 3 in-flight chart, paired with the matching row-2/row-4 backend series |
@@ -151,7 +151,7 @@ Eight rows, 26 charts, one section header per row.
 
 p50 is charted alongside p95 only where the shape of the distribution is the
 question — the BridgEU latency target (with p99 as well), feed render latency
-and Perspective scoring. Everywhere else the
+and DiD scoring. Everywhere else the
 tail is the signal (a saturation threshold, a pool cap, a slow generator) and
 a median line would only add series to read past.
 
@@ -165,7 +165,7 @@ a median line would only add series to read past.
 | 1 | Failure, degradation and 5xx rate (% of renders) | 3 | PromQL |
 | 2 | Candidate generation latency by generator | 1 | PromQL |
 | 2 | Ranking latency: api client-side vs inference server-side | 2 | PromQL |
-| 2 | Perspective scoring latency and failures per minute | 3 | PromQL |
+| 2 | DiD scoring latency and failures per minute | 3 | PromQL |
 | 3 | Event-loop scheduling lag per instance | 1 | PromQL |
 | 3 | Cloud Run instances, CPU and memory utilization | 3 | builder |
 | 3 | Dependency failures per minute by cause | 4 | PromQL |

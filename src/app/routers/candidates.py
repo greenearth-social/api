@@ -76,8 +76,8 @@ async def candidates_generate(
     primary generators return fewer candidates than `num_candidates`.
     Pass previously shown AT URIs in `exclude_uris` to avoid repeating posts
     across pagination pages.
-    Set `detail: "complete"` to also get each post's per-attribute Perspective
-    scores in `perspective_scores`.
+    Set `detail: "complete"` to also get each post's per-attribute scores in
+    `perspective_scores` and `constructive_scores`.
     """
     try:
         result = await run_generate(

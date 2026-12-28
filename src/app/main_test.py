@@ -224,7 +224,7 @@ def _stub_startup_services(monkeypatch) -> None:
         monkeypatch.setattr(main, name, MagicMock())
     for name in ("PopularityCache", "FollowedUsersCache", "FirestoreUserHistoryCache"):
         monkeypatch.setattr(main, name, MagicMock(return_value=MagicMock(drain=AsyncMock())))
-    for name in ("close_http_client", "close_perspective_client", "stop_eventloop_monitor"):
+    for name in ("close_http_client", "close_did_client", "stop_eventloop_monitor"):
         monkeypatch.setattr(main, name, AsyncMock())
     monkeypatch.setattr(main, "get_posthog_client", lambda: None)
 
@@ -369,3 +369,12 @@ def test_responses_are_gzipped_for_callers_that_accept_it(accept_encoding, size,
     assert (response.headers.get("content-encoding") == "gzip") is compressed
     # Middleware outside the compression still stamps its headers.
     assert "x-request-id" in response.headers
+
+
+def test_lifespan_requires_a_did_key(monkeypatch):
+    monkeypatch.setenv("GE_ELASTICSEARCH_API_KEY", "test-key")
+    monkeypatch.setenv("GE_FEED_CONTEXT_SECRET", "test-secret")
+    monkeypatch.delenv("GE_DID_API_KEY")
+    with pytest.raises(RuntimeError, match="GE_DID_API_KEY"):
+        with TestClient(FastAPI(lifespan=main.lifespan)):
+            pass

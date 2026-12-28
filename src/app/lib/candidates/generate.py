@@ -20,7 +20,7 @@ from ...models import (
 )
 from ..elasticsearch import (
     fetch_post_embeddings_and_politics_scores,
-    fetch_post_perspective_scores,
+    fetch_post_attribute_scores,
 )
 from ..embeddings import encode_float32_b64
 from ..feed_debug import current_recorder
@@ -246,13 +246,13 @@ async def hydrate_complete_details(
     uris = [c.at_uri for c in candidates if c.at_uri]
     try:
         scores = await asyncio.wait_for(
-            fetch_post_perspective_scores(es, uris),
+            fetch_post_attribute_scores(es, uris),
             timeout=_EMBED_HYDRATION_TIMEOUT_SEC,
         )
     except Exception as exc:
         raise DetailHydrationError(f"Fetching complete post details failed: {exc!r}") from exc
     return [
-        c.model_copy(update={"perspective_scores": scores[c.at_uri]})
+        c.model_copy(update=dict(scores[c.at_uri]))
         if c.at_uri in scores else c
         for c in candidates
     ]

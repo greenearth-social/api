@@ -106,24 +106,39 @@ class CandidatePost(BaseModel):
     )
     combined_perspective_score: float | None = Field(
         default=None,
-        description="Perspective PRC score in [0, 1], precomputed at ingest. None when "
-        "the post has not been scored, or was found to be unscorable.",
+        description="Conversational-quality score in [0, 1], precomputed at ingest from "
+        "`perspective_scores` if they are complete, otherwise from `constructive_scores`. "
+        "None when the post has not been scored, or was found to be unscorable.",
     )
     perspective_scored_at: str | None = Field(
         default=None,
         description="When ingest last submitted this post to the Perspective API. Set "
-        "with no combined_perspective_score means the post has no PRC score and never "
-        "will (no text, or a non-English language); absent means it has never been scored.",
+        "with no combined_perspective_score means Perspective could not fully score the "
+        "post (no text, or a non-English language) and no other scorer has. Absent on "
+        "posts ingested after Perspective shut down on 2026-12-31.",
     )
     perspective_scores: dict[str, float] | None = Field(
         default=None,
-        description="Raw Perspective attribute scores in [0, 1] that combined_perspective_score "
-        "is computed from, keyed by lower-cased attribute name (e.g. toxicity, "
-        "reasoning_experimental). For non-English posts, holds only the attributes "
-        "Perspective scores in other languages (toxicity, identity_attack, insult, threat) "
-        "and combined_perspective_score is None; a missing key means not scored, never 0. "
+        description="Raw attribute scores in [0, 1] from Google's Perspective API, "
+        "keyed by lower-cased attribute name (e.g. toxicity, reasoning_experimental). "
+        "For non-English posts, holds only the attributes Perspective scores in other "
+        "languages (toxicity, identity_attack, insult, threat); a missing key means not "
+        "scored, never 0. Only returned with `detail: complete`; None otherwise, when the "
+        "post has not been scored or was unscorable, and on posts ingested after "
+        "Perspective shut down on 2026-12-31.",
+    )
+    constructive_scores: dict[str, float] | None = Field(
+        default=None,
+        description="Raw attribute scores in [0, 1] from the model named in "
+        "`constructive_model_id`, under the same attribute names as `perspective_scores`. "
+        "Covers posts in any language. The two models' scores are not interchangeable. "
         "Only returned with `detail: complete`; None otherwise, and when the post has not "
         "been scored or was unscorable.",
+    )
+    constructive_model_id: str | None = Field(
+        default=None,
+        description="Model version that produced `constructive_scores`, "
+        "e.g. keepmesane-v1. Returned with them.",
     )
 
 
@@ -181,8 +196,8 @@ class CandidateGenerateRequest(BaseModel):
         default="essential",
         description=(
             "`essential` returns the fields ranking uses. `complete` also returns "
-            "`perspective_scores` (the per-attribute Perspective scores), at the "
-            "cost of an extra lookup."
+            "`perspective_scores` and `constructive_scores` (per-attribute scores "
+            "from each of the two scoring models), at the cost of an extra lookup."
         ),
     )
 

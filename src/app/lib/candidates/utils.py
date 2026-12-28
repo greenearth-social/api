@@ -26,11 +26,10 @@ CANDIDATE_SOURCE_FIELDS = [
     "external_embed",       # link embed metadata (feed debugging)
     "like_count",           # used for popularity scoring
     "topic_scores",         # used for politics multiplier
-    # Perspective scores computed at ingest (ingex), so the perspective ranker
-    # does not have to call the API on the serving path. Two fields, not one:
-    # a post stamped with `perspective_scored_at` and no score is permanently
-    # unscorable (no text, or a language the API declines to rate), which is
-    # different from one that has simply never been scored. See
+    # Combined score computed at ingest (ingex), so the perspective ranker does
+    # not have to call DiD on the serving path. Two fields, not one: a post
+    # stamped with `perspective_scored_at` and no score is one Perspective could
+    # not rate, and is not sent for live scoring; a post with neither is. See
     # lib/perspective.score_candidates.
     "combined_perspective_score",
     "perspective_scored_at",
