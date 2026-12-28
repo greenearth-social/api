@@ -238,13 +238,13 @@ class MinuteQuota:
 # canonical copy is the DiDTPS comment in ingex's internal/common/config.go:
 #
 #     prod ingest    150/s
-#     stage ingest    10/s
-#     api, backfills  40/s   this limiter, plus backfill_did's --tps
+#     stage ingest    20/s
+#     api, backfills  30/s   this limiter, plus backfill_did's --tps
 #
 # Serving's slice is small because ingest scores nearly every post before it is
 # a candidate. It is also inexact: this counts per process, and the api runs
 # several, so the true ceiling is a multiple of it.
-quota = MinuteQuota(int(os.environ.get("GE_DID_TPM", "2400")))
+quota = MinuteQuota(int(os.environ.get("GE_DID_TPM", "1800")))
 outage_pause = OutagePause()
 
 _client: DiDClient | None = None
