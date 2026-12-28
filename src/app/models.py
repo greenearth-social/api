@@ -13,6 +13,7 @@ FeedControlName = Literal[
     "purpose",
     "author_penalty",
     "topic_penalty",
+    "llm_filter",
 ]
 
 # Settings presets: named bundles of controls, defined in feed_presets.py.
@@ -239,6 +240,13 @@ class RankPredictRequest(BaseModel):
         ge=0.0,
         le=2.0,
         description="Multiplier applied to the final rank score based on the post's politics score",
+    )
+    llm_filter: float = Field(
+        default=1.0,
+        ge=0.0,
+        le=2.0,
+        description="Multiplier a post gets at a perfect match with the user's second LLM "
+        "prompt (#566), scaled linearly with the match like politics; 1.0 leaves scores unchanged",
     )
 
     @model_validator(mode="after")

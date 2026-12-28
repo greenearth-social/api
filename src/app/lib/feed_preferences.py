@@ -29,6 +29,9 @@ CONTROL_DEFAULTS: dict[FeedControlName, int | float | bool | SourceWeightsDocume
     "purpose": 0.5,
     "author_penalty": 0.7,
     "topic_penalty": 0.7,
+    # No change until the person moves it (#566); the frontend moves it to
+    # "Fewer" when a prompt is first fitted.
+    "llm_filter": 1.0,
 }
 
 
@@ -130,7 +133,7 @@ def control_value(
 def control_value(
     user: UserDocument | None,
     feed_name: str,
-    control: Literal["politics", "purpose", "author_penalty", "topic_penalty"],
+    control: Literal["politics", "purpose", "author_penalty", "topic_penalty", "llm_filter"],
 ) -> float: ...
 
 

@@ -28,6 +28,8 @@ _BALANCED = FeedPreferencesDocument.model_validate(
 
 # Per feed, in display order. Values from the prototype's "Tune, on top of your
 # feed" screen, source shares normalized to 100 with its largest-remainder rule.
+# Every bundle sets each your-feed control, so each puts the second-prompt
+# multiplier (#566) at 1.0, no change.
 _PRESETS: dict[str, tuple[tuple[PresetKey, FeedPreferencesDocument], ...]] = {
     "your-feed": (
         (
@@ -41,6 +43,7 @@ _PRESETS: dict[str, tuple[tuple[PresetKey, FeedPreferencesDocument], ...]] = {
                 freshness=2,
                 author_penalty=0.9,
                 topic_penalty=0.9,
+                llm_filter=1.0,
             ),
         ),
         (
@@ -54,6 +57,7 @@ _PRESETS: dict[str, tuple[tuple[PresetKey, FeedPreferencesDocument], ...]] = {
                 freshness=5,
                 author_penalty=0.5,
                 topic_penalty=0.1,
+                llm_filter=1.0,
             ),
         ),
         (
@@ -67,6 +71,7 @@ _PRESETS: dict[str, tuple[tuple[PresetKey, FeedPreferencesDocument], ...]] = {
                 freshness=2,
                 author_penalty=0.9,
                 topic_penalty=0.5,
+                llm_filter=1.0,
             ),
         ),
         # MySky's default: kept equal to CONTROL_DEFAULTS so the two cannot drift.

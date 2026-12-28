@@ -8044,3 +8044,35 @@ def test_get_feed_skeleton_triggers_freshness_recording_for_probes(monkeypatch):
         )
         assert response.status_code == 200
         record_mock.assert_awaited_once_with(app.state.es)
+
+
+@pytest.mark.parametrize(
+    ("state", "switch", "expected"),
+    [
+        (None, 0.5, 1.0),
+        ({"active_prompt_key": None, "revision": 2}, 0.5, 1.0),
+        ({"active_prompt_key": "filter-1", "revision": 2}, 0.5, 0.5),
+        ({"active_prompt_key": "filter-1", "revision": 2}, 2.0, 2.0),
+        ({"active_prompt_key": "filter-1", "revision": 2}, 1.0, 1.0),
+    ],
+    ids=["no-state", "removed", "active-fewer", "active-more", "active-no-change"],
+)
+def test_llm_filter_reaches_the_rank_template_only_with_an_active_prompt(state, switch, expected):
+    from .xrpc import _configured_generation
+
+    user = UserDocument(
+        user_did="did:plc:testuser",
+        llm_filter_prompt_state=state,
+        feed_preferences={"your-feed": FeedPreferencesDocument(llm_filter=switch)},
+    )
+
+    configured = _configured_generation("your-feed", user)
+
+    assert configured.effective_preferences.llm_filter == switch
+    assert configured.feed_cfg.rank_request_template is not None
+    assert configured.feed_cfg.rank_request_template.llm_filter == expected
+    # The shared template is never mutated.
+    assert FEEDS["your-feed"].rank_request_template is not None
+    assert FEEDS["your-feed"].rank_request_template.llm_filter == 1.0
+    assert _configured_generation("your-feed", None).effective_preferences.llm_filter == 1.0
+    assert "llm_filter" not in FEEDS["best-of-friends"].controls
