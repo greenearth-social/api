@@ -1,1 +1,2 @@
-You're missing out on most of what MySky can do for you! Log in to your [Settings](https://app.greenearth.social/#/settings/your-feed) to customize your algorithm.
+This is your MySky feed. Start here to customize your algorithm:
+[Calmer](https://app.greenearth.social/#/settings/your-feed?preset=calmer) · [My people](https://app.greenearth.social/#/settings/your-feed?preset=people) · [New ideas](https://app.greenearth.social/#/settings/your-feed?preset=ideas)

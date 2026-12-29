@@ -66,33 +66,37 @@ class TestContent:
 
     EXPECTED_PINS = {
         "pin-your-feed.md": (
-            "your-feed",
-            "You're missing out on most of what MySky can do for you! Log in to your "
-            "Settings to customize your algorithm.",
+            "This is your MySky feed. Start here to customize your algorithm:\n"
+            "Calmer · My people · New ideas",
+            (
+                f"{ux_posts.PRODUCTION_SETTINGS_PREFIX}your-feed?preset=calmer",
+                f"{ux_posts.PRODUCTION_SETTINGS_PREFIX}your-feed?preset=people",
+                f"{ux_posts.PRODUCTION_SETTINGS_PREFIX}your-feed?preset=ideas",
+            ),
         ),
         "pin-your-feed-returning.md": (
-            "your-feed",
-            "Click Settings to customize your MySky feed.",
+            "Your MySky feed now follows your settings. To change them: Your settings",
+            (f"{ux_posts.PRODUCTION_SETTINGS_PREFIX}your-feed",),
         ),
         "pin-best-of-friends.md": (
-            "best-of-friends",
             "Click Settings to personalize your feed.\n\n"
             "The best posts from your mutuals and people you follow. "
             "Part of the GreenEarth Family.",
+            (f"{ux_posts.PRODUCTION_SETTINGS_PREFIX}best-of-friends",),
         ),
         "pin-random.md": (
-            "random",
             "Click Settings to personalize your feed.\n\n"
             "A random slice of the ATProto universe. Still applies your moderation "
             "settings. Part of the GreenEarth Family.",
+            (f"{ux_posts.PRODUCTION_SETTINGS_PREFIX}random",),
         ),
     }
 
-    def test_pins_render_the_expected_text_and_settings_link(self):
-        for name, (feed_name, expected) in self.EXPECTED_PINS.items():
+    def test_pins_render_the_expected_text_and_settings_links(self):
+        for name, (expected, expected_links) in self.EXPECTED_PINS.items():
             text, links = managed_posts.content_signature(ux_posts.read_content(name))
             assert text == expected
-            assert links == (f"https://app.greenearth.social/#/settings/{feed_name}",)
+            assert links == expected_links
 
     def test_explore_post_renders_the_expected_text_without_a_link(self):
         text, links = managed_posts.content_signature(
@@ -127,7 +131,7 @@ class TestContent:
     def test_stage_settings_copy_has_no_public_links(self, monkeypatch):
         monkeypatch.setenv(ux_posts.PUBLISHER_DID_ENV_VAR, "did:plc:stage")
 
-        for name, (_feed_name, expected) in self.EXPECTED_PINS.items():
+        for name, (expected, _links) in self.EXPECTED_PINS.items():
             text, links = managed_posts.content_signature(ux_posts.read_content(name))
             assert text == expected
             assert links == ()
