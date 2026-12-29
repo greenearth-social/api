@@ -26,13 +26,14 @@ import math
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from ..documents import FeedDebugDocument, FeedSnapshotDocument
+    from ..documents import FeedDebugDocument, FeedSnapshotDocument, GeneratorMeta
     from ..models import (
         CandidateGenerateRequest,
         CandidatePost,
         RankPredictResult,
     )
     from .candidates.base import CandidateResult
+    from .rankers.predict import CollectedScores
 
 # Maximum number of content characters stored per candidate (a snippet, not the
 # full post) so debug documents stay well under Firestore's 1 MB limit.
@@ -64,6 +65,10 @@ class FeedDebugRecorder:
         # model, in the order they were run; populated only when ranking runs.
         self.model_scores: list[tuple[str, float, dict[str, float]]] = []
         self.raw_model_scores: dict[str, dict[str, float]] = {}
+        # What the rank models returned, before blending; set only when
+        # run_predict collected scores. Unlike raw_model_scores, a model that
+        # failed or timed out is absent rather than an empty dict.
+        self.collected_scores: CollectedScores | None = None
         self.politics_setting: float | None = None
         # (at_uri, topic_score, score_multiplier, score_before, score_after)
         # per ranked candidate, in request order.
@@ -125,6 +130,10 @@ class FeedDebugRecorder:
         self.model_scores.append((model_name, weight, dict(scores)))
         self.raw_model_scores[model_name] = dict(raw_scores or {})
 
+    def record_collected_scores(self, collected: CollectedScores) -> None:
+        """Record the rank models' raw output, before blending (for the preview pile)."""
+        self.collected_scores = collected
+
     def record_politics_adjustments(
         self,
         setting: float,
@@ -171,6 +180,32 @@ class FeedDebugRecorder:
         self.cutoff_uris[reason] = list(uris)
 
     # -- assembly --------------------------------------------------------
+
+    def generators_by_uri(self) -> dict[str, list[GeneratorMeta]]:
+        """Per-URI generator contributions, for every generated candidate.
+
+        Scores from different retrieval systems are not comparable, so expose
+        percentile-like strength only within each generator result.
+        """
+        from ..documents import GeneratorMeta
+
+        gens_by_uri: dict[str, list[GeneratorMeta]] = {}
+        for result in self.generator_outputs:
+            finite_scores = [
+                c.score for c in result.candidates if c.score is not None and math.isfinite(c.score)
+            ]
+            lo = min(finite_scores) if finite_scores else None
+            hi = max(finite_scores) if finite_scores else None
+            for c in result.candidates:
+                if c.at_uri:
+                    normalized = None
+                    if c.score is not None and math.isfinite(c.score):
+                        assert lo is not None and hi is not None
+                        normalized = 1.0 if lo == hi else (c.score - lo) / (hi - lo)
+                    gens_by_uri.setdefault(c.at_uri, []).append(
+                        GeneratorMeta(name=result.generator_name, score=normalized)
+                    )
+        return gens_by_uri
 
     def build_document(
         self,
@@ -349,25 +384,7 @@ class FeedDebugRecorder:
             for g in (self.generate_request.generators if self.generate_request else [])
         ]
 
-        # Per-URI generator contributions. Scores from different retrieval
-        # systems are not comparable, so expose percentile-like strength only
-        # within each generator result.
-        gens_by_uri: dict[str, list[GeneratorMeta]] = {}
-        for result in self.generator_outputs:
-            finite_scores = [
-                c.score for c in result.candidates if c.score is not None and math.isfinite(c.score)
-            ]
-            lo = min(finite_scores) if finite_scores else None
-            hi = max(finite_scores) if finite_scores else None
-            for c in result.candidates:
-                if c.at_uri:
-                    normalized = None
-                    if c.score is not None and math.isfinite(c.score):
-                        assert lo is not None and hi is not None
-                        normalized = 1.0 if lo == hi else (c.score - lo) / (hi - lo)
-                    gens_by_uri.setdefault(c.at_uri, []).append(
-                        GeneratorMeta(name=result.generator_name, score=normalized)
-                    )
+        gens_by_uri = self.generators_by_uri()
 
         requested_by_name: dict[str, int] = {}
         if self.generate_request:

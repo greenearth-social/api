@@ -1009,6 +1009,43 @@ rather than API keys. The frontend signs in to Firebase with a custom token,
 then obtains an ID token to send to this API. Token `uid` must be a `did:plc:…`
 — the prefix is stripped to form the Firestore document key.
 
+#### Settings previews
+
+`POST /api/feeds/{feed_name}/preview` (or the scoped
+`/users/{user_did}/feeds/{feed_name}/preview`) builds a feed from unsaved
+settings. It takes one of two paths:
+
+- **Full**: a change to source weights, freshness or the LLM prompt runs the
+  whole pipeline. If the rank models ordered the result, the run also stores
+  its candidates, raw model scores and embeddings as the user's *preview pile*
+  for that feed (`users/{did}/preview_piles/{feed_name}`).
+- **Re-rank**: a change to only purpose, politics, author penalty or topic
+  penalty re-ranks that pile with the same blend and cutoffs, without
+  Elasticsearch or inference calls. The result is what a full run would give
+  on those candidates.
+
+A pile lives for 10 minutes from its full run; re-ranks neither rewrite nor
+extend it. The full pipeline runs instead when the pile is missing or expired,
+was made by another API release, lacks scores from a model the new settings
+use, came from a run in which a generator failed or timed out (so it is tried
+again), or from one with an infill stage or an empty slate, or when the re-rank
+fails or drops every candidate. It also always runs when the LLM source is on
+for a user without a stored prompt state, because the pile can't tell when
+their prompt changed.
+
+Both paths write the same preview cache entry, which records the path, so
+accepting a preview works the same way. `feed.preview.duration_ms` and the
+"Generated settings preview" and "Hydrated settings preview" logs carry the
+path (`full` or `rerank`).
+
+Reading a preview back (`GET /api/feeds/previews/{request_id}`) leaves out posts
+by authors the user blocks or is blocked by. A full preview checks every author
+live. After a full run stores its pile, a background task also checks all the
+pile's authors and stores the `clear` and `blocked` results in
+`users/{did}/preview_block_statuses/{feed_name}`, which expires with the pile.
+A re-ranked preview reuses them and checks only the remaining authors live, so
+a block or unblock can take up to 10 minutes to show in re-ranked previews.
+
 ### Feed Preferences API
 
 Preferences can be read and updated by the authenticated user or by a service

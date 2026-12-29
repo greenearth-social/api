@@ -241,6 +241,18 @@ Row 2's ranking gap chart pairs series across repos by `model_name`: api's
 rather than by literal label equality. The `user-tower` inference call belongs
 to two-tower candidate generation, not the ranking stage.
 
+`feed.preview.duration_ms` (not charted) is the wall time of one Settings
+preview request, on both `/api/feeds` and the scoped `/users/{did}/feeds`
+routes, by `phase` (`create`: generating the preview; `detail`: reading it back
+with block checks and hydration), `path` (`full`: the whole pipeline ran;
+`rerank`: the last full preview's stored candidates were re-ranked),
+`feed_name` and `outcome`. `detail` reports the path that made the preview it
+reads back; for a re-ranked one it reuses stored block statuses instead of
+checking every author again. A `detail` request for a missing or expired
+preview is recorded with `path=full`, `feed_name=unknown` and `outcome=error`;
+requests rejected by validation are not recorded. `feed.request.duration_ms`
+does not cover previews.
+
 ### Smoothing
 
 Most latency and rate charts are PromQL with a **5-minute sliding window**
