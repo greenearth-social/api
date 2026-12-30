@@ -28,6 +28,7 @@ from ..lib.candidates.base import CandidateResult
 from ..lib.embeddings import encode_float32_b64
 from ..lib.feed_cache import FeedCache, InMemoryFeedCache
 from ..lib.feed_context import decode_feed_context
+from ..lib.feed_generation_config import _configured_generation
 from ..lib.initial_requests import (
     _claim_initial_request,
     _clear_initial_request_cache,
@@ -35,6 +36,7 @@ from ..lib.initial_requests import (
     _initial_requests,
 )
 from ..lib.metrics import MetricCollector, set_metric_collector
+from ..lib.skeleton_items import _skeleton_items
 from ..lib.user_history_cache import get_user_history_policy
 from ..main import app
 from ..models import (
@@ -115,7 +117,7 @@ TEST_EMBEDDING = encode_float32_b64([1.0, 0.0, 0.0])
 
 class TestContextualPinnedPostSelection:
     def test_uses_explore_preview_and_settings_visit_without_presumed_pinned(self):
-        from ..routers.xrpc import _select_pinned_post_uri
+        from ..lib.injected_posts import _select_pinned_post_uri
 
         cfg = FEEDS["your-feed"].model_copy(
             update={
@@ -136,7 +138,7 @@ class TestContextualPinnedPostSelection:
         assert _select_pinned_post_uri("your-feed", cfg, False, returning_user) == "at://returning"
 
     def test_other_feeds_keep_their_existing_pin(self):
-        from ..routers.xrpc import _select_pinned_post_uri
+        from ..lib.injected_posts import _select_pinned_post_uri
 
         cfg = FEEDS["random"].model_copy(update={"pinned_post_uri": "at://random"})
         assert _select_pinned_post_uri("random", cfg, True, None) == "at://random"
@@ -217,7 +219,8 @@ class FakeMetricCollector:
 
 @pytest.mark.asyncio
 async def test_preview_exclusions_ignore_seen_and_retain_discarded():
-    from .xrpc import _generation_exclusions, _pinned_post_uris
+    from ..lib.injected_posts import _pinned_post_uris
+    from .xrpc import _generation_exclusions
 
     feed_cfg = FEEDS["your-feed"].model_copy(
         update={"exclude_seen_posts": True, "min_rank_score": 0.1}
@@ -481,7 +484,7 @@ def test_configured_generation_preserves_exact_single_source_weights(
     weights: SourceWeightsDocument,
     expected_generator: str,
 ):
-    from .xrpc import _configured_generation
+    from ..lib.feed_generation_config import _configured_generation
 
     user = UserDocument(
         user_did="did:plc:testuser",
@@ -506,7 +509,7 @@ def test_configured_generation_preserves_exact_single_source_weights(
 
 @pytest.mark.parametrize("politics", [0.0, 1.0, 2.0])
 def test_configured_generation_applies_politics_to_request_local_rank_template(politics):
-    from .xrpc import _configured_generation
+    from ..lib.feed_generation_config import _configured_generation
 
     original_rank_template = FEEDS["your-feed"].rank_request_template
     user = UserDocument(
@@ -531,7 +534,7 @@ def test_configured_generation_applies_politics_to_request_local_rank_template(p
 
 
 def test_100_percent_following_and_best_of_friends_share_pipeline_configuration():
-    from .xrpc import _configured_generation
+    from ..lib.feed_generation_config import _configured_generation
 
     shared = FeedPreferencesDocument(freshness=3, purpose=0.65)
     user = UserDocument(
@@ -1122,7 +1125,7 @@ class TestDescribeFeedGenerator:
 
 def test_skeleton_items_support_missing_metadata_and_preserve_load_test_attribution():
     uris = ["at://post/missing", "at://post/legacy", "at://post/imputed", "at://post/scored"]
-    items = xrpc._skeleton_items(
+    items = _skeleton_items(
         uris,
         [
             PipelineItemMeta(at_uri=uris[1]),
@@ -1157,7 +1160,7 @@ def test_skeleton_items_support_missing_metadata_and_preserve_load_test_attribut
 def test_skeleton_items_omit_anonymous_tokens_even_with_metadata(monkeypatch):
     monkeypatch.delenv("GE_FEED_CONTEXT_SECRET")
     uris = ["at://post/anonymous"]
-    items = xrpc._skeleton_items(
+    items = _skeleton_items(
         uris,
         _scored_items_meta(uris),
         user_did=None,
@@ -1346,7 +1349,7 @@ class TestGetFeedSkeleton:
         write_snapshot.assert_not_awaited()
 
     def test_accepted_slate_is_served_in_order_across_cursor_pages(self):
-        from .xrpc import _configured_generation
+        from ..lib.feed_generation_config import _configured_generation
 
         request_id = "accepted-settings-slate"
         uris = [f"at://accepted/{index}" for index in range(15)]
@@ -2179,7 +2182,7 @@ class TestFeedSkeletonCursor:
         assert third["feed"] == []
 
     def test_empty_cursor_regeneration_merges_snapshot_diagnostics(self):
-        from .xrpc import _configured_generation
+        from ..lib.feed_generation_config import _configured_generation
 
         cache_id = "empty-later-page"
         app.state.feed_cache._docs[cache_id] = FeedCacheDocument(
@@ -3811,7 +3814,7 @@ class TestSendInteractions:
     @pytest.mark.parametrize("raw_score", [0.0, 0.25, None])
     @pytest.mark.parametrize("author_did", ["did:plc:author", None])
     async def test_raw_score_round_trips_to_storage_and_posthog(self, raw_score, author_did):
-        (post,) = xrpc._skeleton_items(
+        (post,) = _skeleton_items(
             ["at://post/1"],
             [
                 PipelineItemMeta(
@@ -5616,40 +5619,46 @@ class TestFavoriteVideoPostSelection:
         return FEEDS["your-feed"].model_copy(update={"favorite_video_post_uri": self.VIDEO_URI})
 
     def test_offered_to_pre_settings_users_when_the_roll_succeeds(self):
-        from ..routers.xrpc import FAVORITE_VIDEO_POST_PROBABILITY, _select_favorite_video_post_uri
+        from ..lib.injected_posts import (
+            FAVORITE_VIDEO_POST_PROBABILITY,
+            _select_favorite_video_post_uri,
+        )
 
         new_user = UserDocument(user_did="did:plc:new")
-        with patch("app.routers.xrpc.random") as rng:
+        with patch("app.lib.injected_posts.random") as rng:
             rng.random.return_value = FAVORITE_VIDEO_POST_PROBABILITY - 0.01
             assert _select_favorite_video_post_uri(self._cfg(), False, new_user) == self.VIDEO_URI
             assert _select_favorite_video_post_uri(self._cfg(), False, None) == self.VIDEO_URI
 
     def test_skipped_when_the_roll_fails(self):
-        from ..routers.xrpc import FAVORITE_VIDEO_POST_PROBABILITY, _select_favorite_video_post_uri
+        from ..lib.injected_posts import (
+            FAVORITE_VIDEO_POST_PROBABILITY,
+            _select_favorite_video_post_uri,
+        )
 
         new_user = UserDocument(user_did="did:plc:new")
-        with patch("app.routers.xrpc.random") as rng:
+        with patch("app.lib.injected_posts.random") as rng:
             rng.random.return_value = FAVORITE_VIDEO_POST_PROBABILITY
             assert _select_favorite_video_post_uri(self._cfg(), False, new_user) is None
 
     def test_never_offered_to_explore_or_settings_visitors(self):
-        from ..routers.xrpc import _select_favorite_video_post_uri
+        from ..lib.injected_posts import _select_favorite_video_post_uri
 
         new_user = UserDocument(user_did="did:plc:new")
         returning_user = UserDocument(
             user_did="did:plc:returning",
             settings_visited_at=datetime(2026, 9, 20, tzinfo=UTC),
         )
-        with patch("app.routers.xrpc.random") as rng:
+        with patch("app.lib.injected_posts.random") as rng:
             rng.random.return_value = 0.0
             assert _select_favorite_video_post_uri(self._cfg(), True, new_user) is None
             assert _select_favorite_video_post_uri(self._cfg(), False, returning_user) is None
 
     def test_skipped_when_the_feed_has_no_video_post(self):
-        from ..routers.xrpc import _select_favorite_video_post_uri
+        from ..lib.injected_posts import _select_favorite_video_post_uri
 
         cfg = FEEDS["your-feed"].model_copy(update={"favorite_video_post_uri": None})
-        with patch("app.routers.xrpc.random") as rng:
+        with patch("app.lib.injected_posts.random") as rng:
             rng.random.return_value = 0.0
             assert _select_favorite_video_post_uri(cfg, False, None) is None
 
@@ -5715,7 +5724,9 @@ class TestFavoriteVideoPost:
             params["cursor"] = cursor
         with (
             patch.dict(FEEDS, feeds),
+            # The roll is in injected_posts, the position in the endpoint.
             patch("app.routers.xrpc.random") as rng,
+            patch("app.lib.injected_posts.random", rng),
         ):
             rng.random.return_value = roll
             rng.randint.side_effect = lambda lo, hi: position(lo, hi)
@@ -5759,7 +5770,7 @@ class TestFavoriteVideoPost:
     def test_not_injected_when_the_roll_fails(
         self, mock_get_user, mock_get_activity, mock_pipeline, *_
     ):
-        from app.routers.xrpc import FAVORITE_VIDEO_POST_PROBABILITY
+        from app.lib.injected_posts import FAVORITE_VIDEO_POST_PROBABILITY
 
         mock_get_user.return_value = UserDocument(user_did="did:plc:testuser")
         mock_get_activity.return_value = self._activity()
@@ -6204,7 +6215,7 @@ class TestPurposeOverride:
     )
     @pytest.mark.parametrize("purpose", [0.0, 0.5, 1.0])
     def test_applies_complementary_weights_to_ranked_feeds(self, feed_name, engaging_name, purpose):
-        from .xrpc import _with_purpose_weights
+        from ..lib.feed_generation_config import _with_purpose_weights
 
         original = FEEDS[feed_name]
         adjusted = _with_purpose_weights(original, purpose)
@@ -6217,7 +6228,7 @@ class TestPurposeOverride:
         assert [model.weight for model in original.rank_request_template.models] == [1.0, 1.0]
 
     def test_unranked_feed_is_unchanged(self):
-        from .xrpc import _with_purpose_weights
+        from ..lib.feed_generation_config import _with_purpose_weights
 
         original = FEEDS["random"]
         assert _with_purpose_weights(original, 0.8) is original
@@ -6961,7 +6972,7 @@ class TestFailFastFeatureFlag:
 
     @pytest.mark.parametrize("limit", [2, 8])
     def test_small_cursor_pages_still_evaluate_flags(self, limit):
-        from .xrpc import _configured_generation
+        from ..lib.feed_generation_config import _configured_generation
 
         # A small continuation page is scrolling, so it still uses the user's flags.
         cache_id = "small-cursor-feature-flags"
@@ -7489,7 +7500,7 @@ async def test_small_cursor_page_still_reads_cache_and_records_activity(feed_ses
         feed_name="your-feed",
         generated_at=state.snapshot.generated_at,
         expires_at=state.snapshot.expires_at,
-        preference_fingerprint=xrpc._configured_generation(
+        preference_fingerprint=_configured_generation(
             "your-feed", state.user
         ).preference_fingerprint,
     )
@@ -7525,7 +7536,7 @@ async def test_cached_effective_scores_without_raw_scores_are_not_forwarded(feed
         feed_name="your-feed",
         generated_at=state.snapshot.generated_at,
         expires_at=state.snapshot.expires_at,
-        preference_fingerprint=xrpc._configured_generation(
+        preference_fingerprint=_configured_generation(
             "your-feed", state.user
         ).preference_fingerprint,
     )
@@ -7573,7 +7584,7 @@ async def test_exhausted_cursor_carries_new_post_metadata_and_retains_it_in_cach
         feed_name="your-feed",
         generated_at=state.snapshot.generated_at,
         expires_at=state.snapshot.expires_at,
-        preference_fingerprint=xrpc._configured_generation(
+        preference_fingerprint=_configured_generation(
             "your-feed", state.user
         ).preference_fingerprint,
     )
@@ -7811,7 +7822,7 @@ class TestCursorPrefetch:
             feed_name=FEED_RKEY,
             generated_at=now,
             expires_at=now + timedelta(minutes=10),
-            preference_fingerprint=xrpc._configured_generation(
+            preference_fingerprint=_configured_generation(
                 FEED_RKEY, None
             ).preference_fingerprint,
         ).model_copy(update=update)

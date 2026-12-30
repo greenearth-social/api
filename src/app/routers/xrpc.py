@@ -14,9 +14,7 @@ See: https://docs.bsky.app/docs/starter-templates/custom-feeds
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import hmac
-import json
 import logging
 import os
 import random
@@ -24,7 +22,6 @@ import time
 import uuid
 from collections.abc import Callable
 from concurrent.futures import Future
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
@@ -38,12 +35,10 @@ from ..documents import (
     FeedSnapshotDocument,
     InteractionDocument,
     PipelineItemMeta,
-    SourceWeightsDocument,
     UserDocument,
 )
 from ..feeds import (
     FEEDS,
-    FOLLOWED_USERS_ONLY_GENERATORS,
     LOGGED_OUT_POST_URI,
     canonical_feed_name,
 )
@@ -51,9 +46,9 @@ from ..lib.atproto_auth import verify_auth_header
 from ..lib.background_tasks import _spawn_background
 from ..lib.config import set_fail_fast_for_request
 from ..lib.feed_cache import DEFAULT_TTL_SECONDS, FeedCache, prefetch_lease_held
-from ..lib.feed_context import FeedContextPayload, decode_feed_context, encode_feed_context
+from ..lib.feed_context import decode_feed_context
 from ..lib.feed_debug import FeedDebugRecorder
-from ..lib.feed_preferences import configured_controls, resolve_feed_preferences
+from ..lib.feed_generation_config import _configured_generation
 from ..lib.feed_settings_analytics import record_feed_settings_state
 from ..lib.firestore import (
     FEED_DEBUG_RETENTION_DAYS,
@@ -75,8 +70,16 @@ from ..lib.firestore import (
     write_feed_debug,
 )
 from ..lib.followed_users_cache import set_precompute_user
-from ..lib.freshness import DEFAULT_FRESHNESS_INDEX, max_age_hours_for_freshness
 from ..lib.initial_requests import _claim_initial_request, _complete_initial_request
+from ..lib.injected_posts import (
+    FAVORITE_VIDEO_POST_MIN_POSITION,
+    SURVEY_POST_COOLDOWN_DAYS,
+    SURVEY_POST_MIN_VISITS,
+    SURVEY_POST_POSITION,
+    _pinned_post_uris,
+    _select_favorite_video_post_uri,
+    _select_pinned_post_uri,
+)
 from ..lib.megastream_freshness import (
     record_megastream_freshness,
     should_sample_freshness,
@@ -107,6 +110,11 @@ from ..lib.request_context import (
     start_feed_timing,
 )
 from ..lib.request_identity import ANONYMOUS_DID, dev_session_did, load_test_did
+from ..lib.skeleton_items import (
+    _record_similarity_metric,
+    _similarity_scores_from_items_meta,
+    _skeleton_items,
+)
 from ..lib.slate_pipeline import (
     PipelineCapture,
     feed_request_timeout_sec,
@@ -119,7 +127,6 @@ from ..models import (
     CandidateGenerateRequest,
     FeedConfig,
     FeedCursor,
-    GeneratorSpec,
 )
 from ..models_xrpc import (
     DescribeFeedGeneratorResponse,
@@ -141,11 +148,6 @@ router = APIRouter(tags=["xrpc"])
 # ---------------------------------------------------------------------------
 
 ACCEPTED_SLATE_CLAIM_GRACE_SECONDS = 5
-SURVEY_POST_POSITION = 6  # 1-indexed position in the first page where the survey post appears
-SURVEY_POST_MIN_VISITS = 3  # minimum initial loads before the survey is shown
-SURVEY_POST_COOLDOWN_DAYS = 7  # days between survey showings (triggered by interactionSeen)
-FAVORITE_VIDEO_POST_PROBABILITY = 0.25  # share of eligible first-page loads that get the video
-FAVORITE_VIDEO_POST_MIN_POSITION = 6  # 1-indexed; the video always lands below the top 5
 
 
 def _get_service_did() -> str:
@@ -234,147 +236,6 @@ def _short_event(event: str | None) -> str:
 # The pipeline itself (generate → rank → cutoffs → MMR) lives in
 # lib/slate_pipeline.py, shared with the slate API. This router owns what wraps
 # it: preferences, pins, pagination, the feed cache and the debug document.
-
-
-def _with_purpose_weights(feed_cfg: FeedConfig, purpose: float) -> FeedConfig:
-    """Return a request-local feed config with the user's purpose weights.
-
-    Purpose is the constructive share of the combined rank score. Engaging
-    rankers receive the complementary share. Feed templates are module-level
-    shared objects, so both model copies are required to keep user preferences
-    isolated between requests.
-    """
-    rank_template = feed_cfg.rank_request_template
-    if rank_template is None:
-        return feed_cfg
-
-    engaging_names = {"heavy_ranker", "heavy_ranker_empty_history"}
-    updated = False
-    models = []
-    for model in rank_template.models:
-        if model.name in engaging_names:
-            models.append(model.model_copy(update={"weight": 1.0 - purpose}))
-            updated = True
-        elif model.name == "perspective":
-            models.append(model.model_copy(update={"weight": purpose}))
-            updated = True
-        else:
-            models.append(model)
-
-    if not updated:
-        return feed_cfg
-    return feed_cfg.model_copy(
-        update={"rank_request_template": rank_template.model_copy(update={"models": models})}
-    )
-
-
-def _with_politics_multiplier(feed_cfg: FeedConfig, politics: float) -> FeedConfig:
-    """Return a request-local feed config with the user's politics multiplier.
-
-    The politics multiplier gets applied to the combined rank score.
-    """
-    rank_template = feed_cfg.rank_request_template
-    if rank_template is None:
-        return feed_cfg
-
-    return feed_cfg.model_copy(
-        update={"rank_request_template": rank_template.model_copy(update={"politics": politics})}
-    )
-
-
-def _source_generators(
-    weights: SourceWeightsDocument,
-) -> list[GeneratorSpec]:
-    """Build a request-local candidate mix from an atomic source preference."""
-    if (
-        weights.following == 1.0
-        and weights.network_likes == 0.0
-        and weights.authors_topics == 0.0
-        and weights.popular == 0.0
-    ):
-        return FOLLOWED_USERS_ONLY_GENERATORS
-    configured = [
-        ("followed_users", weights.following),
-        ("two_tower", weights.authors_topics),
-        ("popularity", weights.popular),
-        ("network_likes", weights.network_likes),
-        ("llm_query_vector", weights.llm),
-    ]
-
-    return [GeneratorSpec(name=name, weight=weight) for name, weight in configured if weight > 0]
-
-
-@dataclass(frozen=True)
-class _ConfiguredGeneration:
-    feed_cfg: FeedConfig
-    effective_preferences: FeedPreferencesDocument
-    generators_override: dict[str, list[GeneratorSpec]]
-    max_age_hours: int
-    preference_fingerprint: str
-
-
-def _configured_generation(
-    feed_name: str,
-    user_doc: UserDocument | None,
-    *,
-    preference_patch: FeedPreferencesDocument | None = None,
-) -> _ConfiguredGeneration:
-    """Resolve every settings-controlled input shared by serving and Preview."""
-    feed_cfg = FEEDS[feed_name]
-    effective = resolve_feed_preferences(user_doc, feed_name)
-    if preference_patch is not None:
-        effective_data = effective.model_dump(exclude_none=True)
-        effective_data.update(preference_patch.model_dump(exclude_unset=True, exclude_none=True))
-        effective = FeedPreferencesDocument.model_validate(effective_data)
-
-    controls = configured_controls(feed_name)
-    if "purpose" in controls:
-        assert effective.purpose is not None
-        feed_cfg = _with_purpose_weights(feed_cfg, effective.purpose)
-    if "politics" in controls:
-        assert effective.politics is not None
-        feed_cfg = _with_politics_multiplier(feed_cfg, effective.politics)
-    if "author_penalty" in controls or "topic_penalty" in controls:
-        assert effective.author_penalty is not None
-        assert effective.topic_penalty is not None
-        feed_cfg = feed_cfg.model_copy(
-            update={
-                "author_penalty_setting": effective.author_penalty,
-                "topic_penalty_setting": effective.topic_penalty,
-            }
-        )
-
-    generators_override: dict[str, list[GeneratorSpec]] = {}
-    if "source_weights" in controls:
-        source_weights = effective.source_weights
-        assert source_weights is not None
-        generators_override = {"generators": _source_generators(source_weights)}
-
-    freshness_index = (
-        int(effective.freshness)
-        if "freshness" in controls and effective.freshness is not None
-        else DEFAULT_FRESHNESS_INDEX
-    )
-    max_age_hours = max_age_hours_for_freshness(freshness_index)
-    realized_generators = generators_override.get(
-        "generators", feed_cfg.gen_request_template.generators
-    )
-    fingerprint_payload = {
-        "feed_name": feed_name,
-        "preferences": effective.model_dump(include=set(controls), exclude_none=True),
-        "generators": [generator.model_dump(mode="json") for generator in realized_generators],
-        "max_age_hours": max_age_hours,
-    }
-    preference_fingerprint = hashlib.sha256(
-        json.dumps(fingerprint_payload, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
-    return _ConfiguredGeneration(
-        feed_cfg=feed_cfg,
-        effective_preferences=effective,
-        generators_override=generators_override,
-        max_age_hours=max_age_hours,
-        preference_fingerprint=preference_fingerprint,
-    )
 
 
 async def _run_pipeline_capturing(
@@ -526,213 +387,11 @@ def _get_feed_cache(request: Request) -> FeedCache:
     return cache
 
 
-def _similarity_scores_from_items_meta(items_meta: list[PipelineItemMeta]) -> dict[str, float]:
-    """Build an ``{at_uri: similarity_score}`` lookup from pipeline metadata.
-
-    Items without diversification info (diversify disabled, or not yet
-    joined) are simply absent from the result.
-    """
-    return {
-        meta.at_uri: meta.diversification.similarity_score
-        for meta in items_meta
-        if meta.diversification is not None
-    }
-
-
-def _heavy_ranker_scores_from_items_meta(
-    items_meta: list[PipelineItemMeta]
-) -> dict[str, float]:
-    """Build an ``{at_uri: heavy_ranker_score}`` lookup from pipeline metadata.
-
-    Only actual predictions belong in interaction analytics. Never fall back to
-    ``score``: imputed scores and older metadata lack prediction provenance.
-    """
-    uri_score_map: dict[str, float] = {}
-    for meta in items_meta:
-        for model_score in meta.model_scores:
-            if model_score.name == 'heavy_ranker' and model_score.raw_score is not None:
-                uri_score_map[meta.at_uri] = model_score.raw_score
-    return uri_score_map
-
-
-def _author_dids_from_items_meta(items_meta: list[PipelineItemMeta]) -> dict[str, str | None]:
-    """Build an ``{at_uri: author_did}`` lookup from pipeline metadata.
-
-    Items without an author DID are absent from the result.
-    """
-    return {meta.at_uri: meta.author_did for meta in items_meta if meta.author_did is not None}
-
-
-def _record_similarity_metric(
-    page_uris: list[str],
-    scores_by_uri: dict[str, float],
-    feed_name: str,
-    batch: int,
-    exclude_uri: str | None = None,
-) -> None:
-    """Emit the mean similarity score for one served page.
-
-    Lower is better: the score is each item's combined author+content
-    similarity to the items selected before it, so a rising mean means the
-    feed is getting more homogenous.
-
-    Silently emits nothing when no URI in the page has a known score (e.g.
-    diversify is disabled for this feed). ``exclude_uri`` (the pinned post,
-    when present) is always excluded from the mean even if it happens to
-    carry a score, since it wasn't organically selected by MMR.
-    """
-    scores = [
-        scores_by_uri[uri] for uri in page_uris if uri in scores_by_uri and uri != exclude_uri
-    ]
-    if not scores:
-        return
-    mc = get_metric_collector()
-    if mc is None:
-        return
-    mc.record(
-        "feed.mean_similarity_score",
-        sum(scores) / len(scores),
-        feed_name=feed_name,
-        batch=str(batch),
-    )
-
-
-def _pinned_post_uris(feed_cfg: FeedConfig) -> set[str]:
-    """All top-post variants that must never leak into the organic slate."""
-    if feed_cfg.pinned_post_uri is None:
-        return set()
-    return {
-        uri
-        for uri in (
-            feed_cfg.pinned_post_uri,
-            feed_cfg.explore_pinned_post_uri,
-            feed_cfg.returning_pinned_post_uri,
-        )
-        if uri
-    }
-
-
 def _is_explore_preview(cursor: str | None,requested_limit: int) -> bool:
     # Bluesky's Explore preview prefetches at most eight posts. Keep the
     # one-item AppView reachability probe on the normal path, and do not treat
     # larger first-page requests as Explore traffic.
     return cursor is None and 2 <= requested_limit <= 8
-
-
-def _has_visited_settings(user_doc: UserDocument | None) -> bool:
-    return user_doc is not None and user_doc.settings_visited_at is not None
-
-
-def _select_pinned_post_uri(
-    feed_name: str,
-    feed_cfg: FeedConfig,
-    is_explore_preview: bool,
-    user_doc: UserDocument | None,
-) -> str | None:
-    """Choose the first-page top post for the Bluesky surface and user state."""
-    if feed_cfg.pinned_post_uri is None:
-        return None
-    if feed_name != "your-feed":
-        return feed_cfg.pinned_post_uri
-    if is_explore_preview:
-        return feed_cfg.explore_pinned_post_uri or feed_cfg.pinned_post_uri
-    if _has_visited_settings(user_doc):
-        return feed_cfg.returning_pinned_post_uri or feed_cfg.pinned_post_uri
-    return feed_cfg.pinned_post_uri
-
-
-def _select_favorite_video_post_uri(
-    feed_cfg: FeedConfig,
-    is_explore_preview: bool,
-    user_doc: UserDocument | None,
-) -> str | None:
-    """Roll for the "how to favorite this feed" video on a first-page load.
-
-    Only users outside Explore who have not visited Settings are eligible; they
-    get the video on ``FAVORITE_VIDEO_POST_PROBABILITY`` of their loads.
-    """
-    if feed_cfg.favorite_video_post_uri is None:
-        return None
-    if is_explore_preview or _has_visited_settings(user_doc):
-        return None
-    if random.random() >= FAVORITE_VIDEO_POST_PROBABILITY:
-        return None
-    return feed_cfg.favorite_video_post_uri
-
-
-# ---------------------------------------------------------------------------
-# feedContext helpers
-# ---------------------------------------------------------------------------
-
-
-def _make_feed_context(
-    user_did: str,
-    feed_name: str,
-    request_id: str,
-    *,
-    post_uri: str,
-    load_test: bool = False,
-    heavy_ranker_score: float | None = None,
-    author_did: str | None = None,
-) -> str:
-    """Build a signed feedContext token for one feed item.
-
-    ``request_id`` doubles as the feed-cache key, so the served item order can be
-    recovered from the cache during its TTL window.
-
-    ``load_test`` stamps the ``lt`` claim so that interactions later reported
-    against this feed (via the public sendInteractions endpoint, which carries
-    no other provenance) are recognised as test data.
-    """
-    return encode_feed_context(
-        FeedContextPayload(
-            did=user_did,
-            feed=feed_name,
-            rid=request_id,
-            iat=int(time.time()),
-            uri=post_uri,
-            lt=load_test,
-            hrs=heavy_ranker_score,
-            adid=author_did,
-        )
-    )
-
-
-def _skeleton_items(
-    uris: list[str],
-    items_meta: list[PipelineItemMeta],
-    *,
-    user_did: str | None,
-    feed_name: str,
-    request_id: str,
-    load_test: bool = False,
-) -> list[SkeletonItem]:
-    """Attach each post's metadata to its signed interaction token.
-
-    Metadata is joined by URI because pages can reorder or omit cached items.
-    Injected posts and older cache entries may have no metadata. Anonymous
-    responses omit tokens because there is no user to attribute interactions to.
-    """
-    if user_did is None:
-        return [SkeletonItem(post=uri) for uri in uris]
-
-    heavy_ranker_score_by_uri = _heavy_ranker_scores_from_items_meta(items_meta)
-    author_did_by_uri = _author_dids_from_items_meta(items_meta)
-    return [
-        SkeletonItem(
-            post=uri,
-            feed_context=_make_feed_context(
-                user_did,
-                feed_name,
-                request_id,
-                post_uri=uri,
-                load_test=load_test,
-                heavy_ranker_score=heavy_ranker_score_by_uri.get(uri),
-                author_did=author_did_by_uri.get(uri),
-            ),
-        )
-        for uri in uris
-    ]
 
 
 async def user_exclusions(

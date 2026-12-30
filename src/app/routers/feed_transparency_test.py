@@ -2333,8 +2333,8 @@ def _store_your_feed(db: _FakeFirestore, values: dict) -> None:
 def preset_preview(preset_db, monkeypatch) -> AsyncMock:
     """Generate a preview the way xrpc does, caching it in the fake Firestore."""
     from ..lib.feed_cache import FEED_CACHE_COLLECTION
+    from ..lib.feed_generation_config import _configured_generation
     from ..lib.firestore import get_user
-    from .xrpc import _configured_generation
 
     async def generate(_request, user_did, feed_name, patch_doc):
         user = await get_user(preset_db, user_did)

@@ -54,6 +54,7 @@ from ..lib.posthog_client import get_posthog_client, track_slate_generated
 from ..lib.rankers import get_ranker
 from ..lib.request_context import set_request_shape, set_traffic, start_feed_timing
 from ..lib.request_identity import load_test_did
+from ..lib.skeleton_items import _skeleton_items
 from ..lib.slate_pipeline import record_render_metrics, run_pipeline_capturing_with_timeout
 from ..lib.telemetry import firestore_op, timed
 from ..models import (
@@ -70,7 +71,6 @@ from .xrpc import (
     _get_feed_cache,
     _record_discarded,
     _record_interactions,
-    _skeleton_items,
     _write_feed_debug,
     user_exclusions,
 )
