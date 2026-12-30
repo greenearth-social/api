@@ -446,52 +446,6 @@ async def mark_settings_visited(
     return await _mark(transaction)
 
 
-async def set_user_social_radius(db: AsyncClient, user_did: str, social_radius: int) -> None:
-    """Set the ``social_radius`` preference on a user document.
-
-    Uses ``merge=True`` so the preference is created alongside a minimal
-    user document when the user has not yet loaded a feed in Bluesky.
-    The full user document is filled in later by ``upsert_user``.
-    """
-    ref = db.collection(USERS_COLLECTION).document(user_doc_id(user_did))
-    await ref.set(
-        {"user_did": user_did, "social_radius": social_radius},
-        merge=True,
-    )
-
-
-async def set_user_preferences(
-    db: AsyncClient,
-    user_did: str,
-    social_radius: int,
-    freshness: int,
-    politics: float,
-    purpose: float,
-) -> None:
-    """Set all preferences on a user document.
-
-    Uses ``merge=True`` so the preference is created alongside a minimal
-    user document when the user has not yet loaded a feed in Bluesky.
-    The full user document is filled in later by ``upsert_user``.
-
-    Setting preferences is a real person acting, so it also clears any
-    ``created_by_load_test`` tag — a load-test-created user who adopts us via
-    the web UI (before any real feed load) must not be deletable.
-    """
-    ref = db.collection(USERS_COLLECTION).document(user_doc_id(user_did))
-    await ref.set(
-        {
-            "user_did": user_did,
-            "social_radius": social_radius,
-            "freshness": freshness,
-            "politics": politics,
-            "purpose": purpose,
-            "created_by_load_test": False,
-        },
-        merge=True,
-    )
-
-
 async def patch_user_feed_preferences(
     db: AsyncClient,
     user_did: str,
@@ -1539,45 +1493,6 @@ async def get_recent_feed_snapshots(
         return []
 
 
-async def get_newer_feed_snapshot_uris(
-    db: AsyncClient,
-    user_did: str,
-    *,
-    feed_name: str,
-    newer_than: datetime,
-) -> set[str]:
-    """Return all AT URIs from snapshots newer than *newer_than* for *feed_name*.
-
-    Used for deduplication when viewing a feed snapshot: any post that already
-    appears in a more-recent snapshot for the same feed is excluded so the user
-    only sees fresh posts.
-    """
-    try:
-        uris: set[str] = set()
-        query = (
-            db.collection(USERS_COLLECTION)
-            .document(user_doc_id(user_did))
-            .collection(FEED_SNAPSHOTS_COLLECTION)
-            .where(filter=FieldFilter("feed_name", "==", feed_name))
-            .where(filter=FieldFilter("generated_at", ">", newer_than))
-            .order_by("generated_at", direction=Query.DESCENDING)
-        )
-        async for doc in query.stream():
-            data = doc.to_dict()
-            if data is not None:
-                items = data.get("items", [])
-                if items:
-                    uris.update(items)
-        return uris
-    except Exception:
-        logger.exception(
-            "Failed to query newer feed snapshot URIs for user '%s' (feed_name=%s)",
-            user_did,
-            feed_name,
-        )
-        return set()
-
-
 # ---------------------------------------------------------------------------
 # Redirects
 # ---------------------------------------------------------------------------
@@ -1662,23 +1577,6 @@ async def get_llm_query_vector(
     return LlmQueryVectorDocument.model_validate(data)
 
 
-async def get_all_llm_query_vectors(
-    db: AsyncClient, user_did: str
-) -> list[LlmQueryVectorDocument]:
-    """Return all LLM query vector documents for a user."""
-    query = (
-        db.collection(USERS_COLLECTION)
-        .document(user_doc_id(user_did))
-        .collection(LLM_QUERY_VECTORS_SUBCOLLECTION)
-    )
-    docs: list[LlmQueryVectorDocument] = []
-    async for doc in query.stream():
-        data = doc.to_dict()
-        if data is not None:
-            docs.append(LlmQueryVectorDocument.model_validate(data))
-    return docs
-
-
 async def get_latest_llm_query_vector(
     db: AsyncClient, user_did: str
 ) -> LlmQueryVectorDocument | None:
@@ -1695,33 +1593,3 @@ async def get_latest_llm_query_vector(
         if data is not None:
             return LlmQueryVectorDocument.model_validate(data)
     return None
-
-
-async def add_llm_query_vector(
-    db: AsyncClient,
-    user_did: str,
-    query_vector: list[float],
-    prompt: str,
-) -> LlmQueryVectorDocument:
-    """Add a new LLM query vector document for a user.
-
-    Each call creates a new document with an auto-generated ID so that
-    multiple vectors can coexist for the same user.
-    """
-    now = datetime.now(UTC)
-    doc_ref = (
-        db.collection(USERS_COLLECTION)
-        .document(user_doc_id(user_did))
-        .collection(LLM_QUERY_VECTORS_SUBCOLLECTION)
-        .document()
-    )
-    record = LlmQueryVectorDocument(
-        prompt_key=doc_ref.id,
-        user_did=user_did,
-        query_vector=query_vector,
-        prompt=prompt,
-        created_at=now,
-        updated_at=now,
-    )
-    await doc_ref.set(record.model_dump())
-    return record

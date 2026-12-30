@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Literal, overload
-
 from ..documents import (
     FeedPreferencesDocument,
     SourceWeightsDocument,
@@ -108,40 +106,3 @@ def has_saved_feed_preferences(user: UserDocument) -> bool:
         or user.politics not in (1.0, CONTROL_DEFAULTS["politics"])
         or user.purpose != CONTROL_DEFAULTS["purpose"]
     )
-
-
-@overload
-def control_value(
-    user: UserDocument | None,
-    feed_name: str,
-    control: Literal["source_weights"],
-) -> SourceWeightsDocument: ...
-
-
-@overload
-def control_value(
-    user: UserDocument | None,
-    feed_name: str,
-    control: Literal["social_radius", "freshness"],
-) -> int: ...
-
-
-@overload
-def control_value(
-    user: UserDocument | None,
-    feed_name: str,
-    control: Literal["politics", "purpose", "author_penalty", "topic_penalty"],
-) -> float: ...
-
-
-def control_value(
-    user: UserDocument | None,
-    feed_name: str,
-    control: FeedControlName,
-) -> int | float | bool | SourceWeightsDocument:
-    """Resolve one value, returning its default when the feed does not expose it."""
-    if control not in configured_controls(feed_name):
-        return CONTROL_DEFAULTS[control]
-    value = getattr(resolve_feed_preferences(user, feed_name), control)
-    assert value is not None
-    return value

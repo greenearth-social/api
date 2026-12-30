@@ -27,15 +27,9 @@ def gcloud_env() -> dict[str, str]:
     """
     return {**os.environ, "GRPC_VERBOSITY": "ERROR"}
 
-# GCP project + Firestore database per environment. Both environments live in
-# the same project and are separated by database (mirrors feed_debug.py and
-# scripts/gcp_setup.sh).
+# GCP project and Cloud Run service per environment. Both environments live in
+# the same project.
 GCP_PROJECT = "greenearth-471522"
-FIRESTORE_DATABASES = {
-    "dev": None,  # local emulator, leave env untouched
-    "stage": "greenearth-stage",
-    "prod": "greenearth-prod",
-}
 CLOUD_RUN_SERVICES = {
     "stage": "greenearth-api-stage",
     "prod": "greenearth-api-prod",

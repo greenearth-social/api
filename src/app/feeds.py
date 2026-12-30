@@ -30,7 +30,6 @@ DEFAULT_SOCIAL_RADIUS: int = 3
 FOLLOWED_USERS_ONLY_GENERATORS = [GeneratorSpec(name="followed_users", weight=1.0)]
 PERSONALIZED_MAX_RENDER_SHARE = 0.5
 PERSONALIZED_MIN_RANK_SCORE = 0.15
-PERSONALIZED_MIN_MMR_SCORE = -0.05
 # Grade each candidate generator's rank scores on its own 0..1 curve before MMR,
 # so a source the heavy ranker scores low still reaches the feed (issue #572).
 # False serves the raw rank order again.
