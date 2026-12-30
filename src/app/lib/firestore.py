@@ -3,6 +3,11 @@
 Provides ``init_firestore_client`` for application startup and thin typed
 wrappers around common Firestore operations.  Each wrapper accepts and
 returns Pydantic document models so callers never deal with raw dicts.
+
+Some collections have their own module, which imports this one:
+``firestore_feed_settings`` (saved settings and accepted previews),
+``firestore_feed_snapshots``, ``firestore_post_history`` (seen and discarded
+posts) and ``firestore_api_slates``.
 """
 
 from __future__ import annotations

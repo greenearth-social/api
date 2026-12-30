@@ -330,6 +330,8 @@ async def finish_slate(
     # before any quality gate fired.
     pre_cut_uris = [c.at_uri for c in ordered if c.at_uri]
 
+    # Known bug, api#710: this doesn't check ``ranked``, so when ranking failed it
+    # cuts on generator scores, and callers hide the cut posts for days.
     if slate.rank_request_template is not None and slate.min_rank_score is not None:
         # ordered is sorted desc by the combined score, so everything from
         # the first sub-floor candidate on is below the floor.

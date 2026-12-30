@@ -100,6 +100,8 @@ async def _get_recent_bucket_uris(
     seen: set[str] = set()
     for doc in buckets:
         data = doc.to_dict() or {}
+        # Known bug, api#713: this reads the day oldest first, so past
+        # ``max_uris`` it is the most recent URIs that are left out.
         for uri in data.get("post_uris", []):
             if uri in seen:
                 continue

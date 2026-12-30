@@ -562,6 +562,8 @@ class FollowedUsersCache:
                 return outcome
 
             self._note_drift(previous, fetch, user_did)
+            # Known bug, api#712: this overwrites follow changes ingex added to the
+            # pending lists during the walk. ``_store_cold`` does the same.
             await self._doc_ref(key).set(self._document(fetch))
             outcome = "success" if fetch.complete else "partial"
             logger.info(
