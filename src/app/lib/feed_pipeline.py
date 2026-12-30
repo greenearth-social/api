@@ -67,11 +67,6 @@ async def _run_pipeline_capturing(
     return capture.snapshot, capture.discarded_uris
 
 
-def _feed_request_timeout_sec() -> float:
-    """See ``lib.slate_pipeline.feed_request_timeout_sec``; kept as a seam for tests."""
-    return feed_request_timeout_sec()
-
-
 async def _run_pipeline_capturing_with_timeout(
     request: Request,
     db,
@@ -100,12 +95,12 @@ async def _run_pipeline_capturing_with_timeout(
                 debug_enabled=debug_enabled,
                 on_capture=on_capture,
             ),
-            timeout=_feed_request_timeout_sec(),
+            timeout=feed_request_timeout_sec(),
         )
     except TimeoutError:
         logger.error(
             "Feed pipeline exceeded internal timeout (%.0fs) for feed '%s'",
-            _feed_request_timeout_sec(),
+            feed_request_timeout_sec(),
             feed_name,
         )
         raise HTTPException(status_code=504, detail="Feed generation timed out") from None
