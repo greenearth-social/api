@@ -387,7 +387,7 @@ ensure_probe_secret() {
 
 ensure_load_test_secret() {
     # Secret that authorizes simulated load-test traffic (see load_test_did in
-    # routers/xrpc.py). Unlike the dev-session bypass, this is deliberately
+    # lib/request_identity.py). Unlike the dev-session bypass, this is deliberately
     # provisioned in deployed environments — load testing runs against stage/prod.
     local sa_email="api-runner-$ENVIRONMENT@$PROJECT_ID.iam.gserviceaccount.com"
     local load_test_secret

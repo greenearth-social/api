@@ -26,12 +26,10 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from threading import Lock
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
 
 from ..documents import (
     FeedActivityDocument,
@@ -50,6 +48,7 @@ from ..feeds import (
     canonical_feed_name,
 )
 from ..lib.atproto_auth import verify_auth_header
+from ..lib.background_tasks import _spawn_background
 from ..lib.config import set_fail_fast_for_request
 from ..lib.feed_cache import DEFAULT_TTL_SECONDS, FeedCache, prefetch_lease_held
 from ..lib.feed_context import FeedContextPayload, decode_feed_context, encode_feed_context
@@ -77,6 +76,7 @@ from ..lib.firestore import (
 )
 from ..lib.followed_users_cache import set_precompute_user
 from ..lib.freshness import DEFAULT_FRESHNESS_INDEX, max_age_hours_for_freshness
+from ..lib.initial_requests import _claim_initial_request, _complete_initial_request
 from ..lib.megastream_freshness import (
     record_megastream_freshness,
     should_sample_freshness,
@@ -106,6 +106,7 @@ from ..lib.request_context import (
     set_traffic,
     start_feed_timing,
 )
+from ..lib.request_identity import ANONYMOUS_DID, dev_session_did, load_test_did
 from ..lib.slate_pipeline import (
     PipelineCapture,
     feed_request_timeout_sec,
@@ -119,6 +120,15 @@ from ..models import (
     FeedConfig,
     FeedCursor,
     GeneratorSpec,
+)
+from ..models_xrpc import (
+    DescribeFeedGeneratorResponse,
+    FeedLink,
+    FeedSkeletonResponse,
+    Interaction,
+    SendInteractionsRequest,
+    SendInteractionsResponse,
+    SkeletonItem,
 )
 
 logger = logging.getLogger(__name__)
@@ -136,70 +146,6 @@ SURVEY_POST_MIN_VISITS = 3  # minimum initial loads before the survey is shown
 SURVEY_POST_COOLDOWN_DAYS = 7  # days between survey showings (triggered by interactionSeen)
 FAVORITE_VIDEO_POST_PROBABILITY = 0.25  # share of eligible first-page loads that get the video
 FAVORITE_VIDEO_POST_MIN_POSITION = 6  # 1-indexed; the video always lands below the top 5
-
-
-_initial_request_lock = Lock()
-_initial_requests: dict[tuple[str, str, int, bool], Future[FeedSkeletonResponse]] = {}
-
-
-def _claim_initial_request(
-    user_did: str,
-    feed_name: str,
-    limit: int,
-    is_load_test: bool,
-) -> tuple[bool, Future[FeedSkeletonResponse]]:
-    """Elect one generator for identical initial requests already in flight.
-
-    ``is_load_test`` is part of the key so real and load-test requests for the
-    same (user, feed, limit) never share a response: the shared response carries
-    the leader's signed feedContext (with its ``lt`` claim), and a follower of
-    the other traffic class would otherwise inherit the wrong provenance.
-    """
-    key = (user_did, feed_name, limit, is_load_test)
-    with _initial_request_lock:
-        existing = _initial_requests.get(key)
-        if existing is not None:
-            return False, existing
-
-        future: Future[FeedSkeletonResponse] = Future()
-        _initial_requests[key] = future
-        return True, future
-
-
-def _complete_initial_request(
-    user_did: str,
-    feed_name: str,
-    limit: int,
-    is_load_test: bool,
-    future: Future[FeedSkeletonResponse],
-    *,
-    response: FeedSkeletonResponse | None = None,
-    error: BaseException | None = None,
-) -> None:
-    key = (user_did, feed_name, limit, is_load_test)
-    # Followers that already claimed this future still receive its result. By
-    # releasing the key before resolving it, any request that begins after the
-    # leader completes becomes a new leader and performs a real refresh.
-    with _initial_request_lock:
-        if _initial_requests.get(key) is future:
-            _initial_requests.pop(key, None)
-
-    if error is not None:
-        if not future.done():
-            future.set_exception(error)
-            # Mark the exception observed for the no-follower case. Awaiting
-            # followers still receive the same exception from wrap_future.
-            future.exception()
-        return
-    assert response is not None
-    if not future.done():
-        future.set_result(response)
-
-
-def _clear_initial_request_cache() -> None:
-    """Test helper for isolating process-local request reuse state."""
-    with _initial_request_lock:
-        _initial_requests.clear()
 
 
 def _get_service_did() -> str:
@@ -230,85 +176,6 @@ def _feed_uri(feed_name: str) -> str:
     return f"at://{_get_service_did()}/app.bsky.feed.generator/{feed_name}"
 
 
-# Stand-in identity for a logged-out caller on a feed that serves anonymously
-# (``logged_out="serve"``). Deliberately not a resolvable ``did:plc``, so it can
-# never collide with a real user: nothing keyed on a user is written for these
-# requests, and this makes any such write obvious if one is ever added.
-ANONYMOUS_DID = "did:ge:anonymous"
-
-
-def dev_session_did(request: Request) -> str | None:
-    """DID for a development session, or ``None`` when the request isn't one.
-
-    ``getFeedSkeleton`` normally authenticates an AT Protocol JWT signed by the
-    caller's Bluesky identity. A local environment has no such identity and no
-    way to mint one, so without this there is no way to exercise the
-    signed-in-user path — the one that writes feed snapshots, user records and
-    activity — outside production.
-
-    Deliberately *not* the Cloud Scheduler probe bypass, which exists for
-    monitoring and is excluded from user data for that reason. This stands in
-    for a real session and is treated as one everywhere downstream.
-
-    Enabled only by ``GE_DEV_SESSION_SECRET``, which ``main.lifespan`` refuses
-    to start with in a deployed environment. Requests supply the secret in
-    ``X-Dev-Session`` and the user in ``X-Dev-Session-DID``.
-    """
-    secret = os.environ.get("GE_DEV_SESSION_SECRET")
-    if not secret:
-        return None
-    if not hmac.compare_digest(request.headers.get("X-Dev-Session", ""), secret):
-        return None
-
-    did = request.headers.get("X-Dev-Session-DID", "").strip()
-    if not did.startswith("did:plc:"):
-        # The secret matched, so this is a developer getting it wrong rather
-        # than stray traffic — say so instead of falling through to a 401.
-        raise HTTPException(
-            status_code=400,
-            detail="X-Dev-Session-DID must be a did:plc DID",
-        )
-    return did
-
-
-def load_test_did(request: Request) -> str | None:
-    """DID for a simulated load-test session, or ``None`` when not one.
-
-    Load testing drives ``getFeedSkeleton`` for a chosen set of real Bluesky
-    DIDs to measure how the serving path behaves under load — including the
-    cold-start path for users we've never seen. There is no AT Protocol JWT for
-    those requests, so like the probe and dev-session bypasses this stands in an
-    identity based on a shared secret.
-
-    Unlike ``dev_session_did`` — which is refused in deployed environments —
-    this is *meant* to run in stage/prod: that is where the load matters. To
-    keep it safe, every record it produces is tagged as test data
-    (``created_by_load_test`` on new user docs, ``lt`` on feedContext tokens,
-    ``load_test`` on interactions and cache entries, and a ``load_test`` metric
-    label), analytics (PostHog) are skipped for it, and the tagged data can be
-    deleted afterwards. Otherwise it is treated as a real session downstream so
-    the full write path is exercised.
-
-    Enabled only by ``GE_LOAD_TEST_SECRET``. Requests supply the secret in
-    ``X-Load-Test-Secret`` and the user in ``X-Load-Test-DID``.
-    """
-    secret = os.environ.get("GE_LOAD_TEST_SECRET")
-    if not secret:
-        return None
-    if not hmac.compare_digest(request.headers.get("X-Load-Test-Secret", ""), secret):
-        return None
-
-    did = request.headers.get("X-Load-Test-DID", "").strip()
-    if not did.startswith("did:plc:"):
-        # The secret matched, so this is an operator getting it wrong rather
-        # than stray traffic — say so instead of falling through to a 401.
-        raise HTTPException(
-            status_code=400,
-            detail="X-Load-Test-DID must be a did:plc DID",
-        )
-    return did
-
-
 async def _resolve_username(request: Request, user_did: str) -> str:
     """Resolve the caller's handle from their DID document."""
     resolver = getattr(request.app.state, "id_resolver", None)
@@ -327,42 +194,6 @@ async def _resolve_username(request: Request, user_did: str) -> str:
         raise HTTPException(status_code=500, detail="Username resolution failed")
 
     return username
-
-
-# ---------------------------------------------------------------------------
-# Response models
-# ---------------------------------------------------------------------------
-
-
-class FeedLink(BaseModel):
-    uri: str = Field(..., description="AT URI of the feed")
-
-
-class DescribeFeedGeneratorResponse(BaseModel):
-    did: str = Field(..., description="DID of the feed generator service")
-    feeds: list[FeedLink] = Field(default_factory=list)
-
-
-class SkeletonItem(BaseModel):
-    post: str = Field(..., description="AT URI of a post")
-    feed_context: str | None = Field(
-        default=None,
-        serialization_alias="feedContext",
-        description="Signed token echoed back by sendInteractions (max 2000 chars)",
-    )
-
-
-class FeedSkeletonResponse(BaseModel):
-    """Response for getFeedSkeleton.
-
-    When ``cursor`` is ``None`` it is omitted from the JSON output — the
-    AT Protocol spec requires the field to be absent rather than ``null``.
-    """
-
-    model_config = {"populate_by_name": True}
-
-    feed: list[SkeletonItem] = Field(default_factory=list)
-    cursor: str | None = Field(default=None, description="Pagination cursor")
 
 
 # Recognised interaction event names, stored without their
@@ -394,30 +225,6 @@ def _short_event(event: str | None) -> str:
     if not event:
         return ""
     return event.rsplit("#", 1)[-1] or event
-
-
-class Interaction(BaseModel):
-    """A single interaction entry in a sendInteractions request."""
-
-    model_config = {"populate_by_name": True}
-
-    item: str | None = Field(default=None, description="AT URI of the post interacted with")
-    event: str | None = Field(
-        default=None, description="Interaction event type (app.bsky.feed.defs#...)"
-    )
-    feed_context: str | None = Field(
-        default=None,
-        validation_alias="feedContext",
-        description="The signed token we attached to the feed item",
-    )
-
-
-class SendInteractionsRequest(BaseModel):
-    interactions: list[Interaction] = Field(default_factory=list)
-
-
-class SendInteractionsResponse(BaseModel):
-    """Empty response body, per the app.bsky.feed.sendInteractions lexicon."""
 
 
 # ---------------------------------------------------------------------------
@@ -926,33 +733,6 @@ def _skeleton_items(
         )
         for uri in uris
     ]
-
-
-# Fire-and-forget background tasks (Firestore session writes, …). Keeping a
-# strong reference here prevents the event loop from garbage-collecting them
-# mid-flight; the done callback removes them once they complete.
-_background_tasks: set[asyncio.Task] = set()
-
-
-def _spawn_background(coro) -> asyncio.Task:
-    task = asyncio.create_task(coro)
-    _background_tasks.add(task)
-    task.add_done_callback(_background_tasks.discard)
-    return task
-
-
-async def drain_background_tasks(timeout: float) -> None:
-    """Wait up to *timeout* seconds for in-flight background writes at shutdown.
-
-    Snapshot, session and discard writes run after the response is sent, so a
-    scale-down would otherwise cancel them mid-transaction.
-    """
-    pending = list(_background_tasks)
-    if not pending:
-        return
-    _done, still_pending = await asyncio.wait(pending, timeout=timeout)
-    if still_pending:
-        logger.warning("Abandoning %d background tasks at shutdown", len(still_pending))
 
 
 async def user_exclusions(

@@ -1080,7 +1080,7 @@ def test_accept_preview_maps_stale_preferences_to_conflict(mock_accept, client):
 def test_saved_preview_acceptance_mysky_and_waist_share_one_organic_slate(client, monkeypatch):
     """Exercise the public lifecycle without devctl's synthetic feed path."""
     from ..documents import SourceWeightsDocument, UserDocument
-    from .xrpc import _clear_initial_request_cache
+    from ..lib.initial_requests import _clear_initial_request_cache
 
     request_id = "lifecycle-preview-request"
     organic_uris = [

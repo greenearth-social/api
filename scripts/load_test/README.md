@@ -23,7 +23,7 @@ full write path is exercised, but everything it produces is tagged so it can be
 found and removed afterward, and analytics (PostHog) are skipped.
 
 The tag mechanism differs by data shape (see the doctrine in
-`src/app/routers/xrpc.py` and the PR #315 discussion):
+`src/app/lib/request_identity.py` and the PR #315 discussion):
 
 - **User docs** — `created_by_load_test: true` field. A user who later makes a
   real request has the flag cleared ("becomes ours") and is never deleted.

@@ -5,7 +5,7 @@ Drives ``getFeedSkeleton`` (plus cursor paging and ``sendInteractions``) for a
 set of real user DIDs selected by scripts/load_test/select_users.py. Requests carry the
 load-test bypass headers (``X-Load-Test-Secret`` / ``X-Load-Test-DID``) so the
 server skips AT Protocol auth, tags all resulting data as test traffic, and
-skips analytics — see load_test_did in src/app/routers/xrpc.py.
+skips analytics — see load_test_did in src/app/lib/request_identity.py.
 
 This script *generates* load, records raw per-request results to a JSONL file,
 and — unless ``--skip-cleanup`` is given — deletes the data it created by

@@ -23,10 +23,17 @@ from ..documents import (
     UserDocument,
 )
 from ..feeds import FEEDS, LOGGED_OUT_POST_URI
+from ..lib.background_tasks import _background_tasks, _spawn_background, drain_background_tasks
 from ..lib.candidates.base import CandidateResult
 from ..lib.embeddings import encode_float32_b64
 from ..lib.feed_cache import FeedCache, InMemoryFeedCache
 from ..lib.feed_context import decode_feed_context
+from ..lib.initial_requests import (
+    _claim_initial_request,
+    _clear_initial_request_cache,
+    _complete_initial_request,
+    _initial_requests,
+)
 from ..lib.metrics import MetricCollector, set_metric_collector
 from ..lib.user_history_cache import get_user_history_policy
 from ..main import app
@@ -41,6 +48,7 @@ from ..models import (
     RankPredictRequest,
     RankPredictResult,
 )
+from ..models_xrpc import Interaction, SendInteractionsRequest
 from . import xrpc
 
 # ---------------------------------------------------------------------------
@@ -72,7 +80,7 @@ def _scored_items_meta(uris: list[str]) -> list[PipelineItemMeta]:
 
 @pytest.fixture(autouse=True)
 def _isolate_initial_request_reuse():
-    from ..routers.xrpc import _clear_initial_request_cache
+    from ..lib.initial_requests import _clear_initial_request_cache
 
     _clear_initial_request_cache()
     yield
@@ -1580,12 +1588,11 @@ class TestGetFeedSkeleton:
         assert snapshot_write.await_count == 2
 
     def test_overlapping_initial_requests_share_only_until_completion(self):
-        from app.routers import xrpc as xrpc_mod
 
         args = ("did:plc:testuser", FEED_RKEY, 3)
-        is_leader, leader_future = xrpc_mod._claim_initial_request(*args, False)
-        is_follower, follower_future = xrpc_mod._claim_initial_request(*args, False)
-        is_load_test_leader, load_test_future = xrpc_mod._claim_initial_request(*args, True)
+        is_leader, leader_future = _claim_initial_request(*args, False)
+        is_follower, follower_future = _claim_initial_request(*args, False)
+        is_load_test_leader, load_test_future = _claim_initial_request(*args, True)
 
         assert is_leader is True
         assert is_follower is False
@@ -1594,15 +1601,15 @@ class TestGetFeedSkeleton:
         assert load_test_future is not leader_future
 
         response = MagicMock()
-        xrpc_mod._complete_initial_request(*args, False, leader_future, response=response)
+        _complete_initial_request(*args, False, leader_future, response=response)
         assert leader_future.result() is response
 
-        is_next_leader, next_future = xrpc_mod._claim_initial_request(*args, False)
+        is_next_leader, next_future = _claim_initial_request(*args, False)
         assert is_next_leader is True
         assert next_future is not leader_future
 
-        xrpc_mod._complete_initial_request(*args, False, next_future, response=MagicMock())
-        xrpc_mod._complete_initial_request(*args, True, load_test_future, response=MagicMock())
+        _complete_initial_request(*args, False, next_future, response=MagicMock())
+        _complete_initial_request(*args, True, load_test_future, response=MagicMock())
 
     # --- rkey matching ---
 
@@ -3778,7 +3785,8 @@ class TestSendInteractions:
 
     @pytest.mark.asyncio
     async def test_records_valid_interaction(self):
-        from app.routers.xrpc import Interaction, _record_interactions
+        from app.models_xrpc import Interaction
+        from app.routers.xrpc import _record_interactions
 
         ix = Interaction(
             item="at://post/1",
@@ -3820,7 +3828,7 @@ class TestSendInteractions:
             feed_name="your-feed",
             request_id="request-1",
         )
-        interaction = xrpc.Interaction(
+        interaction = Interaction(
             item=post.post,
             event="app.bsky.feed.defs#interactionLike",
             feed_context=post.feed_context,
@@ -3860,7 +3868,7 @@ class TestSendInteractions:
             did="did:plc:u", feed="your-feed", rid="request-1", iat=1730000000,
             uri=token_post_uri, hrs=0.75, adid="did:plc:author",
         ))
-        interaction = xrpc.Interaction(
+        interaction = Interaction(
             item=item_uri,
             event="app.bsky.feed.defs#interactionLike",
             feed_context=token,
@@ -3889,7 +3897,8 @@ class TestSendInteractions:
 
     @pytest.mark.asyncio
     async def test_drops_forged_token(self):
-        from app.routers.xrpc import Interaction, _record_interactions
+        from app.models_xrpc import Interaction
+        from app.routers.xrpc import _record_interactions
 
         ix = Interaction(
             item="at://post/1",
@@ -3904,7 +3913,8 @@ class TestSendInteractions:
 
     @pytest.mark.asyncio
     async def test_drops_missing_token(self):
-        from app.routers.xrpc import Interaction, _record_interactions
+        from app.models_xrpc import Interaction
+        from app.routers.xrpc import _record_interactions
 
         ix = Interaction(item="at://post/1", event="app.bsky.feed.defs#interactionLike")
         db = MagicMock()
@@ -3915,7 +3925,8 @@ class TestSendInteractions:
 
     @pytest.mark.asyncio
     async def test_records_only_valid_interactions_in_mixed_batch(self):
-        from app.routers.xrpc import Interaction, _record_interactions
+        from app.models_xrpc import Interaction
+        from app.routers.xrpc import _record_interactions
 
         like = "app.bsky.feed.defs#interactionLike"
         repost = "app.bsky.feed.defs#interactionRepost"
@@ -3937,7 +3948,8 @@ class TestSendInteractions:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("newly_pinned", [False, True])
     async def test_seen_event_records_seen_posts(self, newly_pinned):
-        from app.routers.xrpc import Interaction, _record_interactions
+        from app.models_xrpc import Interaction
+        from app.routers.xrpc import _record_interactions
 
         seen = "app.bsky.feed.defs#interactionSeen"
         interactions = [
@@ -3965,7 +3977,8 @@ class TestSendInteractions:
     @pytest.mark.asyncio
     async def test_interaction_and_seen_post_writes_run_together(self):
         """A report's writes overlap rather than queueing one after another."""
-        from app.routers.xrpc import Interaction, _record_interactions
+        from app.models_xrpc import Interaction
+        from app.routers.xrpc import _record_interactions
 
         seen = "app.bsky.feed.defs#interactionSeen"
         interactions = [
@@ -4003,7 +4016,8 @@ class TestSendInteractions:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("failing", ["interactions", "seen_posts"])
     async def test_a_failed_write_is_logged_and_the_other_still_happens(self, failing, caplog):
-        from app.routers.xrpc import Interaction, _record_interactions
+        from app.models_xrpc import Interaction
+        from app.routers.xrpc import _record_interactions
 
         seen = "app.bsky.feed.defs#interactionSeen"
         ix = Interaction(item="at://post/1", event=seen, feed_context=_make_token(did="did:plc:u"))
@@ -4037,7 +4051,8 @@ class TestSendInteractions:
 
     @pytest.mark.asyncio
     async def test_non_seen_events_do_not_record_seen_posts(self):
-        from app.routers.xrpc import Interaction, _record_interactions
+        from app.models_xrpc import Interaction
+        from app.routers.xrpc import _record_interactions
 
         like = "app.bsky.feed.defs#interactionLike"
         ix = Interaction(item="at://post/1", event=like, feed_context=_make_token())
@@ -4055,7 +4070,8 @@ class TestSendInteractions:
         """A feed with exclude_seen_posts off still stores the interaction but
         does not denormalize seen posts onto the user record."""
         from app.feeds import FEEDS
-        from app.routers.xrpc import Interaction, _record_interactions
+        from app.models_xrpc import Interaction
+        from app.routers.xrpc import _record_interactions
 
         monkeypatch.setattr(FEEDS["your-feed"], "exclude_seen_posts", False)
         seen = "app.bsky.feed.defs#interactionSeen"
@@ -4080,7 +4096,8 @@ class TestSendInteractions:
     async def test_seen_recorded_for_slate_feed(self):
         """A token for a feed outside FEEDS came from the slate API, which always
         excludes seen posts, so seen posts are denormalized for it."""
-        from app.routers.xrpc import Interaction, _record_interactions
+        from app.models_xrpc import Interaction
+        from app.routers.xrpc import _record_interactions
 
         seen = "app.bsky.feed.defs#interactionSeen"
         ix = Interaction(
@@ -4099,7 +4116,8 @@ class TestSendInteractions:
     @pytest.mark.asyncio
     async def test_load_test_interaction_is_tagged_and_skips_analytics(self):
         """An lt=True token tags the stored doc and never reaches PostHog."""
-        from app.routers.xrpc import Interaction, _record_interactions
+        from app.models_xrpc import Interaction
+        from app.routers.xrpc import _record_interactions
 
         like = "app.bsky.feed.defs#interactionLike"
         ix = Interaction(item="at://post/1", event=like, feed_context=_make_token(lt=True))
@@ -4120,7 +4138,8 @@ class TestSendInteractions:
     async def test_interaction_carries_the_handle_from_firestore(self):
         """The handle already stored by upsert_user is attached to the event,
         so interactions identify the user the same way feedLoaded does."""
-        from app.routers.xrpc import Interaction, _record_interactions
+        from app.models_xrpc import Interaction
+        from app.routers.xrpc import _record_interactions
 
         like = "app.bsky.feed.defs#interactionLike"
         ix = Interaction(item="at://post/1", event=like, feed_context=_make_token())
@@ -4142,7 +4161,8 @@ class TestSendInteractions:
     async def test_interaction_handle_is_looked_up_once_per_user(self):
         """A batch of interactions from one user costs a single Firestore read —
         this runs per sendInteractions call, so it must not scale with batch size."""
-        from app.routers.xrpc import Interaction, _record_interactions
+        from app.models_xrpc import Interaction
+        from app.routers.xrpc import _record_interactions
 
         like = "app.bsky.feed.defs#interactionLike"
         interactions = [
@@ -4167,7 +4187,8 @@ class TestSendInteractions:
     async def test_interaction_is_still_tracked_when_the_handle_lookup_fails(self):
         """Identity enrichment is best-effort: losing the handle must not also
         lose the behavioural event."""
-        from app.routers.xrpc import Interaction, _record_interactions
+        from app.models_xrpc import Interaction
+        from app.routers.xrpc import _record_interactions
 
         like = "app.bsky.feed.defs#interactionLike"
         ix = Interaction(item="at://post/1", event=like, feed_context=_make_token())
@@ -4189,7 +4210,8 @@ class TestSendInteractions:
 
     @pytest.mark.asyncio
     async def test_interaction_handle_is_none_for_an_unknown_user(self):
-        from app.routers.xrpc import Interaction, _record_interactions
+        from app.models_xrpc import Interaction
+        from app.routers.xrpc import _record_interactions
 
         like = "app.bsky.feed.defs#interactionLike"
         ix = Interaction(item="at://post/1", event=like, feed_context=_make_token())
@@ -4209,7 +4231,8 @@ class TestSendInteractions:
     async def test_load_test_interaction_skips_the_handle_lookup(self):
         """Load-test traffic never reaches PostHog, so it shouldn't pay for a
         Firestore read it has no use for."""
-        from app.routers.xrpc import Interaction, _record_interactions
+        from app.models_xrpc import Interaction
+        from app.routers.xrpc import _record_interactions
 
         like = "app.bsky.feed.defs#interactionLike"
         ix = Interaction(item="at://post/1", event=like, feed_context=_make_token(lt=True))
@@ -4234,7 +4257,8 @@ class TestSendInteractions:
         each routed by the feedContext lt claim.
         """
         from app.feeds import FEEDS
-        from app.routers.xrpc import Interaction, _record_interactions
+        from app.models_xrpc import Interaction
+        from app.routers.xrpc import _record_interactions
 
         monkeypatch.setattr(FEEDS["your-feed"], "exclude_seen_posts", True)
         seen = "app.bsky.feed.defs#interactionSeen"
@@ -4679,20 +4703,20 @@ class TestLoadTestSession:
         return request
 
     def test_helper_disabled_without_secret(self, monkeypatch):
-        from ..routers.xrpc import load_test_did
+        from ..lib.request_identity import load_test_did
 
         monkeypatch.delenv("GE_LOAD_TEST_SECRET", raising=False)
         assert load_test_did(self._request(self._headers())) is None
 
     def test_helper_returns_did_on_match(self):
-        from ..routers.xrpc import load_test_did
+        from ..lib.request_identity import load_test_did
 
         assert load_test_did(self._request(self._headers())) == self.LT_DID
 
     def test_helper_rejects_non_plc_did(self):
         from fastapi import HTTPException
 
-        from ..routers.xrpc import load_test_did
+        from ..lib.request_identity import load_test_did
 
         with pytest.raises(HTTPException) as excinfo:
             load_test_did(self._request(self._headers(did="alice.bsky.social")))
@@ -4772,7 +4796,6 @@ class TestLoadTestSession:
         """A real and a load-test initial request for the same (did, feed, limit)
         must not share a response — otherwise the follower inherits the leader's
         lt provenance."""
-        from app.routers import xrpc as xrpc_mod
 
         # Point both traffic classes at the same DID so only the traffic flag
         # differs in the reuse key.
@@ -4795,7 +4818,7 @@ class TestLoadTestSession:
             ).json()
 
         # Completed requests release both in-flight keys immediately.
-        assert xrpc_mod._initial_requests == {}
+        assert _initial_requests == {}
         real_ctx = decode_feed_context(real["feed"][0]["feedContext"])
         lt_ctx = decode_feed_context(lt["feed"][0]["feedContext"])
         assert real_ctx is not None and lt_ctx is not None
@@ -6542,27 +6565,27 @@ class TestDevSession:
         return request
 
     def test_disabled_when_no_secret_is_configured(self, monkeypatch):
-        from ..routers.xrpc import dev_session_did
+        from ..lib.request_identity import dev_session_did
 
         monkeypatch.delenv("GE_DEV_SESSION_SECRET", raising=False)
         request = self._request({"X-Dev-Session": "anything", "X-Dev-Session-DID": "did:plc:abc"})
         assert dev_session_did(request) is None
 
     def test_ignores_a_wrong_secret(self, monkeypatch):
-        from ..routers.xrpc import dev_session_did
+        from ..lib.request_identity import dev_session_did
 
         monkeypatch.setenv("GE_DEV_SESSION_SECRET", "correct")
         request = self._request({"X-Dev-Session": "wrong", "X-Dev-Session-DID": "did:plc:abc"})
         assert dev_session_did(request) is None
 
     def test_ignores_a_request_with_no_headers(self, monkeypatch):
-        from ..routers.xrpc import dev_session_did
+        from ..lib.request_identity import dev_session_did
 
         monkeypatch.setenv("GE_DEV_SESSION_SECRET", "correct")
         assert dev_session_did(self._request({})) is None
 
     def test_returns_the_did_when_the_secret_matches(self, monkeypatch):
-        from ..routers.xrpc import dev_session_did
+        from ..lib.request_identity import dev_session_did
 
         monkeypatch.setenv("GE_DEV_SESSION_SECRET", "correct")
         request = self._request({"X-Dev-Session": "correct", "X-Dev-Session-DID": "did:plc:abc"})
@@ -6573,7 +6596,7 @@ class TestDevSession:
         # rather than stray traffic to ignore.
         from fastapi import HTTPException
 
-        from ..routers.xrpc import dev_session_did
+        from ..lib.request_identity import dev_session_did
 
         monkeypatch.setenv("GE_DEV_SESSION_SECRET", "correct")
         request = self._request(
@@ -6730,7 +6753,8 @@ class TestPosthogTracking:
         from unittest.mock import AsyncMock, MagicMock, patch
 
         from ..lib.feed_context import FeedContextPayload, encode_feed_context
-        from ..routers.xrpc import Interaction, _record_interactions
+        from ..models_xrpc import Interaction
+        from ..routers.xrpc import _record_interactions
 
         feed_context = encode_feed_context(
             FeedContextPayload(did="did:plc:abc", feed="your-feed", rid="reqid123", iat=0)
@@ -7219,7 +7243,7 @@ def _assert_session_contexts(response, uris: list[str], request_id: str):
 def feed_session(monkeypatch):
     monkeypatch.setenv("GE_FEED_GENERATOR_DID", "did:web:test.example.com")
     monkeypatch.setenv("GE_FEED_CONTEXT_SECRET", "explore-test-secret")
-    xrpc._clear_initial_request_cache()
+    _clear_initial_request_cache()
 
     feed_cfg = xrpc.FEEDS["your-feed"].model_copy(
         update={
@@ -7280,13 +7304,13 @@ def feed_session(monkeypatch):
             request=request, feed=EXPLORE_FEED_URI, limit=limit, cursor=cursor
         )
         # Wait for the real session/discard background handlers before checking writes.
-        await asyncio.gather(*xrpc._background_tasks)
+        await asyncio.gather(*_background_tasks)
         return response
 
     yield SimpleNamespace(
         db=db, cache=cache, user=user, request=request, snapshot=snapshot, load=load, **mocks
     )
-    xrpc._clear_initial_request_cache()
+    _clear_initial_request_cache()
 
 
 @pytest.mark.asyncio
@@ -7360,7 +7384,7 @@ async def test_explore_history_policy_resets_after_pipeline_failure(feed_session
 
     with pytest.raises(error_type):
         await state.load(8)
-    await asyncio.gather(*xrpc._background_tasks)
+    await asyncio.gather(*_background_tasks)
 
     assert get_user_history_policy() == "normal"
 
@@ -7615,9 +7639,9 @@ async def test_reported_explore_impression_still_records_interaction_and_seen_hi
 
     await xrpc.send_interactions(
         request=state.request,
-        body=xrpc.SendInteractionsRequest(
+        body=SendInteractionsRequest(
             interactions=[
-                xrpc.Interaction(
+                Interaction(
                     item=post.post,
                     event="app.bsky.feed.defs#interactionSeen",
                     feed_context=post.feed_context,
@@ -7625,7 +7649,7 @@ async def test_reported_explore_impression_still_records_interaction_and_seen_hi
             ]
         ),
     )
-    await asyncio.gather(*xrpc._background_tasks)
+    await asyncio.gather(*_background_tasks)
 
     record_interactions.assert_awaited_once()
     assert record_interactions.await_args is not None
@@ -7742,17 +7766,17 @@ class TestDrainBackgroundTasks:
             await asyncio.sleep(0.01)
             finished.append(True)
 
-        xrpc._spawn_background(write())
-        await xrpc.drain_background_tasks(timeout=1)
+        _spawn_background(write())
+        await drain_background_tasks(timeout=1)
 
         assert finished == [True]
 
     @pytest.mark.asyncio
     async def test_gives_up_after_the_timeout(self, caplog):
         blocker = asyncio.Event()
-        task = xrpc._spawn_background(blocker.wait())
+        task = _spawn_background(blocker.wait())
 
-        await xrpc.drain_background_tasks(timeout=0.01)
+        await drain_background_tasks(timeout=0.01)
 
         assert not task.done()
         assert "Abandoning 1 background tasks" in caplog.text

@@ -48,6 +48,7 @@ from .lib.average_user_embedding import (  # noqa: E402 - configure logging befo
     init_average_user_embedding,
     set_average_user_embedding,
 )
+from .lib.background_tasks import drain_background_tasks
 from .lib.firebase_auth import init_firebase_auth
 from .lib.api_keys import get_usage_meter
 from .lib.es_client import SlowQueryLoggingES, install_retry_counter
@@ -102,7 +103,7 @@ def _reject_dev_session_secret_in_deployment() -> None:
     """Refuse to run with the dev-session escape hatch enabled outside local dev.
 
     GE_DEV_SESSION_SECRET lets a caller assume any user's identity without an
-    AT Protocol JWT (see routers.xrpc.dev_session_did). That is only ever
+    AT Protocol JWT (see lib.request_identity.dev_session_did). That is only ever
     acceptable locally, so refuse to start rather than serve deployed traffic
     with it enabled — a misconfiguration here is silent and total.
     """
@@ -216,7 +217,7 @@ async def lifespan(app: FastAPI):
         # sent. Give them a bounded window inside Cloud Run's 10 s SIGTERM grace
         # before the Firestore client below is closed.
         try:
-            await xrpc.drain_background_tasks(timeout=5.0)
+            await drain_background_tasks(timeout=5.0)
         except Exception:
             pass
         # Do not carry a prior into a later lifespan in the same process (tests
