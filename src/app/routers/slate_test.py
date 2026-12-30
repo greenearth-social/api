@@ -65,9 +65,9 @@ def fake_app_state():
 def no_user_history():
     """No seen/discarded history for the user, and capture discard writes."""
     with (
-        patch("app.routers.xrpc.get_recent_seen_uris", new_callable=AsyncMock, return_value=[]),
+        patch("app.lib.exclusions.get_recent_seen_uris", new_callable=AsyncMock, return_value=[]),
         patch(
-            "app.routers.xrpc.get_recent_discarded_uris", new_callable=AsyncMock, return_value=[]
+            "app.lib.exclusions.get_recent_discarded_uris", new_callable=AsyncMock, return_value=[]
         ),
         # Nothing on this path needs a real ES round-trip for embeddings.
         patch(
@@ -295,12 +295,12 @@ class TestGenerate:
             gen_patch,
             lookup_patch,
             patch(
-                "app.routers.xrpc.get_recent_seen_uris",
+                "app.lib.exclusions.get_recent_seen_uris",
                 new_callable=AsyncMock,
                 return_value=["at://seen/1"],
             ),
             patch(
-                "app.routers.xrpc.get_recent_discarded_uris",
+                "app.lib.exclusions.get_recent_discarded_uris",
                 new_callable=AsyncMock,
                 return_value=["at://discarded/1", "at://caller/1"],
             ),
@@ -644,11 +644,11 @@ class TestFeedDebugCapture:
         with (
             patch("app.routers.slate._spawn_background", side_effect=spawned.append),
             patch(
-                "app.routers.xrpc._resolve_handles",
+                "app.lib.feed_pipeline._resolve_handles",
                 new_callable=AsyncMock,
                 return_value={USER_DID: "viewer.test", "did:plc:a": "author.test"},
             ),
-            patch("app.routers.xrpc.write_feed_debug", new_callable=AsyncMock) as write,
+            patch("app.lib.feed_pipeline.write_feed_debug", new_callable=AsyncMock) as write,
         ):
             response = _post(
                 _body(
@@ -743,9 +743,11 @@ class TestFeedDebugCapture:
             gen_patch,
             lookup_patch,
             patch("app.routers.slate._spawn_background", side_effect=spawned.append),
-            patch("app.routers.xrpc._resolve_handles", new_callable=AsyncMock, return_value={}),
             patch(
-                "app.routers.xrpc.write_feed_debug",
+                "app.lib.feed_pipeline._resolve_handles", new_callable=AsyncMock, return_value={}
+            ),
+            patch(
+                "app.lib.feed_pipeline.write_feed_debug",
                 new_callable=AsyncMock,
                 side_effect=RuntimeError("debug storage unavailable"),
             ) as write,
@@ -1034,12 +1036,12 @@ class TestPreview:
         with (
             _with_generators(popularity=_candidates("pv", [0.9, 0.1])) as gens,
             patch(
-                "app.routers.xrpc.get_recent_seen_uris",
+                "app.lib.exclusions.get_recent_seen_uris",
                 new_callable=AsyncMock,
                 return_value=["at://seen/1"],
             ),
             patch(
-                "app.routers.xrpc.get_recent_discarded_uris",
+                "app.lib.exclusions.get_recent_discarded_uris",
                 new_callable=AsyncMock,
                 return_value=["at://discarded/1"],
             ),
@@ -1344,7 +1346,7 @@ class TestReadsOverlapThePreviewClaim:
             lookup_patch,
             patch("app.routers.slate.claim_api_preview", side_effect=claim),
             patch(
-                "app.routers.xrpc.get_recent_seen_uris", new_callable=AsyncMock, return_value=[]
+                "app.lib.exclusions.get_recent_seen_uris", new_callable=AsyncMock, return_value=[]
             ) as seen,
         ):
             response = _post(_body(limit=2))
@@ -1363,7 +1365,7 @@ class TestReadsOverlapThePreviewClaim:
         with gen_patch, lookup_patch:
             preview = _post(_body(preview=True))
             assert preview.status_code == 200, preview.text
-            with patch("app.routers.xrpc.get_recent_seen_uris", side_effect=never_answers):
+            with patch("app.lib.exclusions.get_recent_seen_uris", side_effect=never_answers):
                 load = _post(_body(limit=1))
 
         assert load.status_code == 200, load.text

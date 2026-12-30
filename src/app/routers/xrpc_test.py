@@ -23,6 +23,7 @@ from ..documents import (
     UserDocument,
 )
 from ..feeds import FEEDS, LOGGED_OUT_POST_URI
+from ..lib import exclusions, feed_pipeline
 from ..lib.background_tasks import _background_tasks, _spawn_background, drain_background_tasks
 from ..lib.candidates.base import CandidateResult
 from ..lib.embeddings import encode_float32_b64
@@ -219,20 +220,20 @@ class FakeMetricCollector:
 
 @pytest.mark.asyncio
 async def test_preview_exclusions_ignore_seen_and_retain_discarded():
+    from ..lib.exclusions import _generation_exclusions
     from ..lib.injected_posts import _pinned_post_uris
-    from .xrpc import _generation_exclusions
 
     feed_cfg = FEEDS["your-feed"].model_copy(
         update={"exclude_seen_posts": True, "min_rank_score": 0.1}
     )
     with (
         patch(
-            "app.routers.xrpc.get_recent_seen_uris",
+            "app.lib.exclusions.get_recent_seen_uris",
             new_callable=AsyncMock,
             return_value=["at://seen"],
         ) as seen,
         patch(
-            "app.routers.xrpc.get_recent_discarded_uris",
+            "app.lib.exclusions.get_recent_discarded_uris",
             new_callable=AsyncMock,
             return_value=["at://discarded"],
         ) as discarded,
@@ -286,7 +287,7 @@ async def test_feed_generation_knows_whether_the_job_owns_follows_refresh(
             "app.routers.xrpc._run_pipeline_capturing_with_timeout",
             AsyncMock(side_effect=pipeline_result),
         ),
-        patch("app.routers.xrpc.record_discarded_posts", new_callable=AsyncMock),
+        patch("app.lib.exclusions.record_discarded_posts", new_callable=AsyncMock),
         patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock),
         patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock),
         patch("app.routers.xrpc.track_session"),
@@ -379,7 +380,7 @@ async def test_generate_feed_preview_applies_draft_and_only_writes_preview_cache
         patch("app.routers.xrpc._generation_exclusions", exclusions),
         patch("app.routers.xrpc._run_pipeline_capturing_with_timeout", pipeline),
         patch(
-            "app.routers.xrpc.record_discarded_posts", new_callable=AsyncMock
+            "app.lib.exclusions.record_discarded_posts", new_callable=AsyncMock
         ) as record_discarded,
         patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock) as upsert_user,
         patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock) as feed_activity,
@@ -839,8 +840,8 @@ async def test_politics_explanation_survives_pipeline_cache_and_pagination(
     politics, political_score, political_relevance, neutral_relevance
 ):
     from ..lib.feed_cache import FirestoreFeedCache
+    from ..lib.feed_pipeline import _run_pipeline_capturing, _snapshot_page
     from ..lib.rankers.base import RankerResult
-    from .xrpc import _run_pipeline_capturing, _snapshot_page
 
     neutral_uri = "at://did:plc:neutral/app.bsky.feed.post/1"
     political_uri = "at://did:plc:political/app.bsky.feed.post/1"
@@ -1478,7 +1479,7 @@ class TestGetFeedSkeleton:
         with (
             patch("app.lib.candidates.generate.get_generator", side_effect=fake_get),
             patch(
-                "app.routers.xrpc.get_recent_seen_uris",
+                "app.lib.exclusions.get_recent_seen_uris",
                 new_callable=AsyncMock,
                 return_value=["at://seen/1", "at://seen/2"],
             ),
@@ -1526,7 +1527,7 @@ class TestGetFeedSkeleton:
 
         with (
             patch("app.lib.candidates.generate.get_generator", side_effect=fake_get),
-            patch("app.routers.xrpc.get_recent_seen_uris", new_callable=AsyncMock) as seen_fetch,
+            patch("app.lib.exclusions.get_recent_seen_uris", new_callable=AsyncMock) as seen_fetch,
         ):
             resp = client.get("/xrpc/app.bsky.feed.getFeedSkeleton", params={"feed": FEED_URI})
 
@@ -3267,7 +3268,7 @@ class TestSlateCutoffs:
                 new_callable=AsyncMock,
                 return_value=rank_result,
             ),
-            patch("app.routers.xrpc.record_discarded_posts", discarded_mock),
+            patch("app.lib.exclusions.record_discarded_posts", discarded_mock),
         ):
             return client.get(
                 "/xrpc/app.bsky.feed.getFeedSkeleton",
@@ -3307,7 +3308,7 @@ class TestSlateCutoffs:
                 new_callable=AsyncMock,
                 return_value=self._rank_result([0.8, 0.6, 0.5, 0.4]),
             ),
-            patch("app.routers.xrpc.record_discarded_posts", discarded),
+            patch("app.lib.exclusions.record_discarded_posts", discarded),
         ):
             client.get(
                 "/xrpc/app.bsky.feed.getFeedSkeleton",
@@ -3438,14 +3439,14 @@ class TestSlateCutoffs:
                 new_callable=AsyncMock,
                 return_value=rank_result,
             ),
-            patch("app.routers.xrpc.record_discarded_posts", new_callable=AsyncMock),
+            patch("app.lib.exclusions.record_discarded_posts", new_callable=AsyncMock),
             patch(
-                "app.routers.xrpc.get_recent_seen_uris",
+                "app.lib.exclusions.get_recent_seen_uris",
                 new_callable=AsyncMock,
                 return_value=["at://seen/1"],
             ),
             patch(
-                "app.routers.xrpc.get_recent_discarded_uris",
+                "app.lib.exclusions.get_recent_discarded_uris",
                 new_callable=AsyncMock,
                 return_value=["at://disc/1"],
             ),
@@ -3507,12 +3508,12 @@ class TestSlateCutoffs:
                 return_value=[],
             ) as hydrate,
             patch("app.lib.slate_pipeline.run_predict", side_effect=rank) as predict,
-            patch("app.routers.xrpc.record_discarded_posts", side_effect=record_discards),
-            patch("app.routers.xrpc.get_recent_discarded_uris", side_effect=read_discards),
+            patch("app.lib.exclusions.record_discarded_posts", side_effect=record_discards),
+            patch("app.lib.exclusions.get_recent_discarded_uris", side_effect=read_discards),
             patch("app.routers.xrpc.merge_feed_snapshot", new_callable=AsyncMock),
             patch("app.routers.xrpc.stamp_feed_activity", new_callable=AsyncMock),
             patch(
-                "app.routers.xrpc.get_recent_seen_uris",
+                "app.lib.exclusions.get_recent_seen_uris",
                 new_callable=AsyncMock,
                 return_value=["at://seen/1"],
             ),
@@ -3557,7 +3558,7 @@ class TestSlateCutoffs:
                 return_value=rank_result,
             ),
             patch(
-                "app.routers.xrpc.get_recent_discarded_uris", new_callable=AsyncMock
+                "app.lib.exclusions.get_recent_discarded_uris", new_callable=AsyncMock
             ) as discarded_fetch,
         ):
             resp = client.get(
@@ -4486,7 +4487,7 @@ class TestFeedDebugCapture:
             patch(
                 "app.routers.xrpc.merge_feed_snapshot", new_callable=AsyncMock, return_value=False
             ) as mock_snapshot,
-            patch("app.routers.xrpc.write_feed_debug", new_callable=AsyncMock) as mock_debug,
+            patch("app.lib.feed_pipeline.write_feed_debug", new_callable=AsyncMock) as mock_debug,
         ):
             resp = client.get("/xrpc/app.bsky.feed.getFeedSkeleton", params={"feed": FEED_URI})
             assert resp.status_code == 200
@@ -4533,10 +4534,11 @@ class TestFeedDebugCapture:
             patch(
                 "app.routers.xrpc._spawn_background", side_effect=lambda coro: spawned.append(coro)
             ),
+            patch("app.lib.feed_pipeline._spawn_background", side_effect=spawned.append),
             patch(
                 "app.routers.xrpc.merge_feed_snapshot", new_callable=AsyncMock, return_value=False
             ) as mock_snapshot,
-            patch("app.routers.xrpc.write_feed_debug", new_callable=AsyncMock) as mock_debug,
+            patch("app.lib.feed_pipeline.write_feed_debug", new_callable=AsyncMock) as mock_debug,
         ):
             resp = client.get("/xrpc/app.bsky.feed.getFeedSkeleton", params={"feed": FEED_URI})
             assert resp.status_code == 200
@@ -4562,7 +4564,7 @@ class TestFeedDebugCapture:
             patch(
                 "app.routers.xrpc.merge_feed_snapshot", new_callable=AsyncMock, return_value=False
             ) as mock_snapshot,
-            patch("app.routers.xrpc.write_feed_debug", new_callable=AsyncMock) as mock_debug,
+            patch("app.lib.feed_pipeline.write_feed_debug", new_callable=AsyncMock) as mock_debug,
         ):
             resp = client.get("/xrpc/app.bsky.feed.getFeedSkeleton", params={"feed": FEED_URI})
             assert resp.status_code == 200
@@ -6917,7 +6919,7 @@ class TestFailFastFeatureFlag:
         empty_snapshot.generator_diagnostics = []
         empty_snapshot.items_meta = []
         with patch(
-            "app.routers.xrpc._run_pipeline_capturing",
+            "app.lib.feed_pipeline._run_pipeline_capturing",
             new_callable=AsyncMock,
             return_value=(empty_snapshot, []),
         ):
@@ -7235,6 +7237,7 @@ EXPLORE_PIN_URI = "at://ux/explore"
 RETURNING_PIN_URI = "at://ux/returning"
 SURVEY_URI = "at://ux/survey"
 POST_URIS = [f"at://posts/{index}" for index in range(40)]
+FEED_MODULES = (xrpc, exclusions, feed_pipeline)
 
 
 def _assert_session_contexts(response, uris: list[str], request_id: str):
@@ -7307,8 +7310,12 @@ def feed_session(monkeypatch):
         "get_posthog_client": MagicMock(return_value=None),
         "track_session": MagicMock(),
     }
+    # Patch each mock in every module that looks the name up.
     for name, mock in mocks.items():
-        monkeypatch.setattr(xrpc, name, mock)
+        holders = [module for module in FEED_MODULES if hasattr(module, name)]
+        assert holders, name
+        for module in holders:
+            monkeypatch.setattr(module, name, mock)
 
     async def load(limit, cursor=None):
         response = await xrpc.get_feed_skeleton(
