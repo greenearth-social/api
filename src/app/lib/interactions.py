@@ -14,10 +14,10 @@ from .feed_settings_analytics import record_feed_settings_state
 from .firestore import (
     get_user,
     record_interactions,
-    record_seen_posts,
     record_user_post_seen,
     update_survey_post_seen,
 )
+from .firestore_post_history import record_seen_posts
 from .posthog_client import get_posthog_client, track_interaction
 
 logger = logging.getLogger(__name__)

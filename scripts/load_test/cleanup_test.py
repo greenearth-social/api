@@ -266,7 +266,7 @@ def _make_bucket_db(
 
 @pytest.mark.asyncio
 async def test_delete_suffixed_buckets_deletes_only_suffixed():
-    from app.lib.firestore import (
+    from app.lib.firestore_post_history import (
         DISCARDED_POSTS_COLLECTION,
         LOAD_TEST_BUCKET_SUFFIX,
         SEEN_POSTS_COLLECTION,
@@ -289,7 +289,7 @@ async def test_delete_suffixed_buckets_deletes_only_suffixed():
 async def test_delete_suffixed_buckets_skips_flagged_user():
     # A test-created user in the manifest is left to recursive_delete, so the
     # bucket cleaner must not touch (or count) its suffixed buckets.
-    from app.lib.firestore import LOAD_TEST_BUCKET_SUFFIX, SEEN_POSTS_COLLECTION
+    from app.lib.firestore_post_history import LOAD_TEST_BUCKET_SUFFIX, SEEN_POSTS_COLLECTION
 
     lt = _bucket_doc("2026-06-02" + LOAD_TEST_BUCKET_SUFFIX)
     db = _make_bucket_db({SEEN_POSTS_COLLECTION: [lt]}, user_flag=True)
@@ -303,7 +303,7 @@ async def test_delete_suffixed_buckets_skips_flagged_user():
 @pytest.mark.asyncio
 async def test_delete_suffixed_buckets_cleans_subcollection_without_parent_user():
     # Slate loads can write a subcollection without creating its parent user.
-    from app.lib.firestore import LOAD_TEST_BUCKET_SUFFIX, SEEN_POSTS_COLLECTION
+    from app.lib.firestore_post_history import LOAD_TEST_BUCKET_SUFFIX, SEEN_POSTS_COLLECTION
 
     lt = _bucket_doc("2026-06-02" + LOAD_TEST_BUCKET_SUFFIX)
     db = _make_bucket_db({SEEN_POSTS_COLLECTION: [lt]}, user_exists=False)

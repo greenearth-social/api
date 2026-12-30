@@ -6,7 +6,11 @@ import asyncio
 import logging
 
 from ..models import FeedConfig
-from .firestore import get_recent_discarded_uris, get_recent_seen_uris, record_discarded_posts
+from .firestore_post_history import (
+    get_recent_discarded_uris,
+    get_recent_seen_uris,
+    record_discarded_posts,
+)
 from .injected_posts import _pinned_post_uris
 from .telemetry import firestore_op
 
