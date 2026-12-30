@@ -138,12 +138,6 @@ FAVORITE_VIDEO_POST_PROBABILITY = 0.25  # share of eligible first-page loads tha
 FAVORITE_VIDEO_POST_MIN_POSITION = 6  # 1-indexed; the video always lands below the top 5
 
 
-@dataclass
-class _InitialRequestEntry:
-    created_at: float
-    future: Future[FeedSkeletonResponse]
-
-
 _initial_request_lock = Lock()
 _initial_requests: dict[tuple[str, str, int, bool], Future[FeedSkeletonResponse]] = {}
 
