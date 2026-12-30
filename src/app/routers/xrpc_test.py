@@ -5010,7 +5010,6 @@ class TestDiversityScoreMetric:
         score, so it must not be averaged into the mean-similarity metric,
         even when it happens to also be one of the organically-generated
         candidates (and so does carry a real similarity score)."""
-        from app.routers import xrpc as xrpc_mod
 
         from ..lib.diversify import mmr_rerank as real_mmr_rerank
         from ..lib.feed_debug import FeedDebugRecorder, feed_debug_scope
@@ -5041,7 +5040,7 @@ class TestDiversityScoreMetric:
 
         with (
             patch("app.lib.candidates.generate.get_generator", side_effect=fake_get_generator),
-            patch.object(xrpc_mod, "FEEDS", patched_feeds),
+            patch.dict(FEEDS, patched_feeds),
         ):
             client = TestClient(app)
             resp = client.get(f"/xrpc/app.bsky.feed.getFeedSkeleton?feed={RANDOM_FEED_URI}&limit=5")
@@ -5100,7 +5099,6 @@ class TestPinnedPost:
     @patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock)
     def test_pinned_post_is_first_on_first_page(self, *mocks):
         """Pinned post appears as the first item when no cursor is sent."""
-        from app.routers import xrpc as xrpc_mod
 
         candidates = _make_candidates("did:plc:a", 5, "random_posts")
         random_gen = AsyncMock()
@@ -5114,7 +5112,7 @@ class TestPinnedPost:
         patched_feeds = self._make_random_feed_with_pin()
         with (
             patch("app.lib.candidates.generate.get_generator", side_effect=fake_get_generator),
-            patch.object(xrpc_mod, "FEEDS", patched_feeds),
+            patch.dict(FEEDS, patched_feeds),
         ):
             resp = client.get(
                 "/xrpc/app.bsky.feed.getFeedSkeleton",
@@ -5133,8 +5131,6 @@ class TestPinnedPost:
     @patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock)
     @patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock)
     def test_pinned_post_is_excluded_from_observability_snapshot(self, *mocks):
-        from app.routers import xrpc as xrpc_mod
-
         candidates = _make_candidates("did:plc:a", 12, "random_posts")
         random_gen = AsyncMock()
         random_gen.generate.return_value = CandidateResult(
@@ -5146,7 +5142,7 @@ class TestPinnedPost:
                 "app.lib.candidates.generate.get_generator",
                 return_value=random_gen,
             ),
-            patch.object(xrpc_mod, "FEEDS", patched_feeds),
+            patch.dict(FEEDS, patched_feeds),
             patch(
                 "app.routers.xrpc.merge_feed_snapshot",
                 new_callable=AsyncMock,
@@ -5175,7 +5171,6 @@ class TestPinnedPost:
     @patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock)
     def test_pinned_post_not_duplicated_if_in_candidates(self, *mocks):
         """If the pinned URI is already in generated candidates, it appears only once."""
-        from app.routers import xrpc as xrpc_mod
 
         candidates = [
             CandidatePost(
@@ -5194,7 +5189,7 @@ class TestPinnedPost:
         patched_feeds = self._make_random_feed_with_pin()
         with (
             patch("app.lib.candidates.generate.get_generator", side_effect=fake_get_generator),
-            patch.object(xrpc_mod, "FEEDS", patched_feeds),
+            patch.dict(FEEDS, patched_feeds),
         ):
             resp = client.get(
                 "/xrpc/app.bsky.feed.getFeedSkeleton",
@@ -5217,7 +5212,6 @@ class TestPinnedPost:
     def test_pinned_page_cursor_does_not_skip_a_post(self, *mocks):
         """The pinned first page consumes limit-1 generated posts; the cursor
         must account for that so page 2 continues without skipping one."""
-        from app.routers import xrpc as xrpc_mod
 
         candidates = _make_candidates("did:plc:a", 20, "random_posts")
         random_gen = AsyncMock()
@@ -5231,7 +5225,7 @@ class TestPinnedPost:
         patched_feeds = self._make_random_feed_with_pin()
         with (
             patch("app.lib.candidates.generate.get_generator", side_effect=fake_get_generator),
-            patch.object(xrpc_mod, "FEEDS", patched_feeds),
+            patch.dict(FEEDS, patched_feeds),
         ):
             first = client.get(
                 "/xrpc/app.bsky.feed.getFeedSkeleton",
@@ -5242,7 +5236,7 @@ class TestPinnedPost:
         assert first["feed"][-1]["post"] == "at://did:plc:a/8"
         assert FeedCursor.decode(first["cursor"]).offset == 9
 
-        with patch.object(xrpc_mod, "FEEDS", patched_feeds):
+        with patch.dict(FEEDS, patched_feeds):
             second = client.get(
                 "/xrpc/app.bsky.feed.getFeedSkeleton",
                 params={"feed": RANDOM_FEED_URI, "limit": 10, "cursor": first["cursor"]},
@@ -5260,7 +5254,6 @@ class TestPinnedPost:
     @patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock)
     def test_pinned_post_not_on_subsequent_pages(self, *mocks):
         """Pinned post does not appear when a cursor is sent (subsequent pages)."""
-        from app.routers import xrpc as xrpc_mod
 
         patched_feeds = self._make_random_feed_with_pin()
         cache = InMemoryFeedCache()
@@ -5275,7 +5268,7 @@ class TestPinnedPost:
         app.state.feed_cache = cache
 
         cursor = FeedCursor(id="testcacheid", offset=10).encode()
-        with patch.object(xrpc_mod, "FEEDS", patched_feeds):
+        with patch.dict(FEEDS, patched_feeds):
             resp = client.get(
                 "/xrpc/app.bsky.feed.getFeedSkeleton",
                 params={"feed": RANDOM_FEED_URI, "limit": 10, "cursor": cursor},
@@ -5342,7 +5335,6 @@ class TestSurveyPost:
         *_,
     ):
         """A freshness probe returns only its standalone pin and has no survey side effects."""
-        from app.routers import xrpc as xrpc_mod
 
         mock_get_user.return_value = self._eligible_user()
         mock_get_activity.return_value = self._eligible_activity()
@@ -5355,7 +5347,7 @@ class TestSurveyPost:
             update={"pinned_post_uri": "at://first-time"}
         )
 
-        with patch.object(xrpc_mod, "FEEDS", patched):
+        with patch.dict(FEEDS, patched):
             resp = client.get(
                 "/xrpc/app.bsky.feed.getFeedSkeleton",
                 params={"feed": RANKED_FEED_URI, "limit": 1},
@@ -5379,14 +5371,13 @@ class TestSurveyPost:
         self, mock_get_user, mock_get_activity, mock_pipeline, *_
     ):
         """Survey post appears at position 6 for eligible users."""
-        from app.routers import xrpc as xrpc_mod
 
         mock_get_user.return_value = self._eligible_user()
         mock_get_activity.return_value = self._eligible_activity()
         uris = [f"at://did:plc:a/{i}" for i in range(20)]
         mock_pipeline.return_value = (self._make_snapshot(uris), [])
 
-        with patch.object(xrpc_mod, "FEEDS", self._patched_feeds()):
+        with patch.dict(FEEDS, self._patched_feeds()):
             resp = client.get(
                 "/xrpc/app.bsky.feed.getFeedSkeleton",
                 params={"feed": RANKED_FEED_URI, "limit": 10},
@@ -5413,7 +5404,6 @@ class TestSurveyPost:
         self, mock_get_user, mock_get_activity, mock_pipeline, *_
     ):
         """Survey post is suppressed when the user has fewer than 3 loads."""
-        from app.routers import xrpc as xrpc_mod
 
         from ..documents import FeedActivityDocument
 
@@ -5427,7 +5417,7 @@ class TestSurveyPost:
         uris = [f"at://did:plc:a/{i}" for i in range(20)]
         mock_pipeline.return_value = (self._make_snapshot(uris), [])
 
-        with patch.object(xrpc_mod, "FEEDS", self._patched_feeds()):
+        with patch.dict(FEEDS, self._patched_feeds()):
             resp = client.get(
                 "/xrpc/app.bsky.feed.getFeedSkeleton",
                 params={"feed": RANKED_FEED_URI, "limit": 10},
@@ -5451,7 +5441,6 @@ class TestSurveyPost:
         self, mock_get_user, mock_get_activity, mock_pipeline, *_
     ):
         """Survey post is suppressed if the user saw it within the past 7 days."""
-        from app.routers import xrpc as xrpc_mod
 
         from ..documents import UserDocument
 
@@ -5463,7 +5452,7 @@ class TestSurveyPost:
         uris = [f"at://did:plc:a/{i}" for i in range(20)]
         mock_pipeline.return_value = (self._make_snapshot(uris), [])
 
-        with patch.object(xrpc_mod, "FEEDS", self._patched_feeds()):
+        with patch.dict(FEEDS, self._patched_feeds()):
             resp = client.get(
                 "/xrpc/app.bsky.feed.getFeedSkeleton",
                 params={"feed": RANKED_FEED_URI, "limit": 10},
@@ -5487,7 +5476,6 @@ class TestSurveyPost:
         self, mock_get_user, mock_get_activity, mock_pipeline, *_
     ):
         """Survey post reappears after the 7-day cooldown."""
-        from app.routers import xrpc as xrpc_mod
 
         from ..documents import UserDocument
 
@@ -5499,7 +5487,7 @@ class TestSurveyPost:
         uris = [f"at://did:plc:a/{i}" for i in range(20)]
         mock_pipeline.return_value = (self._make_snapshot(uris), [])
 
-        with patch.object(xrpc_mod, "FEEDS", self._patched_feeds()):
+        with patch.dict(FEEDS, self._patched_feeds()):
             resp = client.get(
                 "/xrpc/app.bsky.feed.getFeedSkeleton",
                 params={"feed": RANKED_FEED_URI, "limit": 10},
@@ -5523,7 +5511,6 @@ class TestSurveyPost:
         self, mock_get_user, mock_get_activity, mock_pipeline, *_
     ):
         """Survey URI is excluded from the feed snapshot written for the transparency API."""
-        from app.routers import xrpc as xrpc_mod
 
         mock_get_user.return_value = self._eligible_user()
         mock_get_activity.return_value = self._eligible_activity()
@@ -5531,7 +5518,7 @@ class TestSurveyPost:
         mock_pipeline.return_value = (self._make_snapshot(uris), [])
 
         with (
-            patch.object(xrpc_mod, "FEEDS", self._patched_feeds()),
+            patch.dict(FEEDS, self._patched_feeds()),
             patch(
                 "app.routers.xrpc.merge_feed_snapshot", new_callable=AsyncMock, return_value=False
             ) as snap,
@@ -5560,7 +5547,6 @@ class TestSurveyPost:
         self, mock_get_user, mock_get_activity, mock_pipeline, *_
     ):
         """Cursor offset counts only generated posts so page 2 continues correctly."""
-        from app.routers import xrpc as xrpc_mod
 
         mock_get_user.return_value = self._eligible_user()
         mock_get_activity.return_value = self._eligible_activity()
@@ -5571,7 +5557,7 @@ class TestSurveyPost:
         # Disable pinned post so we control slot math precisely.
         patched["your-feed"] = patched["your-feed"].model_copy(update={"pinned_post_uri": None})
 
-        with patch.object(xrpc_mod, "FEEDS", patched):
+        with patch.dict(FEEDS, patched):
             first = client.get(
                 "/xrpc/app.bsky.feed.getFeedSkeleton",
                 params={"feed": RANKED_FEED_URI, "limit": 10},
@@ -5583,7 +5569,7 @@ class TestSurveyPost:
         # 9 generated posts consumed (limit=10 minus 1 for survey)
         assert FeedCursor.decode(first["cursor"]).offset == 9
 
-        with patch.object(xrpc_mod, "FEEDS", patched):
+        with patch.dict(FEEDS, patched):
             second = client.get(
                 "/xrpc/app.bsky.feed.getFeedSkeleton",
                 params={"feed": RANKED_FEED_URI, "limit": 10, "cursor": first["cursor"]},
@@ -5701,13 +5687,11 @@ class TestFavoriteVideoPost:
         )
 
     def _load(self, feeds, *, limit: int = 30, roll: float = 0.0, position=min, cursor=None):
-        from app.routers import xrpc as xrpc_mod
-
         params: dict[str, str | int] = {"feed": RANKED_FEED_URI, "limit": limit}
         if cursor is not None:
             params["cursor"] = cursor
         with (
-            patch.object(xrpc_mod, "FEEDS", feeds),
+            patch.dict(FEEDS, feeds),
             patch("app.routers.xrpc.random") as rng,
         ):
             rng.random.return_value = roll
@@ -7083,14 +7067,12 @@ class TestLoggedOut:
         get_generator.assert_not_called()
 
     def test_feed_can_override_the_explainer_post(self):
-        from app.routers import xrpc as xrpc_mod
-
         override = "at://did:plc:explainer/app.bsky.feed.post/loggedout"
         patched_feeds = {
             **FEEDS,
             "your-feed": FEEDS["your-feed"].model_copy(update={"logged_out_post_uri": override}),
         }
-        with patch.object(xrpc_mod, "FEEDS", patched_feeds):
+        with patch.dict(FEEDS, patched_feeds):
             resp = client.get(
                 "/xrpc/app.bsky.feed.getFeedSkeleton",
                 params={"feed": RANKED_FEED_URI},
