@@ -90,7 +90,7 @@ def stored_slates():
     """In-memory stand-in for the Firestore last-load and preview documents.
 
     The real helpers are transactional Firestore code tested in
-    lib/firestore_test.py. Here they only need to round-trip, and a served
+    lib/firestore_api_slates_test.py. Here they only need to round-trip, and a served
     preview claim materializes into the in-memory feed cache as the real one
     does into the feed_cache collection.
     """

@@ -45,11 +45,11 @@ from ..lib.exclusions import _record_discarded, user_exclusions
 from ..lib.feed_cache import DEFAULT_TTL_SECONDS
 from ..lib.feed_context import decode_feed_context
 from ..lib.feed_pipeline import _write_feed_debug
-from ..lib.firestore import (
+from ..lib.firestore import get_user
+from ..lib.firestore_api_slates import (
     claim_api_preview,
     delete_api_slate,
     get_api_slate,
-    get_user,
     save_api_slate,
 )
 from ..lib.interactions import _record_interactions
