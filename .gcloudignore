@@ -49,6 +49,8 @@ htmlcov/
 
 # Docs
 README.md
+AGENTS.md
+CLAUDE.md
 docs/
 
 # Scripts (we don't need these in the container)
