@@ -18,11 +18,9 @@ import hmac
 import logging
 import os
 import random
-import time
 import uuid
 from concurrent.futures import Future
 from datetime import UTC, datetime, timedelta
-from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
@@ -43,25 +41,36 @@ from ..feeds import (
 from ..lib.atproto_auth import verify_auth_header
 from ..lib.background_tasks import _spawn_background
 from ..lib.config import set_fail_fast_for_request
+from ..lib.cursor_session import (
+    MAX_BATCH_SIZE,
+    MAX_CURSOR_SESSION_ITEMS,
+    _batch_size,
+    _get_feed_cache,
+    _prefetch_in_progress,
+    _prefetch_next_batch,
+    _record_served_pending_discards,
+    _store_feed_session,
+    _wait_for_prefetch,
+)
 from ..lib.exclusions import _generation_exclusions, _record_discarded
-from ..lib.feed_cache import DEFAULT_TTL_SECONDS, FeedCache, prefetch_lease_held
+from ..lib.feed_cache import DEFAULT_TTL_SECONDS
 from ..lib.feed_context import decode_feed_context
 from ..lib.feed_generation_config import _configured_generation
+from ..lib.feed_load_records import (
+    _read_feed_activity,
+    _record_session,
+    _stamp_feed_activity,
+    _write_feed_snapshot_background,
+)
 from ..lib.feed_pipeline import _run_pipeline_capturing_with_timeout, _snapshot_page
 from ..lib.feed_settings_analytics import record_feed_settings_state
 from ..lib.firestore import (
     claim_accepted_feed_slate,
-    delete_feed_snapshot,
-    get_feed_activity,
     get_user,
-    merge_feed_snapshot,
     record_interactions,
     record_seen_posts,
     record_user_post_seen,
-    stamp_feed_activity,
     update_survey_post_seen,
-    upsert_feed_activity,
-    upsert_user,
 )
 from ..lib.followed_users_cache import set_precompute_user
 from ..lib.initial_requests import _claim_initial_request, _complete_initial_request
@@ -84,7 +93,6 @@ from ..lib.posthog_client import (
     evaluate_feature_flags,
     get_posthog_client,
     track_interaction,
-    track_session,
 )
 from ..lib.preview_pile import (
     build_pile,
@@ -98,7 +106,6 @@ from ..lib.preview_pile import (
     store_pile,
 )
 from ..lib.request_context import (
-    detach_feed_timing,
     set_request_shape,
     set_traffic,
     start_feed_timing,
@@ -170,26 +177,6 @@ def _feed_uri(feed_name: str) -> str:
     return f"at://{_get_service_did()}/app.bsky.feed.generator/{feed_name}"
 
 
-async def _resolve_username(request: Request, user_did: str) -> str:
-    """Resolve the caller's handle from their DID document."""
-    resolver = getattr(request.app.state, "id_resolver", None)
-    if resolver is None:
-        logger.error("id_resolver not initialized")
-        raise HTTPException(status_code=500, detail="Identity resolver unavailable")
-
-    did_doc = await resolver.did.resolve(user_did)
-    if did_doc is None:
-        logger.error("Failed to resolve DID document for %s", user_did)
-        raise HTTPException(status_code=500, detail="Username resolution failed")
-
-    username = did_doc.get_handle()
-    if not username:
-        logger.error("No handle found in DID document for %s", user_did)
-        raise HTTPException(status_code=500, detail="Username resolution failed")
-
-    return username
-
-
 # Recognised interaction event names, stored without their
 # ``app.bsky.feed.defs#`` lexicon prefix. Unknown events are still stored — this
 # set is for reference and lightweight logging only.
@@ -219,32 +206,6 @@ def _short_event(event: str | None) -> str:
     if not event:
         return ""
     return event.rsplit("#", 1)[-1] or event
-
-
-# ---------------------------------------------------------------------------
-# Pagination helpers
-# ---------------------------------------------------------------------------
-
-BATCH_MULTIPLIER = 5  # how many pages of results to fetch for each cursor session
-MAX_BATCH_SIZE = 200  # maximum number of candidates per cursor session
-# Upper bound on items in one cursor session's cache document. Each item
-# carries ~800 bytes of items_meta, and Firestore rejects documents over
-# 1 MiB, so an unbounded deep scroll eventually fails every append.
-MAX_CURSOR_SESSION_ITEMS = 1000
-
-
-def _batch_size(limit: int) -> int:
-    """How many candidates to pre-generate for a new cursor session."""
-    return min(limit * BATCH_MULTIPLIER, MAX_BATCH_SIZE)
-
-
-def _get_feed_cache(request: Request) -> FeedCache:
-    """Return the FeedCache attached during app startup."""
-    cache = getattr(request.app.state, "feed_cache", None)
-    if cache is None:
-        logger.error("FeedCache not initialized")
-        raise HTTPException(status_code=500, detail="Feed cache unavailable")
-    return cache
 
 
 def _is_explore_preview(cursor: str | None,requested_limit: int) -> bool:
@@ -483,427 +444,6 @@ async def generate_feed_preview(
         },
     )
     return preview_snapshot
-
-
-READY_SLATE_SHADOW_METRIC = "feed.ready_slate.shadow_age_seconds"
-
-
-def _record_ready_slate_shadow(previous: FeedActivityDocument | None) -> None:
-    """Record how old a per-user ready slate would be at this first-page load.
-
-    Issue #633 proposes serving first pages from the user's most recent render
-    when it is recent enough. This measures that hit rate without changing
-    behaviour: the age of the previous render (``basis=renders``) and, because
-    the proposal also refreshes a stale slate when an AppView check arrives,
-    the age of the newer of the previous render and check
-    (``basis=renders_or_checks``). Loads with no earlier render are counted in
-    ``feed.ready_slate.shadow_no_prior_count``.
-    """
-    collector = get_metric_collector()
-    if collector is None:
-        return
-    now = datetime.now(UTC)
-    last_render = previous.last_render_at if previous is not None else None
-    last_check = previous.last_check_at if previous is not None else None
-    if not isinstance(last_render, datetime):
-        collector.record("feed.ready_slate.shadow_no_prior_count", 1)
-        return
-    collector.record(
-        READY_SLATE_SHADOW_METRIC,
-        max(0.0, (now - last_render).total_seconds()),
-        basis="renders",
-    )
-    newest = max(last_render, last_check) if isinstance(last_check, datetime) else last_render
-    collector.record(
-        READY_SLATE_SHADOW_METRIC,
-        max(0.0, (now - newest).total_seconds()),
-        basis="renders_or_checks",
-    )
-
-
-# Cursor-session prefetch: when a reader is served the session's last full page,
-# the next batch is generated in the background so their next page comes from
-# the cache instead of waiting on the pipeline. The lease keeps two instances
-# from generating the same batch; a reader that arrives while it is held waits
-# up to PREFETCH_WAIT_SECONDS for it before generating the batch itself.
-PREFETCH_LEASE_SECONDS = 15.0
-PREFETCH_WAIT_SECONDS = 4.0
-PREFETCH_POLL_SECONDS = 0.25
-
-
-def _prefetch_in_progress(cache_doc: FeedCacheDocument) -> bool:
-    return prefetch_lease_held(cache_doc, PREFETCH_LEASE_SECONDS)
-
-
-async def _wait_for_prefetch(
-    feed_cache: FeedCache, request_id: str, offset: int
-) -> FeedCacheDocument | None:
-    """Poll the session until a prefetched batch covers *offset* or the lease ends.
-
-    Returns the latest document read (``None`` if it disappeared); the caller
-    decides whether it now covers the requested page.
-    """
-    deadline = time.monotonic() + PREFETCH_WAIT_SECONDS
-    latest: FeedCacheDocument | None = None
-    outcome = "timed_out"
-    while time.monotonic() < deadline:
-        await asyncio.sleep(PREFETCH_POLL_SECONDS)
-        async with firestore_op(logger, "feed_cache_get", cache_id=request_id):
-            latest = await feed_cache.retrieve_document(request_id)
-        if latest is None:
-            outcome = "expired"
-            break
-        if len(latest.items) > offset:
-            outcome = "served"
-            break
-        if not _prefetch_in_progress(latest):
-            outcome = "abandoned"
-            break
-    if collector := get_metric_collector():
-        collector.record("feed.cache.prefetch_wait_count", 1, outcome=outcome)
-    return latest
-
-
-def _record_served_pending_discards(
-    db,
-    feed_cache: FeedCache,
-    request_id: str,
-    cache_doc: FeedCacheDocument,
-    *,
-    served_through: int,
-    user_did: str,
-    load_test: bool,
-) -> None:
-    """Record a prefetched batch's low-score discards once a page of it is served.
-
-    A prefetched batch the reader never reaches must not exclude its rejected
-    posts from their later feeds, so its discards wait on the session until then.
-    """
-    start = cache_doc.pending_discards_from
-    if not cache_doc.pending_discards or start is None or served_through <= start:
-        return
-    _spawn_background(
-        _record_discarded(db, user_did, list(cache_doc.pending_discards), load_test=load_test)
-    )
-    _spawn_background(_clear_pending_discards(feed_cache, request_id))
-
-
-async def _clear_pending_discards(feed_cache: FeedCache, request_id: str) -> None:
-    try:
-        await feed_cache.clear_pending_discards(request_id)
-    except Exception:
-        logger.warning("Failed to clear pending discards for '%s'", request_id, exc_info=True)
-
-
-async def _prefetch_next_batch(
-    request: Request,
-    db,
-    feed_cache: FeedCache,
-    feed_cfg: FeedConfig,
-    *,
-    request_id: str,
-    stored_items: list[str],
-    excluded_uris: list[str],
-    exclusions,
-    user_did: str,
-    feed_name: str,
-    limit: int,
-    max_age_hours: int,
-    generators_override: dict,
-    contextual_pin_uris: set[str],
-    debug_enabled: bool,
-    load_test: bool,
-) -> None:
-    """Generate and append the session's next batch ahead of the reader.
-
-    Mirrors the end-of-batch regeneration on the cursor path (same exclusions,
-    batch size and session cap), except that discards are held on
-    the session until the batch is served.
-    """
-    # Label this work's metrics as a prefetch without relabelling the cursor
-    # request it was spawned from.
-    detach_feed_timing()
-    set_request_shape(page="prefetch", surface="feed")
-    collector = get_metric_collector()
-
-    def record(outcome: str) -> None:
-        if collector is not None:
-            collector.record("feed.cache.prefetch_count", 1, feed_name=feed_name, outcome=outcome)
-
-    try:
-        claimed = await feed_cache.claim_prefetch(request_id, lease_seconds=PREFETCH_LEASE_SECONDS)
-    except Exception:
-        logger.warning("Failed to claim prefetch for '%s'", request_id, exc_info=True)
-        record("failed")
-        return
-    if not claimed:
-        record("lease_held")
-        return
-
-    appended = False
-    try:
-        session_room = MAX_CURSOR_SESSION_ITEMS - len(stored_items)
-        excluded = await exclusions()
-        gen_request = feed_cfg.gen_request_template.model_copy(
-            update={
-                "user_did": user_did,
-                "num_candidates": min(_batch_size(limit), session_room),
-                "exclude_uris": list(dict.fromkeys([*excluded_uris, *excluded])),
-                "max_age_hours": max_age_hours,
-                **generators_override,
-            }
-        )
-        generated_snapshot, discarded_uris = await _run_pipeline_capturing_with_timeout(
-            request,
-            db,
-            feed_cfg,
-            gen_request,
-            feed_name=feed_name,
-            user_did=user_did,
-            request_id=request_id,
-            regenerated=True,
-            debug_enabled=debug_enabled,
-        )
-        if not load_test:
-            await _stamp_feed_activity(db, user_did, feed_name, "last_render_at")
-        new_uris = [
-            uri for uri in generated_snapshot.items if uri not in contextual_pin_uris
-        ][:session_room]
-        if not new_uris:
-            record("empty")
-            return
-        meta_by_uri = {meta.at_uri: meta for meta in generated_snapshot.items_meta}
-        async with firestore_op(logger, "feed_cache_append", cache_id=request_id):
-            updated = await feed_cache.append_document(
-                request_id,
-                new_uris,
-                [meta_by_uri[uri] for uri in new_uris if uri in meta_by_uri],
-                pending_discards=discarded_uris,
-            )
-        appended = updated is not None
-        record("appended" if appended else "expired")
-        if appended and not load_test:
-            # Pages of this batch are served from the cache with the first batch's
-            # metadata; record this generation's diagnostics in the snapshot now.
-            await merge_feed_snapshot(
-                db, user_did, request_id, _snapshot_page(generated_snapshot, [])
-            )
-    except Exception:
-        logger.warning("Cursor prefetch failed for '%s'", request_id, exc_info=True)
-        record("failed")
-    finally:
-        if not appended:
-            try:
-                await feed_cache.release_prefetch(request_id)
-            except Exception:
-                logger.warning("Failed to release prefetch for '%s'", request_id, exc_info=True)
-
-
-async def _store_feed_session(
-    feed_cache: FeedCache,
-    request_id: str,
-    uris: list[str],
-    snapshot: FeedSnapshotDocument,
-    *,
-    user_did: str,
-    feed_name: str,
-    preference_fingerprint: str,
-    load_test: bool,
-) -> None:
-    """Store a freshly generated batch as the cursor session *request_id*."""
-    meta_by_uri = {meta.at_uri: meta for meta in snapshot.items_meta}
-    async with firestore_op(logger, "feed_cache_set", cache_id=request_id):
-        await feed_cache.store_document(
-            request_id,
-            FeedCacheDocument(
-                items=uris,
-                items_meta=[meta_by_uri[uri] for uri in uris if uri in meta_by_uri],
-                generator_diagnostics=snapshot.generator_diagnostics,
-                user_did=user_did,
-                feed_name=feed_name,
-                generated_at=snapshot.generated_at,
-                api_release_sha=snapshot.api_release_sha,
-                expires_at=datetime.now(UTC) + timedelta(seconds=DEFAULT_TTL_SECONDS),
-                preference_fingerprint=preference_fingerprint,
-                load_test=load_test,
-            ),
-        )
-
-
-async def _read_feed_activity(db, user_did: str, feed_name: str) -> FeedActivityDocument | None:
-    """The user's feed-activity document, or ``None`` when it cannot be read."""
-    try:
-        async with firestore_op(logger, "feed_activity_get"):
-            return await get_feed_activity(db, user_did, feed_name)
-    except Exception:
-        logger.exception("Failed to read feed activity for user '%s'", user_did)
-        return None
-
-
-async def _stamp_feed_activity(
-    db, user_did: str, feed_name: str, field: Literal["last_render_at", "last_check_at"]
-) -> None:
-    """Background ``stamp_feed_activity``; failures only lose a shadow-metric sample."""
-    try:
-        await stamp_feed_activity(db, user_did, feed_name, field)
-    except Exception:
-        logger.warning(
-            "Failed to stamp %s for user '%s', feed '%s'", field, user_did, feed_name,
-            exc_info=True,
-        )
-
-
-async def _record_session(
-    request: Request,
-    user_did: str,
-    feed_name: str,
-    db,
-    *,
-    requested_limit: int,
-    is_load_test: bool = False,
-    is_initial_load: bool = True,
-    record_feed_activity: bool = True,
-) -> None:
-    """Resolve the caller's handle and upsert user + feed-activity docs.
-
-    Runs as a background task so the user-facing latency of getFeedSkeleton
-    isn't paying for firebase roundtrips.
-    Failures are logged but do not surface to the caller.
-
-    For load-test traffic (``is_load_test=True``) the user upsert is tagged as
-    synthetic (and left untouched if the user already exists — see
-    ``upsert_user``), and both feed-activity recording and PostHog tracking are
-    skipped: activity data feeds user selection for future tests, and test
-    traffic must never inflate real analytics.
-
-    ``is_initial_load`` is False for cursor-based (paginated) requests; only
-    initial loads increment the feed-activity load counter used for survey
-    post eligibility, and it is what the ``has_cursor`` analytics property
-    reports.
-
-    ``requested_limit`` is the page size the client asked for, tracked because
-    the Bluesky app requests different sizes from different surfaces.
-
-    Explore previews set ``record_feed_activity=False`` to keep identity and
-    session analytics without counting a preview as a visit to the feed.
-    """
-    # Handle resolution goes over the network to the PLC directory, so it fails
-    # for reasons that have nothing to do with this user existing — a directory
-    # blip, a DID document that's briefly unresolvable. Treat it as enrichment:
-    # losing the handle shouldn't also lose the session record, which is keyed
-    # on the DID we already have.
-    try:
-        username = await _resolve_username(request, user_did)
-    except Exception:
-        logger.warning(
-            "Could not resolve handle for %s; recording session without it",
-            user_did,
-            exc_info=True,
-        )
-        username = None
-
-    now = datetime.now(UTC)
-
-    try:
-        await upsert_user(db, user_did, username, is_load_test=is_load_test)
-    except Exception:
-        logger.exception("Failed to upsert user '%s' in Firestore", user_did)
-
-    if is_load_test:
-        return
-
-    if record_feed_activity:
-        try:
-            upsert = await upsert_feed_activity(
-                db, user_did, feed_name, is_initial_load=is_initial_load
-            )
-            if is_initial_load:
-                _record_ready_slate_shadow(upsert.previous)
-        except Exception:
-            logger.exception(
-                "Failed to record feed activity for user '%s', feed '%s'", user_did, feed_name
-            )
-
-    try:
-        track_session(
-            get_posthog_client(),
-            user_did,
-            username,
-            feed_name,
-            now,
-            requested_limit=requested_limit,
-            has_cursor=not is_initial_load,
-        )
-    except Exception:
-        logger.exception("Failed to track PostHog session for user '%s'", user_did)
-
-
-async def _write_feed_snapshot_background(
-    db,
-    user_did: str,
-    request_id: str,
-    snapshot,
-    *,
-    limit: int,
-    injected_post_count: int = 0,
-    load_test: bool = False,
-) -> None:
-    """Create or extend the lightweight feed snapshot in a background task.
-
-    Separated from ``_run_pipeline_capturing`` so the Firestore write stays
-    off the feed-serving hot path. Failures are logged, never surfaced.
-
-    Load-test traffic (``load_test=True``) still performs the write — that
-    transactional path is part of what the load test exercises — but the
-    snapshot is deleted immediately afterward. Snapshots are read only by the
-    user-facing transparency feed, so a synthetic one must not linger there;
-    delete-after keeps it out of the UI without a provenance field the
-    transparency reader would have to filter on.
-    """
-    try:
-        collector = get_metric_collector()
-        if collector is not None:
-            posts_returned = len(snapshot.items)
-            collector.record(
-                "feed.snapshot.posts_returned_count", posts_returned, feed_name=snapshot.feed_name
-            )
-            collector.record(
-                "feed.snapshot.posts_requested_count", limit, feed_name=snapshot.feed_name
-            )
-            # Injected posts occupy response slots but are excluded from snapshots.
-            generated_posts_requested = limit - injected_post_count
-            # A page filled entirely by injected posts has no generated slots to fulfill.
-            collector.record(
-                "feed.snapshot.posts_fulfilled_ratio",
-                posts_returned / generated_posts_requested if generated_posts_requested else 1.0,
-                feed_name=snapshot.feed_name,
-            )
-        async with firestore_op(logger, "snapshot_merge"):
-            truncated = await merge_feed_snapshot(
-                db,
-                user_did,
-                request_id,
-                snapshot,
-                enforce_document_cap=not load_test,
-            )
-        if truncated:
-            logger.warning(
-                "Feed snapshot reached item limit for user '%s', request '%s'",
-                user_did,
-                request_id,
-                extra={"user_did": user_did, "request_id": request_id},
-            )
-            collector = get_metric_collector()
-            if collector is not None:
-                collector.record("feed.snapshot.truncated_count", 1, feed_name=snapshot.feed_name)
-        if load_test:
-            await delete_feed_snapshot(db, user_did, request_id)
-    except Exception:
-        logger.exception(
-            "Failed to write feed snapshot for user '%s', request '%s'",
-            user_did,
-            request_id,
-        )
 
 
 async def _record_interactions(db, interactions: list[Interaction]) -> None:

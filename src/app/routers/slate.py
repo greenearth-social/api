@@ -40,6 +40,7 @@ from ..documents import (
 from ..lib.background_tasks import _spawn_background
 from ..lib.candidates import get_generator
 from ..lib.candidates.supplied import SuppliedCandidatesGenerator
+from ..lib.cursor_session import _get_feed_cache
 from ..lib.exclusions import _record_discarded, user_exclusions
 from ..lib.feed_cache import DEFAULT_TTL_SECONDS
 from ..lib.feed_context import decode_feed_context
@@ -69,7 +70,7 @@ from ..models import (
 )
 from ..models_xrpc import SendInteractionsRequest
 from ..security import require_api_scope, scope_responses
-from .xrpc import _get_feed_cache, _record_interactions
+from .xrpc import _record_interactions
 
 router = APIRouter(tags=["slate"])
 

@@ -23,13 +23,19 @@ from ..documents import (
     UserDocument,
 )
 from ..feeds import FEEDS, LOGGED_OUT_POST_URI
-from ..lib import exclusions, feed_pipeline
+from ..lib import cursor_session, exclusions, feed_load_records, feed_pipeline
 from ..lib.background_tasks import _background_tasks, _spawn_background, drain_background_tasks
 from ..lib.candidates.base import CandidateResult
+from ..lib.cursor_session import (
+    _prefetch_next_batch,
+    _record_served_pending_discards,
+    _wait_for_prefetch,
+)
 from ..lib.embeddings import encode_float32_b64
 from ..lib.feed_cache import FeedCache, InMemoryFeedCache
 from ..lib.feed_context import decode_feed_context
 from ..lib.feed_generation_config import _configured_generation
+from ..lib.feed_load_records import READY_SLATE_SHADOW_METRIC, _record_ready_slate_shadow
 from ..lib.initial_requests import (
     _claim_initial_request,
     _clear_initial_request_cache,
@@ -288,9 +294,9 @@ async def test_feed_generation_knows_whether_the_job_owns_follows_refresh(
             AsyncMock(side_effect=pipeline_result),
         ),
         patch("app.lib.exclusions.record_discarded_posts", new_callable=AsyncMock),
-        patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock),
-        patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock),
-        patch("app.routers.xrpc.track_session"),
+        patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock),
+        patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock),
+        patch("app.lib.feed_load_records.track_session"),
     ):
         await generate_feed_preview(
             request, "did:plc:testuser", "your-feed", FeedPreferencesDocument()
@@ -382,9 +388,11 @@ async def test_generate_feed_preview_applies_draft_and_only_writes_preview_cache
         patch(
             "app.lib.exclusions.record_discarded_posts", new_callable=AsyncMock
         ) as record_discarded,
-        patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock) as upsert_user,
-        patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock) as feed_activity,
-        patch("app.routers.xrpc.track_session") as track_session,
+        patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock) as upsert_user,
+        patch(
+            "app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock
+        ) as feed_activity,
+        patch("app.lib.feed_load_records.track_session") as track_session,
         caplog.at_level(logging.INFO, logger="app.routers.xrpc"),
     ):
         result = await generate_feed_preview(
@@ -1191,8 +1199,8 @@ class TestGetFeedSkeleton:
     def _mock_firestore_upsert(self):
         """Keep Firestore I/O out of generic feed skeleton tests."""
         with (
-            patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock),
-            patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock),
         ):
             yield
 
@@ -1569,7 +1577,7 @@ class TestGetFeedSkeleton:
         with (
             self._patch_generators(candidates) as mock_get,
             patch(
-                "app.routers.xrpc.merge_feed_snapshot",
+                "app.lib.feed_load_records.merge_feed_snapshot",
                 new_callable=AsyncMock,
                 return_value=False,
             ) as snapshot_write,
@@ -1705,7 +1713,7 @@ class TestGetFeedSkeleton:
         ),
     )
     def test_candidate_batch_size(self, limit, expected):
-        from .xrpc import _batch_size
+        from ..lib.cursor_session import _batch_size
 
         assert _batch_size(limit) == expected
 
@@ -1939,8 +1947,8 @@ class TestCandidateGeneratorOnlyFeeds:
     @pytest.fixture(autouse=True)
     def _mock_firestore_upsert(self):
         with (
-            patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock),
-            patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock),
         ):
             yield
 
@@ -2005,8 +2013,8 @@ class TestFeedSkeletonCursor:
     @pytest.fixture(autouse=True)
     def _mock_firestore_upsert(self):
         with (
-            patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock),
-            patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock),
         ):
             yield
 
@@ -2620,8 +2628,8 @@ class TestGetFeedSkeletonAuth:
     def _mock_firestore_upsert(self):
         """Avoid real Firestore interactions unless a test explicitly patches it."""
         with (
-            patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock),
-            patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock),
         ):
             yield
 
@@ -2689,7 +2697,7 @@ class TestGetFeedSkeletonAuth:
                 new_callable=AsyncMock,
                 return_value=mock_payload,
             ),
-            patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock) as mock_upsert,
+            patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock) as mock_upsert,
         ):
             resp = client.get(
                 "/xrpc/app.bsky.feed.getFeedSkeleton",
@@ -2750,7 +2758,7 @@ class TestGetFeedSkeletonAuth:
                 return_value=mock_payload,
             ),
             patch(
-                "app.routers.xrpc.upsert_user",
+                "app.lib.feed_load_records.upsert_user",
                 new_callable=AsyncMock,
                 side_effect=RuntimeError("firestore down"),
             ),
@@ -2793,7 +2801,7 @@ class TestGetFeedSkeletonAuth:
         """Unauthenticated requests should not write to Firestore."""
         with (
             self._patch_generators(_make_candidates("p", 2)),
-            patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock) as mock_upsert,
+            patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock) as mock_upsert,
         ):
             resp = client.get(
                 "/xrpc/app.bsky.feed.getFeedSkeleton",
@@ -2815,7 +2823,9 @@ class TestGetFeedSkeletonAuth:
                 new_callable=AsyncMock,
                 return_value=mock_payload,
             ),
-            patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock) as mock_activity,
+            patch(
+                "app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock
+            ) as mock_activity,
         ):
             resp = client.get(
                 "/xrpc/app.bsky.feed.getFeedSkeleton",
@@ -2842,7 +2852,7 @@ class TestGetFeedSkeletonAuth:
                 return_value=mock_payload,
             ),
             patch(
-                "app.routers.xrpc.upsert_feed_activity",
+                "app.lib.feed_load_records.upsert_feed_activity",
                 new_callable=AsyncMock,
                 side_effect=RuntimeError("firestore down"),
             ),
@@ -2906,8 +2916,8 @@ class TestRankedFeed:
     @pytest.fixture(autouse=True)
     def _mock_firestore_upsert(self):
         with (
-            patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock),
-            patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock),
         ):
             yield
 
@@ -3199,8 +3209,8 @@ class TestSlateCutoffs:
     @pytest.fixture(autouse=True)
     def _mock_firestore_upsert(self):
         with (
-            patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock),
-            patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock),
         ):
             yield
 
@@ -3510,8 +3520,8 @@ class TestSlateCutoffs:
             patch("app.lib.slate_pipeline.run_predict", side_effect=rank) as predict,
             patch("app.lib.exclusions.record_discarded_posts", side_effect=record_discards),
             patch("app.lib.exclusions.get_recent_discarded_uris", side_effect=read_discards),
-            patch("app.routers.xrpc.merge_feed_snapshot", new_callable=AsyncMock),
-            patch("app.routers.xrpc.stamp_feed_activity", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.merge_feed_snapshot", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.stamp_feed_activity", new_callable=AsyncMock),
             patch(
                 "app.lib.exclusions.get_recent_seen_uris",
                 new_callable=AsyncMock,
@@ -3625,8 +3635,8 @@ class TestBestOfFriendsFeed:
     @pytest.fixture(autouse=True)
     def _mock_firestore_upsert(self):
         with (
-            patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock),
-            patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock),
         ):
             yield
 
@@ -4308,8 +4318,8 @@ class TestFeedDebugCapture:
                 new_callable=AsyncMock,
                 return_value="did:plc:testuser",
             ),
-            patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock),
-            patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock),
         ):
             yield
 
@@ -4330,11 +4340,11 @@ class TestFeedDebugCapture:
 
     @pytest.mark.asyncio
     async def test_empty_snapshot_is_written_to_firestore(self):
-        from ..routers.xrpc import _write_feed_snapshot_background
+        from ..lib.feed_load_records import _write_feed_snapshot_background
 
         snapshot = MagicMock(items=[], feed_name="your-feed", generator_diagnostics=[])
         with patch(
-            "app.routers.xrpc.merge_feed_snapshot", new_callable=AsyncMock, return_value=False
+            "app.lib.feed_load_records.merge_feed_snapshot", new_callable=AsyncMock, return_value=False
         ) as merge:
             await _write_feed_snapshot_background(
                 MagicMock(), "did:plc:testuser", "r1", snapshot, limit=30
@@ -4344,15 +4354,15 @@ class TestFeedDebugCapture:
 
     @pytest.mark.asyncio
     async def test_truncated_snapshot_records_metric(self, caplog):
-        from ..routers.xrpc import _write_feed_snapshot_background
+        from ..lib.feed_load_records import _write_feed_snapshot_background
 
         snapshot = MagicMock(items=["at://a"], feed_name="your-feed")
         collector = MagicMock()
         with (
             patch(
-                "app.routers.xrpc.merge_feed_snapshot", new_callable=AsyncMock, return_value=True
+                "app.lib.feed_load_records.merge_feed_snapshot", new_callable=AsyncMock, return_value=True
             ),
-            patch("app.routers.xrpc.get_metric_collector", return_value=collector),
+            patch("app.lib.feed_load_records.get_metric_collector", return_value=collector),
         ):
             await _write_feed_snapshot_background(
                 MagicMock(), "did:plc:testuser", "r1", snapshot, limit=30
@@ -4363,15 +4373,15 @@ class TestFeedDebugCapture:
 
     @pytest.mark.asyncio
     async def test_posts_returned_count_metric_emitted(self):
-        from ..routers.xrpc import _write_feed_snapshot_background
+        from ..lib.feed_load_records import _write_feed_snapshot_background
 
         snapshot = MagicMock(items=["at://a", "at://b", "at://c"], feed_name="your-feed")
         collector = MagicMock()
         with (
             patch(
-                "app.routers.xrpc.merge_feed_snapshot", new_callable=AsyncMock, return_value=False
+                "app.lib.feed_load_records.merge_feed_snapshot", new_callable=AsyncMock, return_value=False
             ),
-            patch("app.routers.xrpc.get_metric_collector", return_value=collector),
+            patch("app.lib.feed_load_records.get_metric_collector", return_value=collector),
         ):
             await _write_feed_snapshot_background(
                 MagicMock(), "did:plc:testuser", "r1", snapshot, limit=30
@@ -4383,15 +4393,15 @@ class TestFeedDebugCapture:
 
     @pytest.mark.asyncio
     async def test_posts_requested_count_metric_emitted(self):
-        from ..routers.xrpc import _write_feed_snapshot_background
+        from ..lib.feed_load_records import _write_feed_snapshot_background
 
         snapshot = MagicMock(items=["at://a", "at://b", "at://c"], feed_name="your-feed")
         collector = MagicMock()
         with (
             patch(
-                "app.routers.xrpc.merge_feed_snapshot", new_callable=AsyncMock, return_value=False
+                "app.lib.feed_load_records.merge_feed_snapshot", new_callable=AsyncMock, return_value=False
             ),
-            patch("app.routers.xrpc.get_metric_collector", return_value=collector),
+            patch("app.lib.feed_load_records.get_metric_collector", return_value=collector),
         ):
             await _write_feed_snapshot_background(
                 MagicMock(), "did:plc:testuser", "r1", snapshot, limit=30
@@ -4416,7 +4426,7 @@ class TestFeedDebugCapture:
     async def test_posts_fulfilled_ratio_metric_emitted(
         self, requested_count, returned_count, injected_post_count, expected_ratio
     ):
-        from ..routers.xrpc import _write_feed_snapshot_background
+        from ..lib.feed_load_records import _write_feed_snapshot_background
 
         snapshot = MagicMock(
             items=[f"at://post/{index}" for index in range(returned_count)],
@@ -4425,9 +4435,9 @@ class TestFeedDebugCapture:
         collector = MagicMock()
         with (
             patch(
-                "app.routers.xrpc.merge_feed_snapshot", new_callable=AsyncMock, return_value=False
+                "app.lib.feed_load_records.merge_feed_snapshot", new_callable=AsyncMock, return_value=False
             ) as merge,
-            patch("app.routers.xrpc.get_metric_collector", return_value=collector),
+            patch("app.lib.feed_load_records.get_metric_collector", return_value=collector),
         ):
             await _write_feed_snapshot_background(
                 MagicMock(),
@@ -4451,15 +4461,15 @@ class TestFeedDebugCapture:
 
     @pytest.mark.asyncio
     async def test_posts_fulfilled_ratio_is_zero_on_empty_snapshot(self):
-        from ..routers.xrpc import _write_feed_snapshot_background
+        from ..lib.feed_load_records import _write_feed_snapshot_background
 
         snapshot = MagicMock(items=[], feed_name="your-feed", generator_diagnostics=[])
         collector = MagicMock()
         with (
             patch(
-                "app.routers.xrpc.merge_feed_snapshot", new_callable=AsyncMock, return_value=False
+                "app.lib.feed_load_records.merge_feed_snapshot", new_callable=AsyncMock, return_value=False
             ),
-            patch("app.routers.xrpc.get_metric_collector", return_value=collector),
+            patch("app.lib.feed_load_records.get_metric_collector", return_value=collector),
         ):
             await _write_feed_snapshot_background(
                 MagicMock(), "did:plc:testuser", "r1", snapshot, limit=30
@@ -4485,7 +4495,7 @@ class TestFeedDebugCapture:
                 return_value=self._user_doc(False),
             ),
             patch(
-                "app.routers.xrpc.merge_feed_snapshot", new_callable=AsyncMock, return_value=False
+                "app.lib.feed_load_records.merge_feed_snapshot", new_callable=AsyncMock, return_value=False
             ) as mock_snapshot,
             patch("app.lib.feed_pipeline.write_feed_debug", new_callable=AsyncMock) as mock_debug,
         ):
@@ -4505,7 +4515,7 @@ class TestFeedDebugCapture:
                 return_value=self._user_doc(False),
             ),
             patch(
-                "app.routers.xrpc.merge_feed_snapshot", new_callable=AsyncMock, return_value=False
+                "app.lib.feed_load_records.merge_feed_snapshot", new_callable=AsyncMock, return_value=False
             ) as mock_snapshot,
         ):
             response = client.get(
@@ -4536,7 +4546,7 @@ class TestFeedDebugCapture:
             ),
             patch("app.lib.feed_pipeline._spawn_background", side_effect=spawned.append),
             patch(
-                "app.routers.xrpc.merge_feed_snapshot", new_callable=AsyncMock, return_value=False
+                "app.lib.feed_load_records.merge_feed_snapshot", new_callable=AsyncMock, return_value=False
             ) as mock_snapshot,
             patch("app.lib.feed_pipeline.write_feed_debug", new_callable=AsyncMock) as mock_debug,
         ):
@@ -4562,7 +4572,7 @@ class TestFeedDebugCapture:
                 side_effect=RuntimeError("boom"),
             ),
             patch(
-                "app.routers.xrpc.merge_feed_snapshot", new_callable=AsyncMock, return_value=False
+                "app.lib.feed_load_records.merge_feed_snapshot", new_callable=AsyncMock, return_value=False
             ) as mock_snapshot,
             patch("app.lib.feed_pipeline.write_feed_debug", new_callable=AsyncMock) as mock_debug,
         ):
@@ -4602,8 +4612,8 @@ class TestGetFeedSkeletonProbe:
     @pytest.fixture(autouse=True)
     def _mock_firestore(self):
         with (
-            patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock),
-            patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock),
         ):
             yield
 
@@ -4621,7 +4631,7 @@ class TestGetFeedSkeletonProbe:
         with (
             _patch_unranked_your_feed_generators(_make_candidates("p", 3)),
             patch(
-                "app.routers.xrpc.merge_feed_snapshot",
+                "app.lib.feed_load_records.merge_feed_snapshot",
                 new_callable=AsyncMock,
             ) as snapshot_write,
         ):
@@ -4695,8 +4705,8 @@ class TestLoadTestSession:
     @pytest.fixture(autouse=True)
     def _mock_firestore(self):
         with (
-            patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock),
-            patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock),
         ):
             yield
 
@@ -4761,8 +4771,12 @@ class TestLoadTestSession:
         transparency feed."""
         with (
             _patch_unranked_your_feed_generators(_make_candidates("p", 3)),
-            patch("app.routers.xrpc.merge_feed_snapshot", new_callable=AsyncMock) as snapshot_write,
-            patch("app.routers.xrpc.delete_feed_snapshot", new_callable=AsyncMock) as snapshot_del,
+            patch(
+                "app.lib.feed_load_records.merge_feed_snapshot", new_callable=AsyncMock
+            ) as snapshot_write,
+            patch(
+                "app.lib.feed_load_records.delete_feed_snapshot", new_callable=AsyncMock
+            ) as snapshot_del,
         ):
             resp = client.get(
                 "/xrpc/app.bsky.feed.getFeedSkeleton",
@@ -4784,8 +4798,12 @@ class TestLoadTestSession:
                 new_callable=AsyncMock,
                 return_value="did:plc:realuser",
             ),
-            patch("app.routers.xrpc.merge_feed_snapshot", new_callable=AsyncMock) as snapshot_write,
-            patch("app.routers.xrpc.delete_feed_snapshot", new_callable=AsyncMock) as snapshot_del,
+            patch(
+                "app.lib.feed_load_records.merge_feed_snapshot", new_callable=AsyncMock
+            ) as snapshot_write,
+            patch(
+                "app.lib.feed_load_records.delete_feed_snapshot", new_callable=AsyncMock
+            ) as snapshot_del,
         ):
             resp = client.get(
                 "/xrpc/app.bsky.feed.getFeedSkeleton",
@@ -4884,7 +4902,7 @@ class TestLoadTestSession:
     @pytest.mark.asyncio
     async def test_record_session_tags_user_and_skips_analytics(self):
         """upsert_user gets is_load_test=True; feed-activity and PostHog skipped."""
-        from ..routers.xrpc import _record_session
+        from ..lib.feed_load_records import _record_session
 
         db = AsyncMock()
         request = MagicMock()
@@ -4894,10 +4912,12 @@ class TestLoadTestSession:
         request.app.state.id_resolver.did.resolve = AsyncMock(return_value=did_doc)
 
         with (
-            patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock) as upsert,
-            patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock) as activity,
-            patch("app.routers.xrpc.get_posthog_client", return_value=MagicMock()),
-            patch("app.routers.xrpc.track_session") as track,
+            patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock) as upsert,
+            patch(
+                "app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock
+            ) as activity,
+            patch("app.lib.feed_load_records.get_posthog_client", return_value=MagicMock()),
+            patch("app.lib.feed_load_records.track_session") as track,
         ):
             await _record_session(
                 request, self.LT_DID, "your-feed", db, requested_limit=30, is_load_test=True
@@ -4938,8 +4958,8 @@ class TestDiversityScoreMetric:
                 new_callable=AsyncMock,
                 return_value="did:plc:testuser",
             ),
-            patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock),
-            patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock),
         ):
             yield
 
@@ -5123,8 +5143,8 @@ class TestPinnedPost:
         return_value="did:plc:testuser",
     )
     @patch("app.routers.xrpc.get_user", new_callable=AsyncMock, return_value=None)
-    @patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock)
-    @patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock)
     def test_pinned_post_is_first_on_first_page(self, *mocks):
         """Pinned post appears as the first item when no cursor is sent."""
 
@@ -5156,8 +5176,8 @@ class TestPinnedPost:
         return_value="did:plc:testuser",
     )
     @patch("app.routers.xrpc.get_user", new_callable=AsyncMock, return_value=None)
-    @patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock)
-    @patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock)
     def test_pinned_post_is_excluded_from_observability_snapshot(self, *mocks):
         candidates = _make_candidates("did:plc:a", 12, "random_posts")
         random_gen = AsyncMock()
@@ -5172,7 +5192,7 @@ class TestPinnedPost:
             ),
             patch.dict(FEEDS, patched_feeds),
             patch(
-                "app.routers.xrpc.merge_feed_snapshot",
+                "app.lib.feed_load_records.merge_feed_snapshot",
                 new_callable=AsyncMock,
                 return_value=False,
             ) as snapshot_write,
@@ -5195,8 +5215,8 @@ class TestPinnedPost:
         return_value="did:plc:testuser",
     )
     @patch("app.routers.xrpc.get_user", new_callable=AsyncMock, return_value=None)
-    @patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock)
-    @patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock)
     def test_pinned_post_not_duplicated_if_in_candidates(self, *mocks):
         """If the pinned URI is already in generated candidates, it appears only once."""
 
@@ -5235,8 +5255,8 @@ class TestPinnedPost:
         return_value="did:plc:testuser",
     )
     @patch("app.routers.xrpc.get_user", new_callable=AsyncMock, return_value=None)
-    @patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock)
-    @patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock)
     def test_pinned_page_cursor_does_not_skip_a_post(self, *mocks):
         """The pinned first page consumes limit-1 generated posts; the cursor
         must account for that so page 2 continues without skipping one."""
@@ -5278,8 +5298,8 @@ class TestPinnedPost:
         return_value="did:plc:testuser",
     )
     @patch("app.routers.xrpc.get_user", new_callable=AsyncMock, return_value=None)
-    @patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock)
-    @patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock)
     def test_pinned_post_not_on_subsequent_pages(self, *mocks):
         """Pinned post does not appear when a cursor is sent (subsequent pages)."""
 
@@ -5350,10 +5370,10 @@ class TestSurveyPost:
         new_callable=AsyncMock,
         return_value="did:plc:testuser",
     )
-    @patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock)
-    @patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock)
     @patch("app.routers.xrpc._run_pipeline_capturing_with_timeout", new_callable=AsyncMock)
-    @patch("app.routers.xrpc.get_feed_activity", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.get_feed_activity", new_callable=AsyncMock)
     @patch("app.routers.xrpc.get_user", new_callable=AsyncMock)
     def test_one_item_probe_skips_survey(
         self,
@@ -5390,10 +5410,10 @@ class TestSurveyPost:
         new_callable=AsyncMock,
         return_value="did:plc:testuser",
     )
-    @patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock)
-    @patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock)
     @patch("app.routers.xrpc._run_pipeline_capturing_with_timeout", new_callable=AsyncMock)
-    @patch("app.routers.xrpc.get_feed_activity", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.get_feed_activity", new_callable=AsyncMock)
     @patch("app.routers.xrpc.get_user", new_callable=AsyncMock)
     def test_survey_post_injected_at_position_6(
         self, mock_get_user, mock_get_activity, mock_pipeline, *_
@@ -5423,10 +5443,10 @@ class TestSurveyPost:
         new_callable=AsyncMock,
         return_value="did:plc:testuser",
     )
-    @patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock)
-    @patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock)
     @patch("app.routers.xrpc._run_pipeline_capturing_with_timeout", new_callable=AsyncMock)
-    @patch("app.routers.xrpc.get_feed_activity", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.get_feed_activity", new_callable=AsyncMock)
     @patch("app.routers.xrpc.get_user", new_callable=AsyncMock)
     def test_survey_not_shown_when_load_count_below_threshold(
         self, mock_get_user, mock_get_activity, mock_pipeline, *_
@@ -5460,10 +5480,10 @@ class TestSurveyPost:
         new_callable=AsyncMock,
         return_value="did:plc:testuser",
     )
-    @patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock)
-    @patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock)
     @patch("app.routers.xrpc._run_pipeline_capturing_with_timeout", new_callable=AsyncMock)
-    @patch("app.routers.xrpc.get_feed_activity", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.get_feed_activity", new_callable=AsyncMock)
     @patch("app.routers.xrpc.get_user", new_callable=AsyncMock)
     def test_survey_not_shown_when_seen_within_7_days(
         self, mock_get_user, mock_get_activity, mock_pipeline, *_
@@ -5495,10 +5515,10 @@ class TestSurveyPost:
         new_callable=AsyncMock,
         return_value="did:plc:testuser",
     )
-    @patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock)
-    @patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock)
     @patch("app.routers.xrpc._run_pipeline_capturing_with_timeout", new_callable=AsyncMock)
-    @patch("app.routers.xrpc.get_feed_activity", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.get_feed_activity", new_callable=AsyncMock)
     @patch("app.routers.xrpc.get_user", new_callable=AsyncMock)
     def test_survey_shown_after_cooldown_expires(
         self, mock_get_user, mock_get_activity, mock_pipeline, *_
@@ -5530,10 +5550,10 @@ class TestSurveyPost:
         new_callable=AsyncMock,
         return_value="did:plc:testuser",
     )
-    @patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock)
-    @patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock)
     @patch("app.routers.xrpc._run_pipeline_capturing_with_timeout", new_callable=AsyncMock)
-    @patch("app.routers.xrpc.get_feed_activity", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.get_feed_activity", new_callable=AsyncMock)
     @patch("app.routers.xrpc.get_user", new_callable=AsyncMock)
     def test_survey_not_in_observability_snapshot(
         self, mock_get_user, mock_get_activity, mock_pipeline, *_
@@ -5548,7 +5568,7 @@ class TestSurveyPost:
         with (
             patch.dict(FEEDS, self._patched_feeds()),
             patch(
-                "app.routers.xrpc.merge_feed_snapshot", new_callable=AsyncMock, return_value=False
+                "app.lib.feed_load_records.merge_feed_snapshot", new_callable=AsyncMock, return_value=False
             ) as snap,
         ):
             resp = client.get(
@@ -5566,10 +5586,10 @@ class TestSurveyPost:
         new_callable=AsyncMock,
         return_value="did:plc:testuser",
     )
-    @patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock)
-    @patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock)
     @patch("app.routers.xrpc._run_pipeline_capturing_with_timeout", new_callable=AsyncMock)
-    @patch("app.routers.xrpc.get_feed_activity", new_callable=AsyncMock)
+    @patch("app.lib.feed_load_records.get_feed_activity", new_callable=AsyncMock)
     @patch("app.routers.xrpc.get_user", new_callable=AsyncMock)
     def test_survey_cursor_offset_excludes_survey_uri(
         self, mock_get_user, mock_get_activity, mock_pipeline, *_
@@ -5597,7 +5617,11 @@ class TestSurveyPost:
         # 9 generated posts consumed (limit=10 minus 1 for survey)
         assert FeedCursor.decode(first["cursor"]).offset == 9
 
-        with patch.dict(FEEDS, patched):
+        with (
+            patch.dict(FEEDS, patched),
+            # This page starts a prefetch, which looks the pipeline up in its own module.
+            patch("app.lib.cursor_session._run_pipeline_capturing_with_timeout", mock_pipeline),
+        ):
             second = client.get(
                 "/xrpc/app.bsky.feed.getFeedSkeleton",
                 params={"feed": RANKED_FEED_URI, "limit": 10, "cursor": first["cursor"]},
@@ -5676,10 +5700,10 @@ class TestFavoriteVideoPostSelection:
     new_callable=AsyncMock,
     return_value="did:plc:testuser",
 )
-@patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock)
-@patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock)
+@patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock)
+@patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock)
 @patch("app.routers.xrpc._run_pipeline_capturing_with_timeout", new_callable=AsyncMock)
-@patch("app.routers.xrpc.get_feed_activity", new_callable=AsyncMock)
+@patch("app.lib.feed_load_records.get_feed_activity", new_callable=AsyncMock)
 @patch("app.routers.xrpc.get_user", new_callable=AsyncMock)
 class TestFavoriteVideoPost:
     VIDEO_URI = "at://did:plc:notifyauthor/app.bsky.feed.post/favoritevideo"
@@ -5845,7 +5869,7 @@ class TestFavoriteVideoPost:
         feeds = self._patched_feeds(pinned=False)
 
         with patch(
-            "app.routers.xrpc.merge_feed_snapshot", new_callable=AsyncMock, return_value=False
+            "app.lib.feed_load_records.merge_feed_snapshot", new_callable=AsyncMock, return_value=False
         ) as snap:
             first = self._load(feeds, limit=10)
 
@@ -5882,8 +5906,8 @@ class TestSourceWeightsOverride:
     @pytest.fixture(autouse=True)
     def _mock_upsert(self):
         with (
-            patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock),
-            patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock),
         ):
             yield
 
@@ -6247,8 +6271,8 @@ class TestPurposeOverride:
     @pytest.fixture(autouse=True)
     def _mock_upsert(self):
         with (
-            patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock),
-            patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock),
         ):
             yield
 
@@ -6279,8 +6303,8 @@ class TestFeedScopedControls:
                 new_callable=AsyncMock,
                 return_value="did:plc:testuser",
             ),
-            patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock),
-            patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock),
         ):
             yield
 
@@ -6354,8 +6378,8 @@ class TestGetFeedSkeletonMetrics:
     @pytest.fixture(autouse=True)
     def _mock_firestore_upsert(self):
         with (
-            patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock),
-            patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock),
         ):
             yield
 
@@ -6665,7 +6689,7 @@ class TestPosthogTracking:
     async def test_record_session_calls_track_session(self):
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from ..routers.xrpc import _record_session
+        from ..lib.feed_load_records import _record_session
 
         db = AsyncMock()
         request = MagicMock()
@@ -6675,8 +6699,8 @@ class TestPosthogTracking:
         request.app.state.id_resolver.did.resolve = AsyncMock(return_value=did_doc)
 
         mock_client = MagicMock()
-        with patch("app.routers.xrpc.get_posthog_client", return_value=mock_client):
-            with patch("app.routers.xrpc.track_session") as mock_track:
+        with patch("app.lib.feed_load_records.get_posthog_client", return_value=mock_client):
+            with patch("app.lib.feed_load_records.track_session") as mock_track:
                 await _record_session(request, "did:plc:abc", "your-feed", db, requested_limit=30)
                 mock_track.assert_called_once()
                 call_kwargs = mock_track.call_args
@@ -6694,7 +6718,7 @@ class TestPosthogTracking:
         """
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from ..routers.xrpc import _record_session
+        from ..lib.feed_load_records import _record_session
 
         db = AsyncMock()
         request = MagicMock()
@@ -6704,10 +6728,10 @@ class TestPosthogTracking:
         request.app.state.id_resolver.did.resolve = AsyncMock(return_value=did_doc)
 
         with (
-            patch("app.routers.xrpc.get_posthog_client", return_value=MagicMock()),
-            patch("app.routers.xrpc.upsert_user", new=AsyncMock()),
-            patch("app.routers.xrpc.upsert_feed_activity", new=AsyncMock()),
-            patch("app.routers.xrpc.track_session") as mock_track,
+            patch("app.lib.feed_load_records.get_posthog_client", return_value=MagicMock()),
+            patch("app.lib.feed_load_records.upsert_user", new=AsyncMock()),
+            patch("app.lib.feed_load_records.upsert_feed_activity", new=AsyncMock()),
+            patch("app.lib.feed_load_records.track_session") as mock_track,
         ):
             await _record_session(
                 request,
@@ -6732,7 +6756,7 @@ class TestPosthogTracking:
         """
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from ..routers.xrpc import _record_session
+        from ..lib.feed_load_records import _record_session
 
         db = AsyncMock()
         request = MagicMock()
@@ -6741,11 +6765,11 @@ class TestPosthogTracking:
             side_effect=RuntimeError("PLC directory unavailable")
         )
 
-        with patch("app.routers.xrpc.get_posthog_client", return_value=MagicMock()):
-            with patch("app.routers.xrpc.track_session") as mock_track:
-                with patch("app.routers.xrpc.upsert_user", new=AsyncMock()) as mock_upsert:
+        with patch("app.lib.feed_load_records.get_posthog_client", return_value=MagicMock()):
+            with patch("app.lib.feed_load_records.track_session") as mock_track:
+                with patch("app.lib.feed_load_records.upsert_user", new=AsyncMock()) as mock_upsert:
                     with patch(
-                        "app.routers.xrpc.upsert_feed_activity", new=AsyncMock()
+                        "app.lib.feed_load_records.upsert_feed_activity", new=AsyncMock()
                     ) as mock_activity:
                         await _record_session(
                             request, "did:plc:abc", "your-feed", db, requested_limit=30
@@ -6808,8 +6832,8 @@ class TestCandidateBatch:
     @pytest.fixture(autouse=True)
     def _mock_firestore(self):
         with (
-            patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock),
-            patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock),
             patch("app.routers.xrpc.get_user", new_callable=AsyncMock, return_value=None),
         ):
             yield
@@ -6906,8 +6930,8 @@ class TestFailFastFeatureFlag:
     @pytest.fixture(autouse=True)
     def _mock_firestore_upsert(self):
         with (
-            patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock),
-            patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock),
             patch("app.routers.xrpc.get_user", new_callable=AsyncMock, return_value=None),
         ):
             yield
@@ -7120,7 +7144,7 @@ class TestLoggedOut:
     def test_explainer_response_touches_no_user_data(self):
         with (
             patch("app.routers.xrpc.get_user", new_callable=AsyncMock) as get_user_mock,
-            patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock) as upsert_mock,
+            patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock) as upsert_mock,
         ):
             resp = client.get(
                 "/xrpc/app.bsky.feed.getFeedSkeleton",
@@ -7167,8 +7191,10 @@ class TestLoggedOut:
             ) as evaluate_flags,
             patch("app.routers.xrpc.set_fail_fast_for_request") as set_fail_fast,
             patch("app.routers.xrpc.get_user", new_callable=AsyncMock) as get_user_mock,
-            patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock) as upsert_mock,
-            patch("app.routers.xrpc.merge_feed_snapshot", new_callable=AsyncMock) as snapshot_mock,
+            patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock) as upsert_mock,
+            patch(
+                "app.lib.feed_load_records.merge_feed_snapshot", new_callable=AsyncMock
+            ) as snapshot_mock,
         ):
             resp = client.get(
                 "/xrpc/app.bsky.feed.getFeedSkeleton",
@@ -7237,7 +7263,7 @@ EXPLORE_PIN_URI = "at://ux/explore"
 RETURNING_PIN_URI = "at://ux/returning"
 SURVEY_URI = "at://ux/survey"
 POST_URIS = [f"at://posts/{index}" for index in range(40)]
-FEED_MODULES = (xrpc, exclusions, feed_pipeline)
+FEED_MODULES = (xrpc, cursor_session, exclusions, feed_load_records, feed_pipeline)
 
 
 def _assert_session_contexts(response, uris: list[str], request_id: str):
@@ -7724,8 +7750,8 @@ class TestReadySlateShadowMetric:
 
     def _record(self, previous):
         collector = MagicMock()
-        with patch("app.routers.xrpc.get_metric_collector", return_value=collector):
-            xrpc._record_ready_slate_shadow(previous)
+        with patch("app.lib.feed_load_records.get_metric_collector", return_value=collector):
+            _record_ready_slate_shadow(previous)
         return collector
 
     def _activity(self, **fields):
@@ -7745,7 +7771,7 @@ class TestReadySlateShadowMetric:
         calls = {
             call.kwargs["basis"]: call.args[1]
             for call in collector.record.call_args_list
-            if call.args[0] == xrpc.READY_SLATE_SHADOW_METRIC
+            if call.args[0] == READY_SLATE_SHADOW_METRIC
         }
         assert calls["renders"] == pytest.approx(40 * 60, abs=5)
         assert calls["renders_or_checks"] == pytest.approx(5 * 60, abs=5)
@@ -7762,7 +7788,7 @@ class TestReadySlateShadowMetric:
         ages = [
             call.args[1]
             for call in collector.record.call_args_list
-            if call.args[0] == xrpc.READY_SLATE_SHADOW_METRIC
+            if call.args[0] == READY_SLATE_SHADOW_METRIC
         ]
         assert ages == [pytest.approx(180, abs=5), pytest.approx(180, abs=5)]
 
@@ -7814,8 +7840,8 @@ class TestCursorPrefetch:
                 new_callable=AsyncMock,
                 return_value="did:plc:testuser",
             ),
-            patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock),
-            patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock),
+            patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock),
             patch("app.routers.xrpc.get_user", new_callable=AsyncMock, return_value=None),
         ):
             yield
@@ -7863,15 +7889,15 @@ class TestCursorPrefetch:
         kwargs.update(overrides)
         with (
             patch(
-                "app.routers.xrpc._run_pipeline_capturing_with_timeout",
+                "app.lib.cursor_session._run_pipeline_capturing_with_timeout",
                 new_callable=AsyncMock,
                 return_value=pipeline_result,
             ) as pipeline,
-            patch("app.routers.xrpc._stamp_feed_activity", new_callable=AsyncMock),
-            patch("app.routers.xrpc.merge_feed_snapshot", new_callable=AsyncMock),
-            patch("app.routers.xrpc._record_discarded", new_callable=AsyncMock) as discarded,
+            patch("app.lib.cursor_session._stamp_feed_activity", new_callable=AsyncMock),
+            patch("app.lib.cursor_session.merge_feed_snapshot", new_callable=AsyncMock),
+            patch("app.lib.cursor_session._record_discarded", new_callable=AsyncMock) as discarded,
         ):
-            await xrpc._prefetch_next_batch(
+            await _prefetch_next_batch(
                 MagicMock(), MagicMock(), cache, FEEDS[FEED_RKEY], **kwargs
             )
         return pipeline, discarded
@@ -7930,11 +7956,11 @@ class TestCursorPrefetch:
         cache = InMemoryFeedCache()
         await cache.store_document("s", self._session(["at://a"]))
         with patch(
-            "app.routers.xrpc._run_pipeline_capturing_with_timeout",
+            "app.lib.cursor_session._run_pipeline_capturing_with_timeout",
             new_callable=AsyncMock,
             side_effect=TimeoutError(),
         ):
-            await xrpc._prefetch_next_batch(
+            await _prefetch_next_batch(
                 MagicMock(), MagicMock(), cache, FEEDS[FEED_RKEY],
                 request_id="s", stored_items=["at://a"], excluded_uris=["at://a"],
                 exclusions=AsyncMock(return_value=[]), user_did="did:plc:testuser",
@@ -7953,13 +7979,13 @@ class TestCursorPrefetch:
             ["at://a", "at://b", "at://c"], pending_discards=["at://low"], pending_discards_from=2
         )
         spawned = []
-        with patch("app.routers.xrpc._spawn_background", side_effect=spawned.append):
-            xrpc._record_served_pending_discards(
+        with patch("app.lib.cursor_session._spawn_background", side_effect=spawned.append):
+            _record_served_pending_discards(
                 MagicMock(), MagicMock(), "s", doc,
                 served_through=2, user_did="did:plc:testuser", load_test=False,
             )
             assert spawned == []
-            xrpc._record_served_pending_discards(
+            _record_served_pending_discards(
                 MagicMock(), MagicMock(), "s", doc,
                 served_through=3, user_did="did:plc:testuser", load_test=False,
             )
@@ -7973,14 +7999,14 @@ class TestCursorPrefetch:
         await cache.store_document(
             "s", self._session(["at://a"], prefetch_started_at=datetime.now(UTC))
         )
-        monkeypatch.setattr(xrpc, "PREFETCH_POLL_SECONDS", 0.01)
+        monkeypatch.setattr(cursor_session, "PREFETCH_POLL_SECONDS", 0.01)
 
         async def finish_prefetch():
             await asyncio.sleep(0.03)
             await cache.append_document("s", ["at://b"], [PipelineItemMeta(at_uri="at://b")])
 
         finisher = asyncio.create_task(finish_prefetch())
-        latest = await xrpc._wait_for_prefetch(cache, "s", offset=1)
+        latest = await _wait_for_prefetch(cache, "s", offset=1)
         await finisher
 
         assert latest is not None

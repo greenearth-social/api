@@ -1216,8 +1216,8 @@ def test_saved_preview_acceptance_mysky_and_waist_share_one_organic_slate(client
             new_callable=AsyncMock,
             side_effect=write_snapshot,
         ),
-        patch("app.routers.xrpc.upsert_user", new_callable=AsyncMock),
-        patch("app.routers.xrpc.upsert_feed_activity", new_callable=AsyncMock),
+        patch("app.lib.feed_load_records.upsert_user", new_callable=AsyncMock),
+        patch("app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock),
         patch("app.routers.xrpc.get_posthog_client", return_value=None),
         patch(
             "app.routers.feed_transparency.get_recent_feed_snapshots",
