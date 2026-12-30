@@ -28,11 +28,8 @@ from ..lib.feed_cache import DEFAULT_TTL_SECONDS
 from ..lib.feed_preview import generate_feed_preview
 from ..lib.feed_settings_analytics import record_feed_settings_state
 from ..lib.firebase_auth import FirebaseUser
-from ..lib.firestore import (
-    StaleFeedPreviewError,
-    accept_feed_preview,
-    mark_settings_visited,
-)
+from ..lib.firestore import mark_settings_visited
+from ..lib.firestore_feed_settings import StaleFeedPreviewError, accept_feed_preview
 from ..lib.firestore_feed_snapshots import get_feed_snapshot, get_recent_feed_snapshots
 from ..lib.metrics import get_metric_collector
 from ..lib.post_blocks import (

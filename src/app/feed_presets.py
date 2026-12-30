@@ -6,7 +6,7 @@ stores the key they last picked, as sent. Responses report that key only while
 the saved controls still match the preset's *current* definition, so two people
 reported on the same preset always have the same settings.
 
-Must not import ``lib.firestore``: that module imports this one.
+Must not import ``lib.firestore_feed_settings``: that module imports this one.
 """
 
 from __future__ import annotations

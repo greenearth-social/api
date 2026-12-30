@@ -103,7 +103,7 @@ def _preset_json(key: str = "calmer", **changes) -> dict:
 def preset_db(client, monkeypatch) -> _FakeFirestore:
     db = _FakeFirestore()
     app.state.firestore = db
-    monkeypatch.setattr("app.lib.firestore.async_transactional", lambda fn: fn)
+    monkeypatch.setattr("app.lib.firestore_feed_settings.async_transactional", lambda fn: fn)
     monkeypatch.setattr("app.lib.user_preferences.record_feed_settings_state", AsyncMock())
     return db
 

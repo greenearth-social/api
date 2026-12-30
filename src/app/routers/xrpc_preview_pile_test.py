@@ -418,7 +418,7 @@ def env(monkeypatch) -> _Env:
     monkeypatch.setattr("app.lib.feed_preview.get_posthog_client", lambda: None)
     monkeypatch.setattr("app.lib.feed_preview._generation_exclusions", env.exclusions)
     monkeypatch.setattr("app.lib.feed_preview._spawn_background", env.spawned.append)
-    monkeypatch.setattr("app.lib.firestore.async_transactional", lambda fn: fn)
+    monkeypatch.setattr("app.lib.firestore_feed_settings.async_transactional", lambda fn: fn)
     return env
 
 

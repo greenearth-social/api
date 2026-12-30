@@ -11,7 +11,8 @@ from ..feeds import FEEDS
 from ..models_feed_transparency import FeedPreferences, PreferencesResponse
 from .feed_preferences import resolve_feed_preferences
 from .feed_settings_analytics import record_feed_settings_state
-from .firestore import delete_most_recent_seen_bucket, get_user, patch_user_feed_preferences
+from .firestore import delete_most_recent_seen_bucket, get_user
+from .firestore_feed_settings import patch_user_feed_preferences
 
 logger = logging.getLogger(__name__)
 

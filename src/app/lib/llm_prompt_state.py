@@ -14,13 +14,13 @@ from ..documents import (
 from ..feed_presets import with_reported_preset
 from .feed_preferences import DEFAULT_SOURCE_WEIGHTS, resolve_feed_preferences
 from .firestore import (
-    ACCEPTED_FEED_SLATES_COLLECTION,
     LLM_QUERY_VECTORS_SUBCOLLECTION,
     USERS_COLLECTION,
     get_latest_llm_query_vector,
     get_llm_query_vector,
     user_doc_id,
 )
+from .firestore_feed_settings import ACCEPTED_FEED_SLATES_COLLECTION
 
 
 class PromptChangedError(Exception):

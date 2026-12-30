@@ -65,7 +65,8 @@ from ..lib.feed_load_records import (
     _write_feed_snapshot_background,
 )
 from ..lib.feed_pipeline import _run_pipeline_capturing_with_timeout, _snapshot_page
-from ..lib.firestore import claim_accepted_feed_slate, get_user
+from ..lib.firestore import get_user
+from ..lib.firestore_feed_settings import claim_accepted_feed_slate
 from ..lib.followed_users_cache import set_precompute_user
 from ..lib.initial_requests import _claim_initial_request, _complete_initial_request
 from ..lib.injected_posts import (

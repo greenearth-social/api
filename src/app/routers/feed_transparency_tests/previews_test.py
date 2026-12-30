@@ -16,7 +16,7 @@ from ...documents import (
     GeneratorMeta,
     PipelineItemMeta,
 )
-from ...lib.firestore import StaleFeedPreviewError
+from ...lib.firestore_feed_settings import StaleFeedPreviewError
 from ...main import app
 from .support import _snapshot_doc
 
