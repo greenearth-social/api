@@ -181,8 +181,8 @@ def user_doc_id(user_did: str) -> str:
     """Firestore document ID for *user_did*.
 
     Deferred rather than imported at module scope: ``lib.firestore`` imports
-    ``documents``, which pulls in the candidate generators, which import this
-    module.  Sharing the helper keeps this collection keyed exactly like
+    ``feed_debug_documents``, which pulls in the candidate generators, which
+    import this module.  Sharing the helper keeps this collection keyed exactly like
     ``users``.
     """
     from .firestore import user_doc_id as _user_doc_id

@@ -26,7 +26,6 @@ from ..documents import (
     AcceptedFeedSlateDocument,
     FeedActivityDocument,
     FeedCacheDocument,
-    FeedDebugDocument,
     FeedPreferencesDocument,
     FeedSnapshotDocument,
     GeneratorDiagnostic,
@@ -36,6 +35,7 @@ from ..documents import (
     StoredSlateDocument,
     UserDocument,
 )
+from ..feed_debug_documents import FeedDebugDocument
 from ..feed_presets import reported_preset
 from .feed_cache import FEED_CACHE_COLLECTION
 from .feed_preferences import preference_source, resolve_feed_preferences

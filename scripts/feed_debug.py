@@ -44,7 +44,7 @@ from feed_format import fmt_score as _fmt_score
 from feed_format import media_badges
 from feed_format import relative_time as _relative_time
 
-from app.documents import FeedDebugDocument
+from app.feed_debug_documents import FeedDebugDocument
 from app.lib.firestore import (
     get_feed_debug,
     get_recent_feed_debug,

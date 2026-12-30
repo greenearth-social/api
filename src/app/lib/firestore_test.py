@@ -11,7 +11,6 @@ from google.cloud.firestore import ArrayUnion
 
 from ..documents import (
     FeedCacheDocument,
-    FeedDebugDocument,
     FeedPreferencesDocument,
     FeedSnapshotDocument,
     GeneratorDiagnostic,
@@ -20,6 +19,7 @@ from ..documents import (
     SourceWeightsDocument,
     StoredSlateDocument,
 )
+from ..feed_debug_documents import FeedDebugDocument
 from ..lib.firestore import (
     DISCARDED_POSTS_COLLECTION,
     FEED_SNAPSHOTS_COLLECTION,

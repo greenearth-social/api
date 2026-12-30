@@ -26,7 +26,8 @@ import math
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from ..documents import FeedDebugDocument, FeedSnapshotDocument, GeneratorMeta
+    from ..documents import FeedSnapshotDocument, GeneratorMeta
+    from ..feed_debug_documents import FeedDebugDocument
     from ..models import (
         CandidateGenerateRequest,
         CandidatePost,
@@ -220,8 +221,8 @@ class FeedDebugRecorder:
         content, and stamping resolved author handles onto stored candidates.
         """
         # Imported here (not at module top) to avoid an import cycle:
-        # documents -> candidates.base -> ... -> feed_debug -> documents.
-        from ..documents import (
+        # feed_debug_documents -> candidates.base -> ... -> feed_debug.
+        from ..feed_debug_documents import (
             FeedDebugDiversificationEntry,
             FeedDebugDocument,
             FeedDebugModelScoreEntry,
