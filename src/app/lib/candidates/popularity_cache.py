@@ -35,18 +35,16 @@ import os
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Awaitable, Callable
+from typing import Awaitable, Callable
 
 from google.cloud.firestore import AsyncClient, async_transactional  # type: ignore[import-untyped]
 from pydantic import TypeAdapter
 
+from ...documents import PopularityCacheDocument
 from ...models import CandidatePost, MaxAgeHours
 from ..metrics import get_metric_collector
 from ..release import api_release_sha
 from ..telemetry import firestore_op
-
-if TYPE_CHECKING:
-    from ...documents import PopularityCacheDocument
 
 logger = logging.getLogger(__name__)
 
@@ -268,10 +266,6 @@ class PopularityCache:
         return self._db.collection(POPULARITY_CACHE_COLLECTION).document(key)
 
     async def _read(self, key: str) -> PopularityPool | None:
-        # Imported here (not at module top) to avoid an import cycle:
-        # documents -> candidates.base -> ... -> popularity_cache -> documents.
-        from ...documents import PopularityCacheDocument
-
         async with firestore_op(logger, "popularity_cache_get"):
             doc = await self._doc_ref(key).get()
         if not doc.exists:
@@ -314,8 +308,6 @@ class PopularityCache:
         return PopularityPool(candidates=candidates, generated_at=_as_utc(cache_doc.generated_at))
 
     async def _store(self, key: str, candidates: list[CandidatePost]) -> None:
-        from ...documents import PopularityCacheDocument  # cycle; see _read
-
         payload, stored = _serialize_within_limit(candidates)
         now = datetime.now(timezone.utc)
         cache_doc = PopularityCacheDocument(
@@ -345,8 +337,6 @@ class PopularityCache:
         Returns ``False`` when another instance already refreshed the entry
         (it is fresh again) or is refreshing it now under an unexpired lease.
         """
-        from ...documents import PopularityCacheDocument  # cycle; see _read
-
         ref = self._doc_ref(key)
         ttl = ttl_seconds()
         lease = lease_seconds()

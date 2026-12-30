@@ -421,7 +421,7 @@ report_side_effects() {
     log_info "Rollback complete. Two deploy side effects are NOT rolled back:"
     echo "  - Pinned posts and feed generator records published by the newer deploy stay"
     echo "    live. This is deliberate: old records are retained so rolled-back revisions"
-    echo "    keep working (see README, 'Managed pinned posts')."
+    echo "    keep working (see docs/ux-posts.md)."
     echo "  - Debug feed display names still show the newer git sha until the next deploy."
     echo ""
     log_info "To leave the rolled-back state, deploy the fix normally:"

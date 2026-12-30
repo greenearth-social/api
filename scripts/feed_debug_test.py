@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 from rich.console import Console
 
-from app.documents import FeedDebugDocument
+from app.feed_debug_documents import FeedDebugDocument
 from app.lib.candidates.base import CandidateResult
 from app.lib.feed_debug import FeedDebugRecorder
 from app.models import CandidateGenerateRequest, CandidatePost, GeneratorSpec

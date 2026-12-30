@@ -30,7 +30,6 @@ DEFAULT_SOCIAL_RADIUS: int = 3
 FOLLOWED_USERS_ONLY_GENERATORS = [GeneratorSpec(name="followed_users", weight=1.0)]
 PERSONALIZED_MAX_RENDER_SHARE = 0.5
 PERSONALIZED_MIN_RANK_SCORE = 0.15
-PERSONALIZED_MIN_MMR_SCORE = -0.05
 # Grade each candidate generator's rank scores on its own 0..1 curve before MMR,
 # so a source the heavy ranker scores low still reaches the feed (issue #572).
 # False serves the raw rank order again.
@@ -49,8 +48,9 @@ LOGGED_OUT_POST_URI: str | None = ux_post_uri(ux_posts.LOGGED_OUT)
 
 
 # Social-radius preset generator weights for your-feed.
-# Index 3 (balanced) matches the default weights defined in the "your-feed"
-# FeedConfig below — keep them in sync when tuning.
+# Index 3 (balanced) is the "your-feed" default below. When tuning it, also change
+# the copies: DEFAULT_SOURCE_WEIGHTS in lib/feed_preferences.py and in the frontend's
+# src/models/feed-preferences.ts.
 SOCIAL_RADIUS_PRESETS: dict[int, list[GeneratorSpec]] = {
     0: [  # Friends — only from people you follow
         *FOLLOWED_USERS_ONLY_GENERATORS,

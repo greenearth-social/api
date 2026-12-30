@@ -206,7 +206,8 @@ async def load_pipeline_meta(user_did: str, request_id: str) -> dict[str, Any] |
     snapshots at all. Either way the feed still renders.
     """
     try:
-        from app.lib.firestore import get_feed_snapshot, init_firestore_client
+        from app.lib.firestore import init_firestore_client
+        from app.lib.firestore_feed_snapshots import get_feed_snapshot
 
         db = init_firestore_client()
         doc = await get_feed_snapshot(db, user_did, request_id)

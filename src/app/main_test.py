@@ -378,3 +378,41 @@ def test_lifespan_requires_a_did_key(monkeypatch):
     with pytest.raises(RuntimeError, match="GE_DID_API_KEY"):
         with TestClient(FastAPI(lifespan=main.lifespan)):
             pass
+
+
+class TestDevSessionStartupGuard:
+    """It must be impossible to serve deployed traffic with this enabled."""
+
+    @pytest.mark.asyncio
+    async def test_refuses_to_start_when_enabled_in_a_deployed_environment(self, monkeypatch):
+        from .main import app, lifespan
+
+        monkeypatch.setenv("GE_DEV_SESSION_SECRET", "anything")
+        monkeypatch.setenv("GE_ELASTICSEARCH_API_KEY", "k")
+        monkeypatch.setenv("GE_FEED_CONTEXT_SECRET", "s")
+        monkeypatch.setenv("ENVIRONMENT", "prod")
+
+        with pytest.raises(RuntimeError, match="GE_DEV_SESSION_SECRET"):
+            async with lifespan(app):
+                pass
+
+    def test_deployed_environment_is_fine_without_it(self, monkeypatch):
+        # Guard must key on the variable, not merely on being deployed. This
+        # calls the guard directly rather than entering the lifespan: a clean
+        # startup goes on to build real GCP clients, which needs credentials
+        # CI doesn't have.
+        from .main import _reject_dev_session_secret_in_deployment
+
+        monkeypatch.delenv("GE_DEV_SESSION_SECRET", raising=False)
+        monkeypatch.setenv("ENVIRONMENT", "prod")
+
+        _reject_dev_session_secret_in_deployment()
+
+    def test_local_environment_may_set_it(self, monkeypatch):
+        from .main import _reject_dev_session_secret_in_deployment
+
+        monkeypatch.setenv("GE_DEV_SESSION_SECRET", "anything")
+        monkeypatch.delenv("ENVIRONMENT", raising=False)
+        monkeypatch.delenv("GE_ENVIRONMENT", raising=False)
+
+        _reject_dev_session_secret_in_deployment()

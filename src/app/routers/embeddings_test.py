@@ -86,16 +86,9 @@ def client(monkeypatch):
     return TestClient(app)
 
 
-def test_export_propagates_actual_pair_and_history_without_candidate_search(
-    client, monkeypatch
-):
+def test_export_propagates_actual_pair_and_history_without_candidate_search(client):
     # The serving prediction is authoritative for its paired model. Deliberately
-    # fail any readiness lookup or candidate search to enforce this export boundary.
-    monkeypatch.setattr(
-        inference,
-        "get_cached_post_tower_uuid",
-        AsyncMock(side_effect=AssertionError("Readiness must not supply the paired UUID")),
-    )
+    # fail any candidate search to enforce this export boundary.
     app.state.es.search = AsyncMock(side_effect=AssertionError("No candidate search"))
     response = client.post(
         "/embeddings/user", json={"user_did": DID}, headers={"x-request-id": "embedding-test"}

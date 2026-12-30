@@ -4,13 +4,11 @@ Used for calling the engagement prediction models: the user and post
 towers of the two tower model, etc.
 """
 
-import asyncio
 import base64
 import logging
 import math
 import os
 import re
-import time
 from dataclasses import dataclass
 from typing import Literal
 from uuid import UUID
@@ -50,13 +48,6 @@ def _count_failure(metric: str, exc: BaseException) -> None:
     collector = get_metric_collector()
     if collector is not None:
         collector.record(metric, 1, status_code=_status_code_label(exc))
-
-# Keep the post-tower UUID fresh, but allow transient /ready failures to use
-# the last known UUID briefly instead of disabling two-tower candidates.
-_POST_TOWER_UUID_TTL_SEC = 300
-_POST_TOWER_UUID_STALE_GRACE_SEC = 3600
-_post_tower_uuid_cache: dict[tuple[str, str], tuple[str, float]] = {}
-_post_tower_uuid_locks: dict[tuple[str, str], asyncio.Lock] = {}
 
 HistoryMode = Literal["actual", "empty"]
 
@@ -156,40 +147,6 @@ def _extract_inference_outputs(
     return outputs
 
 
-def _extract_post_tower_uuid_from_ready(payload: object) -> str | None:
-    if not isinstance(payload, dict):
-        raise InferenceResponseFormatError("ready response was not an object")
-
-    models = payload.get("models")
-    if not isinstance(models, list):
-        raise InferenceResponseFormatError("ready response missing models list")
-
-    for idx, model_dict in enumerate(models):
-        if not isinstance(model_dict, dict):
-            raise InferenceResponseFormatError(
-                f"ready response model entry {idx} was not an object",
-            )
-
-        model_type = model_dict.get("type")
-        if not isinstance(model_type, str):
-            raise InferenceResponseFormatError(
-                f"ready response model entry {idx} missing string type",
-            )
-        if model_type != "post-tower":
-            continue
-
-        # A missing post-tower entry means "not configured"; a post-tower entry
-        # without a UUID means the /ready contract is broken.
-        post_tower_uuid = model_dict.get("model_uuid")
-        if not isinstance(post_tower_uuid, str) or not post_tower_uuid:
-            raise InferenceResponseFormatError(
-                "ready response post-tower model missing model_uuid",
-            )
-        return post_tower_uuid
-
-    return None
-
-
 async def predict_user_tower_single(
     history_embeddings: list[list[float]],
     history_author_dids: list[str],
@@ -252,7 +209,7 @@ async def predict_user_embedding(
     """Export an actual-history prediction and its authoritative model pair.
 
     The caller supplies history from the shared production history loader. This path
-    never synthesizes empty history and never reads the readiness UUID cache.
+    never synthesizes empty history and never asks inference-service's /ready.
     """
     # Shared by the export endpoint and candidate retrieval. Keep the prediction
     # actual-only here; choosing or blending a prior belongs to the generator.
@@ -342,69 +299,3 @@ async def predict_heavy_ranker_single_user(
         raise_inference_response_error("ranker", resp.status_code, resp.text)
     payload = _decode_inference_json("ranker", resp)
     return _extract_inference_outputs("ranker", payload)
-
-
-async def get_post_tower_uuid(
-    base_url: str,
-    api_key: str,
-) -> str | None:
-    url = f"{base_url}/ready"
-    headers = build_inference_headers(api_key)
-
-    client = get_http_client()
-    resp = await client.get(url, headers=headers)
-    if resp.is_error:
-        logger.error(
-            "get post tower uuid from inference-service failed; status=%s body=%s",
-            resp.status_code,
-            resp.text,
-        )
-        raise_inference_response_error("ready", resp.status_code, resp.text)
-
-    payload = _decode_inference_json("ready", resp)
-    return _extract_post_tower_uuid_from_ready(payload)
-
-
-async def get_cached_post_tower_uuid(
-    base_url: str,
-    api_key: str,
-) -> str | None:
-    key = (base_url, api_key)
-    now = time.monotonic()
-    cached = _post_tower_uuid_cache.get(key)
-    if cached is not None:
-        post_tower_uuid, expires_at = cached
-        if now < expires_at:
-            return post_tower_uuid
-
-    lock = _post_tower_uuid_locks.setdefault(key, asyncio.Lock())
-    async with lock:
-        now = time.monotonic()
-        cached = _post_tower_uuid_cache.get(key)
-        stale_post_tower_uuid = None
-        if cached is not None:
-            post_tower_uuid, expires_at = cached
-            if now < expires_at:
-                return post_tower_uuid
-            if now < expires_at + _POST_TOWER_UUID_STALE_GRACE_SEC:
-                stale_post_tower_uuid = post_tower_uuid
-
-        # Only refresh errors use the stale UUID. A successful /ready response
-        # with no post-tower should return None so callers stop using old UUIDs.
-        try:
-            post_tower_uuid = await get_post_tower_uuid(base_url, api_key)
-        except Exception:
-            if stale_post_tower_uuid is not None:
-                logger.warning(
-                    "Using stale post tower UUID after ready refresh failed",
-                    exc_info=True,
-                )
-                return stale_post_tower_uuid
-            raise
-        if post_tower_uuid:
-            _post_tower_uuid_cache[key] = (
-                post_tower_uuid,
-                time.monotonic() + _POST_TOWER_UUID_TTL_SEC,
-            )
-            return post_tower_uuid
-        return post_tower_uuid

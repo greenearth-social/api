@@ -146,6 +146,8 @@ async def collect_model_scores(
                 continue
             # A model that timed out contributes no scores, same as one that
             # returned zero valid rankings. Any other error still propagates.
+            # Known bug, api#711: if every model times out, every candidate is
+            # dropped and nothing falls back to the unranked order.
             if isinstance(result, TimeoutError):
                 continue
             raise result

@@ -11,7 +11,7 @@ Usage:
     # Publish a feed (reads GE_FEED_GENERATOR_DID from .env)
     python scripts/publish_feed.py \\
         --handle  alice.bsky.social \\
-        --feed-name greenearth-dev
+        --feed-name your-feed
 
     # Publish all configured feeds
     python scripts/publish_feed.py \\
@@ -21,7 +21,7 @@ Usage:
     # Delete a specific feed
     python scripts/publish_feed.py \\
         --handle  alice.bsky.social \\
-        --feed-name greenearth-dev \\
+        --feed-name your-feed \\
         --delete
 
     # Delete all feeds
@@ -304,13 +304,13 @@ def publish_feed(
     Args:
         handle: Bluesky handle of the publishing account.
         password: App password for the publishing account.
-        feed_name: Short name / rkey for the feed (e.g. ``greenearth-dev``).
+        feed_name: Short name / rkey for the feed (e.g. ``your-feed``).
         generator_did: DID of the feed generator service
             (e.g. ``did:web:xxxx.ngrok-free.app``).
         display_name: Human-readable name shown in the app.
-            Falls back to ``FEED_METADATA`` then ``feed_name``.
+            Falls back to ``FEEDS`` then ``feed_name``.
         description: Optional feed description.
-            Falls back to ``FEED_METADATA``.
+            Falls back to ``FEEDS``.
         pds: PDS endpoint to authenticate against.
 
     Returns:
@@ -365,7 +365,7 @@ def delete_feed(
     Args:
         handle: Bluesky handle of the publishing account.
         password: App password for the publishing account.
-        feed_name: Short name / rkey for the feed (e.g. ``greenearth-dev``).
+        feed_name: Short name / rkey for the feed (e.g. ``your-feed``).
         pds: PDS endpoint to authenticate against.
     """
     with httpx.Client(timeout=30) as client:
@@ -595,7 +595,7 @@ def main() -> None:
         default=None,
         help=(
             "Short name (rkey) for the feed. Must match a key in the API's "
-            "FEEDS config (e.g. greenearth-dev). Required unless --all is used."
+            "FEEDS config (e.g. your-feed). Required unless --all is used."
         ),
     )
     parser.add_argument(

@@ -44,7 +44,7 @@ import os
 import time
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Awaitable, Callable
+from typing import Awaitable, Callable
 
 from google.cloud.firestore import (  # type: ignore[import-untyped]
     AsyncClient,
@@ -52,6 +52,7 @@ from google.cloud.firestore import (  # type: ignore[import-untyped]
     async_transactional,
 )
 
+from ..documents import FollowedUsersCacheDocument
 from .bsky import (
     AccountGoneError,
     FollowedUsersLookupError,
@@ -63,9 +64,6 @@ from .metrics import get_metric_collector
 from .release import api_release_sha
 from .request_cache import get_request_cache
 from .telemetry import firestore_op
-
-if TYPE_CHECKING:
-    from ..documents import FollowedUsersCacheDocument
 
 logger = logging.getLogger(__name__)
 
@@ -181,8 +179,8 @@ def user_doc_id(user_did: str) -> str:
     """Firestore document ID for *user_did*.
 
     Deferred rather than imported at module scope: ``lib.firestore`` imports
-    ``documents``, which pulls in the candidate generators, which import this
-    module.  Sharing the helper keeps this collection keyed exactly like
+    ``feed_debug_documents``, which pulls in the candidate generators, which
+    import this module.  Sharing the helper keeps this collection keyed exactly like
     ``users``.
     """
     from .firestore import user_doc_id as _user_doc_id
@@ -357,10 +355,6 @@ class FollowedUsersCache:
 
     def entry_from(self, snapshot, key: str) -> "FollowedUsersCacheDocument | None":
         """The usable cache entry in *snapshot*, or ``None`` (treated as a miss)."""
-        # Imported here (not at module top) to avoid an import cycle:
-        # documents -> candidates.base -> ... -> followed_users_cache -> documents.
-        from ..documents import FollowedUsersCacheDocument
-
         if not snapshot.exists:
             return None
         data = snapshot.to_dict()
@@ -438,8 +432,6 @@ class FollowedUsersCache:
         )
 
     def _document(self, fetch: FollowsFetch) -> dict:
-        from ..documents import FollowedUsersCacheDocument  # cycle; see entry_from
-
         now = datetime.now(timezone.utc)
         return FollowedUsersCacheDocument(
             follows=fetch.dids,
@@ -476,8 +468,6 @@ class FollowedUsersCache:
         is refreshing it now under an unexpired lease, or failed so recently
         that a retry would be pointless.
         """
-        from ..documents import FollowedUsersCacheDocument  # cycle; see entry_from
-
         ref = self._doc_ref(key)
         lease = lease_seconds()
         cooldown = retry_cooldown_seconds()
@@ -572,6 +562,8 @@ class FollowedUsersCache:
                 return outcome
 
             self._note_drift(previous, fetch, user_did)
+            # Known bug, api#712: this overwrites follow changes ingex added to the
+            # pending lists during the walk. ``_store_cold`` does the same.
             await self._doc_ref(key).set(self._document(fetch))
             outcome = "success" if fetch.complete else "partial"
             logger.info(

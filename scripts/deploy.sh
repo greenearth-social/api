@@ -58,9 +58,8 @@ CATERPIE_BSKY_PUBLISHER_ID="did:plc:s4tl2ajfsnstzuxtegl7r33g"
 CATERPIE_STAGE_BSKY_SECRET="bsky-app-password-caterpie"
 CATERPIE_PROD_BSKY_SECRET="bsky-app-password-caterpie-prod"
 # UX posts publish to the notifications account rather than the brand account, so
-# republished revisions never reach the brand account's followers (issue #404). Both
-# environments share it: the AppView hydrates any public URI regardless of which
-# generator served the skeleton.
+# republished revisions never reach the brand account's followers (issue #404). Prod
+# only: stage publishes them to Caterpie (see prepare_ux_posts).
 NOTIFY_BSKY_PUBLISHER_ID="did:plc:66mudnfk2p4olwpaskmrw2vq"
 NOTIFY_BSKY_SECRET="bsky-app-password-notify-prod"
 

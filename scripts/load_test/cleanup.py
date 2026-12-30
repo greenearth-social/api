@@ -53,13 +53,15 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "src"))  
 
 from app.lib.feed_cache import FEED_CACHE_COLLECTION
 from app.lib.firestore import (
-    DISCARDED_POSTS_COLLECTION,
     INTERACTIONS_COLLECTION,
-    LOAD_TEST_BUCKET_SUFFIX,
-    SEEN_POSTS_COLLECTION,
     USERS_COLLECTION,
     init_firestore_client,
     user_doc_id,
+)
+from app.lib.firestore_post_history import (
+    DISCARDED_POSTS_COLLECTION,
+    LOAD_TEST_BUCKET_SUFFIX,
+    SEEN_POSTS_COLLECTION,
 )
 from app.lib.followed_users_cache import FOLLOWED_USERS_CACHE_COLLECTION
 from load_test.lib import GCP_PROJECT

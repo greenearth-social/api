@@ -70,11 +70,6 @@ def normalize_content(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n").strip()
 
 
-def content_sha(text: str) -> str:
-    """Fingerprint normalized post content."""
-    return hashlib.sha256(normalize_content(text).encode()).hexdigest()
-
-
 def blob_cid(data: bytes) -> str:
     """Return the CIDv1/raw/sha256 identifier AT Proto assigns to blob bytes."""
     # CIDv1 + raw codec + sha2-256 multihash code/length + digest. AT Proto blob
@@ -96,16 +91,6 @@ def video_blob_cid(record: object) -> str | None:
     ref = _field(video, "ref")
     link = _field(ref, "$link") or _field(ref, "link")
     return link if isinstance(link, str) and link else None
-
-
-def build_post_record(content: str, created_at: str) -> models.AppBskyFeedPost.Record:
-    """Convert managed markdown into a Bluesky post record."""
-    builder = build_text_builder(parse_content(normalize_content(content)))
-    return models.AppBskyFeedPost.Record(
-        text=builder.build_text(),
-        facets=builder.build_facets(),
-        created_at=created_at,
-    )
 
 
 def _field(value: object, name: str, default=None):
@@ -130,8 +115,8 @@ def post_signature(record: object) -> tuple[str, tuple[str, ...]]:
 def content_signature(content: str) -> tuple[str, tuple[str, ...]]:
     """Return the signature a given content file would publish as.
 
-    Builds the record the same way ``build_post_record`` does so that comparing
-    against a live record's signature is exact.
+    Builds the text the same way ``manage_ux_posts.publish_post`` does so that
+    comparing against a live record's signature is exact.
     """
     builder = build_text_builder(parse_content(normalize_content(content)))
     links = tuple(
@@ -141,26 +126,6 @@ def content_signature(content: str) -> tuple[str, tuple[str, ...]]:
         if getattr(feature, "uri", None)
     )
     return builder.build_text(), links
-
-
-def list_repo_posts(client: Client, repo_did: str) -> list[object]:
-    """Read a repository's post records, following pagination."""
-    records: list[object] = []
-    cursor: str | None = None
-    while True:
-        response = client.com.atproto.repo.list_records(
-            models.ComAtprotoRepoListRecords.Params(
-                repo=repo_did,
-                collection=POST_COLLECTION,
-                limit=100,
-                cursor=cursor,
-                reverse=True,
-            )
-        )
-        records.extend(response.records)
-        cursor = response.cursor
-        if not cursor:
-            return records
 
 
 def login(handle: str, password: str) -> Client:

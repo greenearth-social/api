@@ -61,8 +61,8 @@ class LlmQueryVectorCandidateGenerator(CandidateGenerator):
             raise RuntimeError("llm_query_vector Firestore client is not configured")
 
         # Imported here (not at module top) to avoid an import cycle:
-        # documents -> candidates.base -> candidates -> llm_query_vector
-        # -> lib.llm_prompt_state -> lib.firestore -> documents.
+        # feed_debug_documents -> candidates.base -> candidates -> llm_query_vector
+        # -> lib.llm_prompt_state -> lib.firestore -> feed_debug_documents.
         from ..llm_prompt_state import get_current_llm_query_vector
 
         latest = await get_current_llm_query_vector(db, user_did, raise_on_missing_active=True)

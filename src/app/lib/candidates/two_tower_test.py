@@ -536,15 +536,6 @@ async def test_missing_prediction_metadata_fails(generator, dependencies):
 
 
 @pytest.mark.asyncio
-async def test_does_not_call_readiness(generator, dependencies):
-    # A prediction's model pair must drive retrieval even if /ready could report
-    # a different model during a rollout. The readiness helper still exists for others.
-    with patch("app.lib.inference.get_cached_post_tower_uuid", new_callable=AsyncMock) as ready:
-        await generator.generate(object(), "did:plc:user1")
-    ready.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("fresh_hours", [24, 168, 720, 876000])
 async def test_forwards_all_retrieval_options(generator, dependencies, fresh_hours):
     es = object()

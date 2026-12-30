@@ -25,15 +25,12 @@ from ..documents import FeedPreferencesDocument, FeedSnapshotDocument, PipelineI
 from ..feed_presets import feed_presets, preset_definition
 from ..feeds import FEEDS, canonical_feed_name
 from ..lib.feed_cache import DEFAULT_TTL_SECONDS
+from ..lib.feed_preview import generate_feed_preview
 from ..lib.feed_settings_analytics import record_feed_settings_state
 from ..lib.firebase_auth import FirebaseUser
-from ..lib.firestore import (
-    StaleFeedPreviewError,
-    accept_feed_preview,
-    get_feed_snapshot,
-    get_recent_feed_snapshots,
-    mark_settings_visited,
-)
+from ..lib.firestore import mark_settings_visited
+from ..lib.firestore_feed_settings import StaleFeedPreviewError, accept_feed_preview
+from ..lib.firestore_feed_snapshots import get_feed_snapshot, get_recent_feed_snapshots
 from ..lib.metrics import get_metric_collector
 from ..lib.post_blocks import (
     POST_URI,
@@ -67,7 +64,6 @@ from ..models_feed_transparency import (
     PreferencesResponse,
     PresetsResponse,
 )
-from .xrpc import generate_feed_preview
 
 logger = logging.getLogger(__name__)
 
@@ -300,7 +296,6 @@ async def _hydrate_snapshot(
     )
 
 
-# ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 # Operations shared with the scoped service routes in ``user_preferences``
 # ---------------------------------------------------------------------------
