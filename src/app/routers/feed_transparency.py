@@ -31,10 +31,9 @@ from ..lib.firebase_auth import FirebaseUser
 from ..lib.firestore import (
     StaleFeedPreviewError,
     accept_feed_preview,
-    get_feed_snapshot,
-    get_recent_feed_snapshots,
     mark_settings_visited,
 )
+from ..lib.firestore_feed_snapshots import get_feed_snapshot, get_recent_feed_snapshots
 from ..lib.metrics import get_metric_collector
 from ..lib.post_blocks import (
     POST_URI,

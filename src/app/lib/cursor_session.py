@@ -16,7 +16,7 @@ from .exclusions import _record_discarded
 from .feed_cache import DEFAULT_TTL_SECONDS, FeedCache, prefetch_lease_held
 from .feed_load_records import _stamp_feed_activity
 from .feed_pipeline import _run_pipeline_capturing_with_timeout, _snapshot_page
-from .firestore import merge_feed_snapshot
+from .firestore_feed_snapshots import merge_feed_snapshot
 from .metrics import get_metric_collector
 from .request_context import detach_feed_timing, set_request_shape
 from .telemetry import firestore_op

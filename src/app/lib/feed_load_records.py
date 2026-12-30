@@ -10,13 +10,12 @@ from fastapi import HTTPException, Request
 
 from ..documents import FeedActivityDocument
 from .firestore import (
-    delete_feed_snapshot,
     get_feed_activity,
-    merge_feed_snapshot,
     stamp_feed_activity,
     upsert_feed_activity,
     upsert_user,
 )
+from .firestore_feed_snapshots import delete_feed_snapshot, merge_feed_snapshot
 from .metrics import get_metric_collector
 from .posthog_client import get_posthog_client, track_session
 from .telemetry import firestore_op
