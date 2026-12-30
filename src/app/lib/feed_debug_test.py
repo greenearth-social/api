@@ -374,6 +374,38 @@ class TestBuildPipelineMetadata:
         assert snap.generator_legend[0].weight == 0.5
         assert snap.generator_legend[0].score is None
 
+    def test_author_and_media_flags_follow_final_uri_order(self):
+        rec = FeedDebugRecorder(feed_name="your-feed", regenerated=False)
+        rec.record_final_candidates(
+            [
+                CandidatePost(
+                    at_uri="at://image",
+                    author_did="did:plc:a",
+                    contains_images=True,
+                    contains_video=False,
+                ),
+                CandidatePost(
+                    at_uri="at://video",
+                    author_did="did:plc:b",
+                    contains_images=False,
+                    contains_video=True,
+                ),
+            ]
+        )
+        rec.record_final_order(["at://video", "at://missing", "at://image"])
+        now = datetime.now(timezone.utc)
+
+        snap = rec.build_pipeline_metadata(request_id="r", generated_at=now, expires_at=now)
+
+        assert [
+            (item.at_uri, item.author_did, item.contains_images, item.contains_video)
+            for item in snap.items_meta
+        ] == [
+            ("at://video", "did:plc:b", False, True),
+            ("at://missing", None, None, None),
+            ("at://image", "did:plc:a", True, False),
+        ]
+
     def test_per_uri_generators(self):
         rec = FeedDebugRecorder(feed_name="f", regenerated=False)
         rec.set_generate_request(

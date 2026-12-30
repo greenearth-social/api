@@ -3796,15 +3796,28 @@ class TestSendInteractions:
         assert doc.feed_generated_at is not None
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("raw_score", [0.0, 0.25, None])
-    @pytest.mark.parametrize("author_did", ["did:plc:author", None])
-    async def test_raw_score_round_trips_to_storage_and_posthog(self, raw_score, author_did):
+    @pytest.mark.parametrize(
+        ("raw_score", "author_did", "contains_images", "contains_video"),
+        [
+            (0.0, "did:plc:author", True, False),
+            (0.25, "did:plc:author", False, True),
+            (None, "did:plc:author", False, False),
+            (0.0, None, None, True),
+            (0.25, None, False, None),
+            (None, None, None, None),
+        ],
+    )
+    async def test_post_metadata_round_trips_to_storage_and_posthog(
+        self, raw_score, author_did, contains_images, contains_video
+    ):
         (post,) = xrpc._skeleton_items(
             ["at://post/1"],
             [
                 PipelineItemMeta(
                     at_uri="at://post/1",
                     author_did=author_did,
+                    contains_images=contains_images,
+                    contains_video=contains_video,
                     model_scores=[
                         ModelScoreMeta(
                             name="heavy_ranker", weight=1.0, score=0.25, raw_score=raw_score
@@ -3834,10 +3847,14 @@ class TestSendInteractions:
         (doc,) = rec.await_args.args[1]
         assert doc.heavy_ranker_score == raw_score
         assert doc.author_did == author_did
+        assert doc.contains_images is contains_images
+        assert doc.contains_video is contains_video
         posthog.capture.assert_called_once()
         properties = posthog.capture.call_args.kwargs["properties"]
         assert properties["heavy_ranker_score"] == raw_score
         assert properties["author_did"] == author_did
+        assert properties["contains_images"] is contains_images
+        assert properties["contains_video"] is contains_video
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -3854,7 +3871,7 @@ class TestSendInteractions:
 
         token = encode_feed_context(FeedContextPayload(
             did="did:plc:u", feed="your-feed", rid="request-1", iat=1730000000,
-            uri=token_post_uri, hrs=0.75, adid="did:plc:author",
+            uri=token_post_uri, hrs=0.75, adid="did:plc:author", ci=True, cv=False,
         ))
         interaction = xrpc.Interaction(
             item=item_uri,
@@ -3877,11 +3894,15 @@ class TestSendInteractions:
         assert doc.event == "interactionLike"
         assert doc.heavy_ranker_score is None
         assert doc.author_did is None
+        assert doc.contains_images is None
+        assert doc.contains_video is None
         posthog.capture.assert_called_once()
         properties = posthog.capture.call_args.kwargs["properties"]
         assert properties.get("item_uri") == item_uri
         assert properties["heavy_ranker_score"] is None
         assert properties["author_did"] is None
+        assert properties["contains_images"] is None
+        assert properties["contains_video"] is None
 
     @pytest.mark.asyncio
     async def test_drops_forged_token(self):
