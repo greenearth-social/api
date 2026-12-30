@@ -26,6 +26,7 @@ ENV/
 
 # Tests
 tests/
+*_tests/
 test_*.py
 *_test.py
 
