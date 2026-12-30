@@ -52,6 +52,7 @@ from ..lib.firestore import (
     get_user,
     save_api_slate,
 )
+from ..lib.interactions import _record_interactions
 from ..lib.metrics import get_metric_collector
 from ..lib.posthog_client import get_posthog_client, track_slate_generated
 from ..lib.rankers import get_ranker
@@ -70,7 +71,6 @@ from ..models import (
 )
 from ..models_xrpc import SendInteractionsRequest
 from ..security import require_api_scope, scope_responses
-from .xrpc import _record_interactions
 
 router = APIRouter(tags=["slate"])
 

@@ -1242,11 +1242,11 @@ class TestInteractions:
         feed_context = items.json()["items"][0]["feed_context"]
 
         with (
-            patch("app.routers.xrpc.record_interactions", new_callable=AsyncMock),
-            patch("app.routers.xrpc.record_user_post_seen", new_callable=AsyncMock),
-            patch("app.routers.xrpc.get_user", new_callable=AsyncMock, return_value=None),
-            patch("app.routers.xrpc.get_posthog_client", return_value=MagicMock()),
-            patch("app.routers.xrpc.record_seen_posts", new_callable=AsyncMock) as seen,
+            patch("app.lib.interactions.record_interactions", new_callable=AsyncMock),
+            patch("app.lib.interactions.record_user_post_seen", new_callable=AsyncMock),
+            patch("app.lib.interactions.get_user", new_callable=AsyncMock, return_value=None),
+            patch("app.lib.interactions.get_posthog_client", return_value=MagicMock()),
+            patch("app.lib.interactions.record_seen_posts", new_callable=AsyncMock) as seen,
         ):
             resp = self._post([{"item": "at://pop/0", "event": SEEN, "feedContext": feed_context}])
 
@@ -1291,11 +1291,11 @@ class TestInteractions:
         assert item["diversification"] is None
 
         with (
-            patch("app.routers.xrpc.record_interactions", new_callable=AsyncMock),
-            patch("app.routers.xrpc.record_user_post_seen", new_callable=AsyncMock),
-            patch("app.routers.xrpc.get_user", new_callable=AsyncMock, return_value=None),
-            patch("app.routers.xrpc.get_posthog_client", return_value=MagicMock()) as posthog,
-            patch("app.routers.xrpc.record_seen_posts", new_callable=AsyncMock) as seen,
+            patch("app.lib.interactions.record_interactions", new_callable=AsyncMock),
+            patch("app.lib.interactions.record_user_post_seen", new_callable=AsyncMock),
+            patch("app.lib.interactions.get_user", new_callable=AsyncMock, return_value=None),
+            patch("app.lib.interactions.get_posthog_client", return_value=MagicMock()) as posthog,
+            patch("app.lib.interactions.record_seen_posts", new_callable=AsyncMock) as seen,
         ):
             interaction = self._post([
                 {"item": item["at_uri"], "event": SEEN, "feedContext": item["feed_context"]}
