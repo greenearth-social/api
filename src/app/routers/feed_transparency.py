@@ -25,6 +25,7 @@ from ..documents import FeedPreferencesDocument, FeedSnapshotDocument, PipelineI
 from ..feed_presets import feed_presets, preset_definition
 from ..feeds import FEEDS, canonical_feed_name
 from ..lib.feed_cache import DEFAULT_TTL_SECONDS
+from ..lib.feed_preview import generate_feed_preview
 from ..lib.feed_settings_analytics import record_feed_settings_state
 from ..lib.firebase_auth import FirebaseUser
 from ..lib.firestore import (
@@ -67,7 +68,6 @@ from ..models_feed_transparency import (
     PreferencesResponse,
     PresetsResponse,
 )
-from .xrpc import generate_feed_preview
 
 logger = logging.getLogger(__name__)
 

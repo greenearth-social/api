@@ -265,7 +265,7 @@ async def test_feed_generation_knows_whether_the_job_owns_follows_refresh(
     """Generators see the user's precompute_artifacts flag, so the followed-users
     cache leaves their TTL refresh to the hourly job."""
     from ..lib import followed_users_cache
-    from .xrpc import generate_feed_preview
+    from ..lib.feed_preview import generate_feed_preview
 
     now = datetime.now(UTC)
     snapshot = FeedSnapshotDocument(
@@ -287,11 +287,11 @@ async def test_feed_generation_knows_whether_the_job_owns_follows_refresh(
         return snapshot.model_copy(update={"request_id": kwargs["request_id"]}), []
 
     with (
-        patch("app.routers.xrpc.get_user", new_callable=AsyncMock, return_value=user),
-        patch("app.routers.xrpc.get_posthog_client", return_value=None),
-        patch("app.routers.xrpc._generation_exclusions", AsyncMock(return_value=[])),
+        patch("app.lib.feed_preview.get_user", new_callable=AsyncMock, return_value=user),
+        patch("app.lib.feed_preview.get_posthog_client", return_value=None),
+        patch("app.lib.feed_preview._generation_exclusions", AsyncMock(return_value=[])),
         patch(
-            "app.routers.xrpc._run_pipeline_capturing_with_timeout",
+            "app.lib.feed_preview._run_pipeline_capturing_with_timeout",
             AsyncMock(side_effect=pipeline_result),
         ),
         patch("app.lib.exclusions.record_discarded_posts", new_callable=AsyncMock),
@@ -317,7 +317,7 @@ async def test_generate_feed_preview_applies_draft_and_only_writes_preview_cache
     expected_fail_fast: bool,
     caplog,
 ):
-    from .xrpc import generate_feed_preview
+    from ..lib.feed_preview import generate_feed_preview
 
     now = datetime.now(UTC)
     uris = [f"at://preview/{index}" for index in range(35)]
@@ -374,18 +374,18 @@ async def test_generate_feed_preview_applies_draft_and_only_writes_preview_cache
     flags = _feature_flags(flag_value)
 
     with (
-        patch("app.routers.xrpc.get_user", new_callable=AsyncMock, return_value=user),
+        patch("app.lib.feed_preview.get_user", new_callable=AsyncMock, return_value=user),
         patch(
-            "app.routers.xrpc.get_posthog_client",
+            "app.lib.feed_preview.get_posthog_client",
             return_value=MagicMock() if has_posthog_client else None,
         ),
         patch(
-            "app.routers.xrpc.evaluate_feature_flags",
+            "app.lib.feed_preview.evaluate_feature_flags",
             return_value=flags,
         ) as evaluate_flags,
-        patch("app.routers.xrpc.set_fail_fast_for_request") as set_fail_fast,
-        patch("app.routers.xrpc._generation_exclusions", exclusions),
-        patch("app.routers.xrpc._run_pipeline_capturing_with_timeout", pipeline),
+        patch("app.lib.feed_preview.set_fail_fast_for_request") as set_fail_fast,
+        patch("app.lib.feed_preview._generation_exclusions", exclusions),
+        patch("app.lib.feed_preview._run_pipeline_capturing_with_timeout", pipeline),
         patch(
             "app.lib.exclusions.record_discarded_posts", new_callable=AsyncMock
         ) as record_discarded,
@@ -394,7 +394,7 @@ async def test_generate_feed_preview_applies_draft_and_only_writes_preview_cache
             "app.lib.feed_load_records.upsert_feed_activity", new_callable=AsyncMock
         ) as feed_activity,
         patch("app.lib.feed_load_records.track_session") as track_session,
-        caplog.at_level(logging.INFO, logger="app.routers.xrpc"),
+        caplog.at_level(logging.INFO, logger="app.lib.feed_preview"),
     ):
         result = await generate_feed_preview(
             request,

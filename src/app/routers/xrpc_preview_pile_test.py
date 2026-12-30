@@ -69,7 +69,7 @@ async def _preview(capture, *, store_pile=None, build_pile=None, user=None):
     Returns the preview, the pipeline mock, and the background coroutines,
     which the caller awaits.
     """
-    from .xrpc import generate_feed_preview
+    from ..lib.feed_preview import generate_feed_preview
 
     now = datetime.now(UTC)
     snapshot = FeedSnapshotDocument(
@@ -97,15 +97,15 @@ async def _preview(capture, *, store_pile=None, build_pile=None, user=None):
     pipeline = AsyncMock(side_effect=pipeline_result)
     extra = []
     if store_pile is not None:
-        extra.append(patch("app.routers.xrpc.store_pile", store_pile))
+        extra.append(patch("app.lib.feed_preview.store_pile", store_pile))
     if build_pile is not None:
-        extra.append(patch("app.routers.xrpc.build_pile", build_pile))
+        extra.append(patch("app.lib.feed_preview.build_pile", build_pile))
     with (
-        patch("app.routers.xrpc.get_user", new_callable=AsyncMock, return_value=user),
-        patch("app.routers.xrpc.get_posthog_client", return_value=None),
-        patch("app.routers.xrpc._generation_exclusions", AsyncMock(return_value=[])),
-        patch("app.routers.xrpc._run_pipeline_capturing_with_timeout", pipeline),
-        patch("app.routers.xrpc._spawn_background", side_effect=spawned.append),
+        patch("app.lib.feed_preview.get_user", new_callable=AsyncMock, return_value=user),
+        patch("app.lib.feed_preview.get_posthog_client", return_value=None),
+        patch("app.lib.feed_preview._generation_exclusions", AsyncMock(return_value=[])),
+        patch("app.lib.feed_preview._run_pipeline_capturing_with_timeout", pipeline),
+        patch("app.lib.feed_preview._spawn_background", side_effect=spawned.append),
     ):
         for p in extra:
             p.start()
@@ -163,7 +163,7 @@ async def test_a_legacy_prompt_state_is_keyed_as_null():
 async def test_no_pile_after_a_ranking_fail_open(caplog):
     store = AsyncMock(return_value="stored")
 
-    with caplog.at_level(logging.INFO, logger="app.routers.xrpc"):
+    with caplog.at_level(logging.INFO, logger="app.lib.feed_preview"):
         result, _pipeline, _spawned = await _preview(
             make_capture(3, ranked=False), store_pile=store
         )
@@ -190,7 +190,7 @@ async def test_a_pile_build_error_is_logged_and_the_preview_still_served(caplog)
     store = AsyncMock(return_value="stored")
     build = MagicMock(side_effect=ValueError("bad capture"))
 
-    with caplog.at_level(logging.ERROR, logger="app.routers.xrpc"):
+    with caplog.at_level(logging.ERROR, logger="app.lib.feed_preview"):
         result, _pipeline, _spawned = await _preview(
             make_capture(3), store_pile=store, build_pile=build
         )
@@ -209,7 +209,7 @@ async def test_a_pile_write_error_does_not_fail_the_preview(caplog):
         patch.object(app.state, "firestore", db, create=True),
         caplog.at_level(logging.ERROR, logger="app.lib.preview_pile"),
     ):
-        from .xrpc import _store_preview_pile
+        from ..lib.feed_preview import _store_preview_pile
 
         await _store_preview_pile(
             db, make_capture(3), user_did=USER_DID, feed_name=FEED, inputs={}
@@ -389,7 +389,7 @@ class _Env:
 
     async def preview(self, **settings) -> tuple[str, FeedCacheDocument]:
         """Run one preview; returns its path and stored cache document."""
-        from .xrpc import generate_feed_preview
+        from ..lib.feed_preview import generate_feed_preview
 
         self.reset_calls()
         request = Request({"type": "http", "app": app})
@@ -415,9 +415,9 @@ def env(monkeypatch) -> _Env:
     monkeypatch.setitem(app.state._state, "es", MagicMock())
     monkeypatch.setattr("app.lib.candidates.generate.get_generator", env.generators.get)
     monkeypatch.setattr("app.lib.rankers.predict.get_ranker", env.rankers.get)
-    monkeypatch.setattr("app.routers.xrpc.get_posthog_client", lambda: None)
-    monkeypatch.setattr("app.routers.xrpc._generation_exclusions", env.exclusions)
-    monkeypatch.setattr("app.routers.xrpc._spawn_background", env.spawned.append)
+    monkeypatch.setattr("app.lib.feed_preview.get_posthog_client", lambda: None)
+    monkeypatch.setattr("app.lib.feed_preview._generation_exclusions", env.exclusions)
+    monkeypatch.setattr("app.lib.feed_preview._spawn_background", env.spawned.append)
     monkeypatch.setattr("app.lib.firestore.async_transactional", lambda fn: fn)
     return env
 
@@ -486,7 +486,7 @@ async def test_a_rerank_runs_no_generation_or_inference_and_leaves_the_pile_alon
     pile = env.db.store[PILE_PATH]
     expires_at = pile["expires_at"]
 
-    with patch("app.routers.xrpc._store_preview_pile", new_callable=AsyncMock) as store:
+    with patch("app.lib.feed_preview._store_preview_pile", new_callable=AsyncMock) as store:
         path, _document = await env.preview(purpose=0.9)
 
     assert path == "rerank"
@@ -690,8 +690,8 @@ async def test_a_failing_rerank_is_logged_and_runs_in_full(env, caplog):
     await env.preview()
 
     with (
-        patch("app.routers.xrpc.rerank_pile", side_effect=ValueError("bad pile")),
-        caplog.at_level(logging.ERROR, logger="app.routers.xrpc"),
+        patch("app.lib.feed_preview.rerank_pile", side_effect=ValueError("bad pile")),
+        caplog.at_level(logging.ERROR, logger="app.lib.feed_preview"),
     ):
         path, document = await env.preview(purpose=0.9)
 
@@ -786,7 +786,7 @@ def test_both_routes_rerank_and_label_the_metric_and_log(env, preview_api, monke
 
     monkeypatch.setattr("app.lib.metrics.get_metric_collector", _Collector)
 
-    with caplog.at_level(logging.INFO, logger="app.routers.xrpc"):
+    with caplog.at_level(logging.INFO, logger="app.lib.feed_preview"):
         _create(env, preview_api, {})
         assert env.generator_calls and env.ranker_calls
         _create(env, preview_api, {"purpose": 0.9})
@@ -910,7 +910,7 @@ def test_a_reranked_get_before_the_statuses_are_written_checks_everyone_live(
     # The first full run's statuses must not stand in for the second one's.
     _create(env, preview_api, {})
     assert STATUSES_PATH in env.db.store
-    monkeypatch.setattr("app.routers.xrpc.store_block_statuses", AsyncMock())  # still running
+    monkeypatch.setattr("app.lib.feed_preview.store_block_statuses", AsyncMock())  # still running
     _create(env, preview_api, {"freshness": 2})
     assert env.generator_calls
     request_id = _create(env, preview_api, {"freshness": 2, "purpose": 0.9})
