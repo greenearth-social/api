@@ -109,6 +109,8 @@ async def _record_interactions(db, interactions: list[Interaction]) -> None:
             post_seen_users.add(payload.did)
         # A token for a feed outside FEEDS was issued by the slate API, whose
         # generation always excludes seen posts.
+        # Known bug, api#708: a slate may use one of our feed names, and then
+        # gets that feed's exclude_seen_posts.
         if (
             event == "interactionSeen"
             and ix.item

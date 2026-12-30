@@ -29,6 +29,7 @@ def _default_log_level() -> str:
     return "WARNING" if _is_deployed_environment() else "INFO"
 
 
+# Known bug, api#706: this format drops everything passed as ``extra=``.
 logging.basicConfig(
     level=os.environ.get("GE_LOG_LEVEL", _default_log_level()).upper(),
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",

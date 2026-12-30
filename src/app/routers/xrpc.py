@@ -1,12 +1,18 @@
 """XRPC endpoints for AT Protocol Feed Generator.
 
-Implements the two endpoints required by the AT Protocol Feed Generator spec:
+Implements the endpoints of the AT Protocol Feed Generator spec:
+
+  GET /.well-known/did.json
+      The DID document that tells Bluesky where this service is.
 
   GET /xrpc/app.bsky.feed.describeFeedGenerator
       Declares the feeds this server provides.
 
   GET /xrpc/app.bsky.feed.getFeedSkeleton
       Returns a feed skeleton (ordered list of AT URIs) for a given feed.
+
+  POST /xrpc/app.bsky.feed.sendInteractions
+      Records what users did with the posts we served.
 
 See: https://docs.bsky.app/docs/starter-templates/custom-feeds
 """
@@ -985,6 +991,9 @@ async def get_feed_skeleton(
             # Generated up front so it can key the debug record too.
             request_id = uuid.uuid4().hex
 
+            # Known bug, api#707: the survey and the favorite video below don't check
+            # that this is a first page, so an expired cursor can show them mid-scroll.
+            #
             # Survey eligibility needs the user's feed-activity document. It does not
             # depend on the pipeline, so read it while the pipeline runs.
             feed_activity_task: asyncio.Task[FeedActivityDocument | None] | None = None
