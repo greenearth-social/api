@@ -1,8 +1,9 @@
 # Feed Generator (AT Protocol)
 
-The API serves as an AT Protocol feed generator, implementing the
-`app.bsky.feed.describeFeedGenerator` and `app.bsky.feed.getFeedSkeleton`
-XRPC endpoints.
+The API serves as an AT Protocol feed generator. It implements the
+`app.bsky.feed.describeFeedGenerator`, `app.bsky.feed.getFeedSkeleton` and
+`app.bsky.feed.sendInteractions` XRPC endpoints, and serves the DID document at
+`/.well-known/did.json`.
 
 ## Available Feeds
 

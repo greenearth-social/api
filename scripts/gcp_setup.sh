@@ -784,10 +784,10 @@ setup_bsky_secret() {
     _setup_bsky_secret "$bsky_secret" "$BSKY_APP_PASSWORD" \
         "Bluesky app password" "--bsky-app-password"
 
-    # The notifications account that publishes UX posts (issue #404). Read only by
+    # The notifications account that publishes prod's UX posts (issue #404). Read only by
     # scripts/deploy.sh and scripts/manage_ux_posts.py on a developer machine, never
     # by the running service, so it gets no secretAccessor binding for the runner.
-    # One account serves both environments, hence the fixed -prod name.
+    # Stage publishes its UX posts to Caterpie, hence the fixed -prod name.
     _setup_bsky_secret "bsky-app-password-notify-prod" "$NOTIFY_BSKY_APP_PASSWORD" \
         "Notifications-account app password" "--notify-bsky-app-password"
 }
@@ -915,7 +915,7 @@ check_vpc_connector() {
 
 fetch_elasticsearch_api_key() {
     # Fetch the ES API key from Secret Manager
-    # The key is created by ingex's k8s_recreate_api_key.sh
+    # The key is created by ingex's ingest/scripts/k8s_recreate_api_keys.sh
     # API uses the readonly key since it only needs read access to Elasticsearch
 
     log_info "Fetching Elasticsearch API key from Secret Manager..."
@@ -938,7 +938,7 @@ fetch_elasticsearch_api_key() {
     fi
 
     log_warn "Could not fetch ES API key from Secret Manager."
-    log_warn "Make sure ingex's k8s_recreate_api_key.sh has been run first."
+    log_warn "Make sure ingex's ingest/scripts/k8s_recreate_api_keys.sh has been run first."
     return 1
 }
 

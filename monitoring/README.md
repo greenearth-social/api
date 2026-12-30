@@ -108,10 +108,16 @@ Read a regression off the dashboard as a decision table.
 | Connection-class failures (`status_code=connection` / `error=connection`) spike on ≥2 dependencies at once; backend `took` / server latencies flat | **process-wide client/transport pathology** (event-loop or fd bookkeeping, e.g. uvloop fd race) | row 3 dependency-failure chart |
 | `freshness_sec` ↑ during serving load test | **serving load starving ingest (shared ES)** | row 6 |
 
-The last two rows are deliberately separable: one dependency queuing
+The two rows before the last are deliberately separable: one dependency queuing
 client-side against a flat backend is a pool problem for that dependency;
 several dependencies failing on `connection` at the same instant, with every
 backend flat, is a process-wide transport problem.
+
+inference-service does not emit `inference.predict.duration_ms` yet
+([inference-service#26](https://github.com/greenearth-social/inference-service/pull/26)
+adds it). Until it does, that series is empty and the two rows that use it cannot be
+told apart from this dashboard.
+
 ## Baseline threshold lines
 
 These are **chart annotations, not alert policies** — reference lines that let

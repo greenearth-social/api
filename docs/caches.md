@@ -34,7 +34,7 @@ All policies share the stored history and a 30-second transactional Firestore
 refresh lease, so API instances do not duplicate stale-refresh Elasticsearch
 work. A failed refresh releases the lease and sets a 60-second retry cooldown;
 the stale value remains usable until the requesting policy's serving limit or
-the document's stored expiration, whichever comes first. Both policies fetch
+the document's stored expiration, whichever comes first. All policies fetch
 hard cache misses synchronously, but persistence happens in the
 background and is drained during shutdown. Request-path cache reads fail open
 after 500 ms; background writes and lease releases have a separate 5-second
@@ -99,3 +99,19 @@ on.
 repo's `firestore.indexes.json`; without that exemption a deployed write of a
 blob this size is rejected. Deploy the exemption before the API release that
 starts writing it.
+
+## Followed-Users Cache
+
+The `followed_users` and `network_likes` generators need the accounts a user
+follows. Each user has one Firestore document (`followed_users_cache`) with that
+list, so feed requests do not have to fetch it from Bluesky. Only a user without a
+document yet waits for that.
+
+- For users with `precompute_artifacts`, the ingex jetstream ingester appends each
+  follow and unfollow to the document, and the next read applies them. An hourly
+  Cloud Run Job (`src/app/jobs/refresh_followed_users.py`) refreshes old entries.
+- For everyone else, a request serves the stored list and refreshes an old one in
+  the background.
+
+The `GE_FOLLOWS_*` settings are described in [`.env.example`](../.env.example). See
+`src/app/lib/followed_users_cache.py`.

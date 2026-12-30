@@ -48,8 +48,9 @@ LOGGED_OUT_POST_URI: str | None = ux_post_uri(ux_posts.LOGGED_OUT)
 
 
 # Social-radius preset generator weights for your-feed.
-# Index 3 (balanced) matches the default weights defined in the "your-feed"
-# FeedConfig below — keep them in sync when tuning.
+# Index 3 (balanced) is the "your-feed" default below. When tuning it, also change
+# the copies: DEFAULT_SOURCE_WEIGHTS in lib/feed_preferences.py and in the frontend's
+# src/models/feed-preferences.ts.
 SOCIAL_RADIUS_PRESETS: dict[int, list[GeneratorSpec]] = {
     0: [  # Friends — only from people you follow
         *FOLLOWED_USERS_ONLY_GENERATORS,

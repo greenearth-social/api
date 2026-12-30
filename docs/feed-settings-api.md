@@ -18,7 +18,7 @@ curl http://localhost:8000/api/feeds/<request-id> \
   -H "Authorization: Bearer <firebase-id-token>"
 ```
 
-Responses use camelCase — the frontend can consume them directly without mapping.
+Response keys use snake_case.
 
 Authentication uses Firebase ID tokens (`Authorization: Bearer <token>`)
 rather than API keys. The frontend signs in to Firebase with a custom token,
@@ -50,9 +50,10 @@ for a user without a stored prompt state, because the pile can't tell when
 their prompt changed.
 
 Both paths write the same preview cache entry, which records the path, so
-accepting a preview works the same way. `feed.preview.duration_ms` and the
-"Generated settings preview" and "Hydrated settings preview" logs carry the
-path (`full` or `rerank`).
+accepting a preview works the same way. `feed.preview.duration_ms` is labeled
+with the path (`full` or `rerank`). The "Generated settings preview" and "Hydrated
+settings preview" logs also pass it, but the log format drops such extra fields
+([api#706](https://github.com/greenearth-social/api/issues/706)).
 
 Reading a preview back (`GET /api/feeds/previews/{request_id}`) leaves out posts
 by authors the user blocks or is blocked by. A full preview checks every author

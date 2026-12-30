@@ -2,7 +2,8 @@
 
 "UX posts" are the posts we insert into feeds for product reasons rather than because
 they were ranked: the SETTINGS pin at the top of each public feed, the "you must be
-logged in" explainer, and the user-interview survey post. Their content is versioned
+logged in" explainer, the user-interview survey post, and the video on how to
+favorite the feed. Their content is versioned
 in `assets/ux_posts/` as plain text with `[label](url)` markdown links and optional
 native-video assets. `scripts/manage_ux_posts.py` converts the links into Bluesky
 rich-text facets and uploads videos when a managed post declares one.
