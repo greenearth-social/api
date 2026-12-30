@@ -233,6 +233,8 @@ def track_interaction(
     username: str | None = None,
     heavy_ranker_score: float | None = None,
     author_did: str | None = None,
+    contains_images: bool | None = None,
+    contains_video: bool | None = None,
 ) -> None:
     """Capture a Bluesky interaction event.
 
@@ -253,6 +255,8 @@ def track_interaction(
         "feed_name": feed_name,
         "heavy_ranker_score": heavy_ranker_score,
         "author_did": author_did,
+        "contains_images": contains_images,
+        "contains_video": contains_video,
     }
     if item_uri:
         properties["item_uri"] = item_uri

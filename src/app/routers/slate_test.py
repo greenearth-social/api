@@ -472,8 +472,11 @@ def _start_session(n: int = 5, limit: int = 2):
 
 
 class TestCursor:
-    def test_raw_heavy_scores_and_authors_survive_fresh_and_cached_pages(self):
+    def test_post_metadata_survives_fresh_and_cached_pages(self):
         candidates = _candidates("pop", [0.9, 0.8, 0.7, 0.6])
+        candidates[0].contains_images, candidates[0].contains_video = True, False
+        candidates[1].contains_images, candidates[1].contains_video = False, True
+        candidates[2].contains_images, candidates[2].contains_video = False, False
         raw_scores = {"at://pop/0": 0.0, "at://pop/1": 0.25, "at://pop/2": 0.5}
         gen_patch, lookup_patch, _ = _fake_generators(popularity=candidates)
         ranker = AsyncMock()
@@ -517,20 +520,25 @@ class TestCursor:
         assert [item["at_uri"] for item in items] == [
             "at://pop/2", "at://pop/1", "at://pop/3", "at://pop/0"
         ]
-        authors = {candidate.at_uri: candidate.author_did for candidate in candidates}
+        candidates_by_uri = {candidate.at_uri: candidate for candidate in candidates}
         for item in items:
+            candidate = candidates_by_uri[item["at_uri"]]
             payload = decode_feed_context(item["feed_context"])
             assert payload is not None
             assert (payload.did, payload.feed, payload.rid) == (USER_DID, FEED_NAME, data["request_id"])
             assert payload.uri == item["at_uri"]
             assert payload.hrs == raw_scores.get(item["at_uri"])
-            assert payload.adid == authors[item["at_uri"]]
+            assert payload.adid == candidate.author_did
+            assert payload.ci is candidate.contains_images
+            assert payload.cv is candidate.contains_video
             heavy_score = next(
                 model for model in item["model_scores"] if model["name"] == "heavy_ranker"
             )
             assert heavy_score["raw_score"] == payload.hrs
             assert heavy_score["score"] == raw_scores.get(item["at_uri"], 0.25)
             assert item["author_did"] == payload.adid
+            assert item["contains_images"] is payload.ci
+            assert item["contains_video"] is payload.cv
         assert len({item["feed_context"] for item in items}) == len(items)
         assert second.json()["cursor"] is None
         ranker.predict.assert_awaited_once()

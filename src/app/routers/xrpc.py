@@ -754,14 +754,6 @@ def _heavy_ranker_scores_from_items_meta(
     return uri_score_map
 
 
-def _author_dids_from_items_meta(items_meta: list[PipelineItemMeta]) -> dict[str, str | None]:
-    """Build an ``{at_uri: author_did}`` lookup from pipeline metadata.
-
-    Items without an author DID are absent from the result.
-    """
-    return {meta.at_uri: meta.author_did for meta in items_meta if meta.author_did is not None}
-
-
 def _record_similarity_metric(
     page_uris: list[str],
     scores_by_uri: dict[str, float],
@@ -873,6 +865,8 @@ def _make_feed_context(
     load_test: bool = False,
     heavy_ranker_score: float | None = None,
     author_did: str | None = None,
+    contains_images: bool | None = None,
+    contains_video: bool | None = None,
 ) -> str:
     """Build a signed feedContext token for one feed item.
 
@@ -893,6 +887,8 @@ def _make_feed_context(
             lt=load_test,
             hrs=heavy_ranker_score,
             adid=author_did,
+            ci=contains_images,
+            cv=contains_video,
         )
     )
 
@@ -916,7 +912,7 @@ def _skeleton_items(
         return [SkeletonItem(post=uri) for uri in uris]
 
     heavy_ranker_score_by_uri = _heavy_ranker_scores_from_items_meta(items_meta)
-    author_did_by_uri = _author_dids_from_items_meta(items_meta)
+    meta_by_uri = {meta.at_uri: meta for meta in items_meta}
     return [
         SkeletonItem(
             post=uri,
@@ -927,7 +923,9 @@ def _skeleton_items(
                 post_uri=uri,
                 load_test=load_test,
                 heavy_ranker_score=heavy_ranker_score_by_uri.get(uri),
-                author_did=author_did_by_uri.get(uri),
+                author_did=meta_by_uri[uri].author_did if uri in meta_by_uri else None,
+                contains_images=meta_by_uri[uri].contains_images if uri in meta_by_uri else None,
+                contains_video=meta_by_uri[uri].contains_video if uri in meta_by_uri else None,
             ),
         )
         for uri in uris
@@ -1832,6 +1830,8 @@ async def _record_interactions(db, interactions: list[Interaction]) -> None:
             load_test=payload.lt,
             heavy_ranker_score=payload.hrs if metadata_matches else None,
             author_did=payload.adid if metadata_matches else None,
+            contains_images=payload.ci if metadata_matches else None,
+            contains_video=payload.cv if metadata_matches else None,
         )
         docs.append(doc)
 
@@ -1849,6 +1849,8 @@ async def _record_interactions(db, interactions: list[Interaction]) -> None:
                     username=await _handle_for(payload.did),
                     heavy_ranker_score=doc.heavy_ranker_score,
                     author_did=doc.author_did,
+                    contains_images=doc.contains_images,
+                    contains_video=doc.contains_video,
                 )
             except Exception:
                 logger.exception(

@@ -452,6 +452,14 @@ class InteractionDocument(BaseModel):
         default=None,
         description="ATProto DID of the user who authored the item, if known; None when unavailable",
     )
+    contains_images: bool | None = Field(
+        default=None,
+        description="Whether the post contains images."
+    )
+    contains_video: bool | None = Field(
+        default=None,
+        description="Whether the post contains a video."
+    )
 
 
 class FeedDebugUserFeatures(BaseModel):
@@ -745,6 +753,8 @@ class PipelineItemMeta(BaseModel):
     )
     diversification: DiversificationMeta | None = None
     author_did: str | None = Field(default=None, description="Author DID of the post, if available")
+    contains_images: bool | None = Field(default=None)
+    contains_video: bool | None = Field(default=None)
 
 
 class FeedSnapshotDocument(BaseModel):

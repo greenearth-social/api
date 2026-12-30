@@ -54,6 +54,14 @@ class FeedContextPayload(BaseModel):
         description="Post URI that binds the score and author metadata to an interaction item; "
         "None for legacy tokens without this binding.",
     )
+    ci: bool | None = Field(
+        default=None,
+        description="Whether the post contains images."
+    )
+    cv: bool | None = Field(
+        default=None,
+        description="Whether the post contains a video."
+    )
 
 
 def _secret() -> bytes:

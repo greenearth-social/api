@@ -71,13 +71,15 @@ class TestPostMetadataClaims:
     def test_post_metadata_round_trips(self, score):
         post_uri = "at://did:plc:author/app.bsky.feed.post/1"
         token = encode_feed_context(
-            _payload(hrs=score, adid="did:plc:author", uri=post_uri)
+            _payload(hrs=score, adid="did:plc:author", uri=post_uri, ci=True, cv=False)
         )
         decoded = decode_feed_context(token)
         assert decoded is not None
         assert decoded.hrs == score
         assert decoded.adid == "did:plc:author"
         assert decoded.uri == post_uri
+        assert decoded.ci is True
+        assert decoded.cv is False
         assert len(token) < 2000
 
     @pytest.mark.parametrize("metadata", [{}, {"hrs": 0.75, "adid": "did:plc:author"}])
@@ -99,6 +101,8 @@ class TestPostMetadataClaims:
         assert decoded.hrs == metadata.get("hrs")
         assert decoded.adid == metadata.get("adid")
         assert decoded.uri is None
+        assert decoded.ci is None
+        assert decoded.cv is None
 
     @pytest.mark.parametrize("author_did", ["did:plc:author", None])
     def test_missing_metadata_is_nullable_in_signed_payload(self, author_did):
@@ -115,6 +119,8 @@ class TestPostMetadataClaims:
             "hrs": None,
             "adid": author_did,
             "uri": None,
+            "ci": None,
+            "cv": None,
         }
 
 
