@@ -284,6 +284,7 @@ class _FakeGenerator(CandidateGenerator):
         video_only: bool = False,
         exclude_uris: list[str] | None = None,
         max_age_hours: MaxAgeHours = 168,
+        require_rankable: bool = False,
     ) -> CandidateResult:
         self._calls.append(self._name)
         if self.error is not None:

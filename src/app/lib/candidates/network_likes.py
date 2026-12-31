@@ -28,7 +28,8 @@ from .post_features_cache import remember_post_features
 from .utils import (
     CANDIDATE_EMBEDDING_DOCVALUE_FIELDS,
     CANDIDATE_SOURCE_FIELDS,
-    candidate_posts_from_es_response,
+    post_filters,
+    search_candidate_posts,
 )
 
 logger = logging.getLogger(__name__)
@@ -147,6 +148,7 @@ async def fetch_posts_by_uris(
     max_age_hours: MaxAgeHours = MAX_AGE_HOURS,
     *,
     limit: int | None = None,
+    require_rankable: bool = False,
 ) -> tuple[list[CandidatePost], int]:
     """Fetch posts for the supplied URIs, preserving the requested URI order.
 
@@ -158,11 +160,7 @@ async def fetch_posts_by_uris(
     if not at_uris:
         return [], 0
 
-    filters: list[dict] = [
-        {"range": {"created_at": {"gte": f"now-{max_age_hours}h"}}},
-    ]
-    if video_only:
-        filters.append({"term": {"contains_video": True}})
+    filters = post_filters(max_age_hours, video_only, require_rankable)
 
     posts_query: dict = {
         "bool": {
@@ -198,7 +196,10 @@ async def fetch_posts_by_uris(
             "track_total_hits": True,
         }
 
-    resp = await es.search(
+    candidates, total = await search_candidate_posts(
+        es,
+        generator_name=generator_name,
+        require_rankable=require_rankable,
         index="posts_recent",
         op="hydrate",
         query=posts_query,
@@ -207,14 +208,12 @@ async def fetch_posts_by_uris(
         **search_kwargs,
     )
 
-    data = unwrap_es_response(resp)
     exclude_set = set(exclude_uris) if exclude_uris else set()
     candidates_by_uri: dict[str, CandidatePost] = {}
-    for candidate in candidate_posts_from_es_response(resp, generator_name=generator_name):
+    for candidate in candidates:
         if candidate.at_uri and candidate.at_uri not in exclude_set:
             candidates_by_uri[candidate.at_uri] = candidate
 
-    total = (data.get("hits", {}).get("total") or {}).get("value")
     matched = total if isinstance(total, int) else len(candidates_by_uri)
     return [candidates_by_uri[at_uri] for at_uri in at_uris if at_uri in candidates_by_uri], matched
 
@@ -261,6 +260,7 @@ async def network_likes_search(
     video_only: bool = False,
     exclude_uris: list[str] | None = None,
     max_age_hours: MaxAgeHours = MAX_AGE_HOURS,
+    require_rankable: bool = False,
 ) -> list[CandidatePost]:
     """Fetch posts liked by users followed by user_did."""
     candidates, _ = await _network_likes_search_with_reason(
@@ -271,6 +271,7 @@ async def network_likes_search(
         video_only=video_only,
         exclude_uris=exclude_uris,
         max_age_hours=max_age_hours,
+        require_rankable=require_rankable,
     )
     return candidates
 
@@ -283,6 +284,7 @@ async def _network_likes_search_with_reason(
     video_only: bool = False,
     exclude_uris: list[str] | None = None,
     max_age_hours: MaxAgeHours = MAX_AGE_HOURS,
+    require_rankable: bool = False,
 ) -> tuple[list[CandidatePost], str | None]:
     """Fetch network-liked posts and retain a bounded empty-result explanation."""
 
@@ -343,6 +345,7 @@ async def _network_likes_search_with_reason(
             exclude_uris=exclude_uris,
             max_age_hours=max_age_hours,
             limit=num_candidates,
+            require_rankable=require_rankable,
         )
     remember_post_features(hydrated)
 
@@ -380,6 +383,7 @@ class NetworkLikesCandidateGenerator(CandidateGenerator):
         video_only: bool = False,
         exclude_uris: list[str] | None = None,
         max_age_hours: MaxAgeHours = MAX_AGE_HOURS,
+        require_rankable: bool = False,
     ) -> CandidateResult:
         candidates, reason = await _network_likes_search_with_reason(
             es,
@@ -389,6 +393,7 @@ class NetworkLikesCandidateGenerator(CandidateGenerator):
             video_only=video_only,
             exclude_uris=exclude_uris,
             max_age_hours=max_age_hours,
+            require_rankable=require_rankable,
         )
 
         if not candidates:

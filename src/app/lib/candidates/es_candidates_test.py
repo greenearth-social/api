@@ -1,5 +1,7 @@
 """Tests for shared Elasticsearch candidate helpers."""
 
+from unittest.mock import AsyncMock
+
 import pytest
 
 from ..embeddings import MINILM_L12_EMBEDDING_FIELD, MINILM_L12_EMBEDDING_KEY
@@ -31,6 +33,57 @@ class FakeEs:
 
 
 class TestKnnSearchPosts:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("has_more", [True, False])
+    async def test_ranked_search_widens_once_if_blank_posts_fill_top_k(self, has_more):
+        def hit(uri, content):
+            return {
+                "_source": {"at_uri": uri, "content": content},
+                "fields": {MINILM_L12_EMBEDDING_FIELD: [[0.1, 0.2]]},
+            }
+
+        # The first search fills k, but only one hit is usable. A larger k
+        # must preserve that hit without counting it twice.
+        hits = [hit("at://first", "body")]
+        hits.extend(hit(f"at://image/{i}", " \n") for i in range(8))
+        if has_more:
+            hits.append(hit("at://second", "body"))
+        hits.extend(hit(f"at://video/{i}", "") for i in range(50))
+
+        async def search(*, knn, size, **kwargs):
+            assert size == knn["k"] <= knn["num_candidates"]
+            filters = knn["filter"]["bool"]["filter"]
+            assert {"exists": {"field": MINILM_L12_EMBEDDING_FIELD}} in filters
+            return {"hits": {"hits": hits[:size], "total": {"value": size}}}
+
+        es = AsyncMock()
+        es.search.side_effect = search
+        posts = await knn_search_posts(
+            es, [0.1, 0.2], num_candidates=2, search_field=MINILM_L12_EMBEDDING_FIELD,
+            require_rankable=True,
+        )
+
+        assert es.search.await_count == 2
+        assert [p.at_uri for p in posts] == (
+            ["at://first", "at://second"] if has_more else ["at://first"]
+        )
+
+    @pytest.mark.asyncio
+    async def test_ranked_search_skips_missing_vectors_without_retrying_exhausted_index(self):
+        es = FakeEs(responses={"posts_recent": {"hits": {"hits": [
+            {"_source": {"at_uri": "at://bad", "content": "missing vector"}},
+            {
+                "_source": {"at_uri": "at://good", "content": "text"},
+                "fields": {MINILM_L12_EMBEDDING_FIELD: [[0.1, 0.2]]},
+            },
+        ]}}})
+        posts = await knn_search_posts(
+            es, [0.1, 0.2], num_candidates=2, search_field=MINILM_L12_EMBEDDING_FIELD,
+            require_rankable=True,
+        )
+        assert [p.at_uri for p in posts] == ["at://good"]
+        assert len(es.calls) == 1
+
     @pytest.mark.asyncio
     async def test_returns_candidates_with_scores(self):
         es = FakeEs(responses={

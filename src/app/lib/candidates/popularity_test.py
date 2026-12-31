@@ -19,7 +19,7 @@ from ..candidates.popularity_cache import (
     PopularityPool,
     set_popularity_cache,
 )
-from ..embeddings import MINILM_L12_EMBEDDING_KEY
+from ..embeddings import MINILM_L12_EMBEDDING_FIELD, MINILM_L12_EMBEDDING_KEY
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -306,8 +306,11 @@ class StubCache:
         self._pool = pool
         self.calls: list[dict] = []
 
-    async def get_pool(self, *, video_only, max_age_hours, fetch):
-        self.calls.append({"video_only": video_only, "max_age_hours": max_age_hours})
+    async def get_pool(self, *, video_only, max_age_hours, fetch, require_rankable):
+        self.calls.append({
+            "video_only": video_only, "max_age_hours": max_age_hours,
+            "require_rankable": require_rankable,
+        })
         self.fetch = fetch
         if self._pool is None:
             return None
@@ -337,7 +340,35 @@ class TestPopularityGeneratorWithCache:
 
         assert [c.at_uri for c in result.candidates] == [f"at://pool/{i}" for i in range(5)]
         assert es.calls == []
-        assert cache.calls == [{"video_only": False, "max_age_hours": 168}]
+        assert cache.calls == [
+            {"video_only": False, "max_age_hours": 168, "require_rankable": False}
+        ]
+
+    @pytest.mark.asyncio
+    async def test_ranked_pool_refresh_and_fallback_skip_unrankable_posts(
+        self, generator, install_cache
+    ):
+        cache = install_cache([CandidatePost(at_uri="at://seen", content="seen")])
+        hits = [
+            {"_source": {"at_uri": "at://image", "content": "  ", "contains_images": True}},
+            {"_source": {"at_uri": "at://post", "content": "body"}},
+        ]
+        es = FakeEs(responses={"posts_recent": {"hits": {"hits": hits}}})
+
+        result = await generator.generate(
+            es, "did:plc:user1", num_candidates=1, exclude_uris=["at://seen"], require_rankable=True
+        )
+        refreshed = await cache.fetch(1)
+
+        assert cache.calls[0]["require_rankable"]
+        for posts in (result.candidates, refreshed):
+            assert [post.at_uri for post in posts] == ["at://post"]
+            assert posts[0].minilm_l12_embedding is None
+        direct, refresh = [c["query"]["function_score"]["query"]["bool"] for c in es.calls]
+        for query in (direct, refresh):
+            assert {"exists": {"field": MINILM_L12_EMBEDDING_FIELD}} in query["filter"]
+        assert direct["must_not"] == [{"terms": {"at_uri": ["at://seen"]}}]
+        assert "must_not" not in refresh
 
     @pytest.mark.asyncio
     async def test_applies_per_user_exclusions_to_the_shared_pool(self, generator, install_cache):

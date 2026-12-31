@@ -6,7 +6,7 @@ Useful as a simple baseline generator and as a low-correlation fallback.
 
 from ...models import CandidatePost, MaxAgeHours
 from .base import CandidateGenerator, CandidateResult
-from .utils import CANDIDATE_SOURCE_FIELDS, candidate_posts_from_es_response
+from .utils import CANDIDATE_SOURCE_FIELDS, post_filters, search_candidate_posts
 
 
 async def random_posts_search(
@@ -16,18 +16,14 @@ async def random_posts_search(
     video_only: bool = False,
     exclude_uris: list[str] | None = None,
     max_age_hours: MaxAgeHours = 168,
+    require_rankable: bool = False,
 ) -> list[CandidatePost]:
     """Fetch random posts from the ``posts_recent`` index."""
     # Freshness is a strict candidate-post created_at bound. Random infill uses
     # the same bound as primary generation and cannot widen the search.
-    filters: list[dict] = [
-        {"range": {"created_at": {"gte": f"now-{max_age_hours}h"}}},
-    ]
-    if video_only:
-        filters.append({"term": {"contains_video": True}})
+    filters = post_filters(max_age_hours, video_only, require_rankable)
 
-    # Exclusions in the query (not client-side after an overfetch) keep the
-    # fetch size at num_candidates even when a user's seen list is large.
+    # Apply exclusions in ES so the fetch size doesn't grow with the user's history.
     bool_query: dict = {"filter": filters}
     if exclude_uris:
         bool_query["must_not"] = [{"terms": {"at_uri": exclude_uris}}]
@@ -40,7 +36,10 @@ async def random_posts_search(
         }
     }
 
-    resp = await es.search(
+    candidates, _ = await search_candidate_posts(
+        es,
+        generator_name=generator_name,
+        require_rankable=require_rankable,
         index="posts_recent",
         op="random",
         query=query,
@@ -48,7 +47,6 @@ async def random_posts_search(
         _source=CANDIDATE_SOURCE_FIELDS,
     )
 
-    candidates = candidate_posts_from_es_response(resp, generator_name=generator_name)
     if exclude_uris:
         # ES already excluded these; kept as a cheap safety net.
         exclude_set = set(exclude_uris)
@@ -71,6 +69,7 @@ class RandomPostsCandidateGenerator(CandidateGenerator):
         video_only: bool = False,
         exclude_uris: list[str] | None = None,
         max_age_hours: MaxAgeHours = 168,
+        require_rankable: bool = False,
     ) -> CandidateResult:
         candidates = await random_posts_search(
             es,
@@ -79,5 +78,6 @@ class RandomPostsCandidateGenerator(CandidateGenerator):
             video_only=video_only,
             exclude_uris=exclude_uris,
             max_age_hours=max_age_hours,
+            require_rankable=require_rankable,
         )
         return CandidateResult(generator_name=self.name, candidates=candidates)

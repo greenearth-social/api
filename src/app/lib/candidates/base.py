@@ -59,6 +59,7 @@ class CandidateGenerator(ABC):
         video_only: bool = False,
         exclude_uris: list[str] | None = None,
         max_age_hours: MaxAgeHours = 168,
+        require_rankable: bool = False,
     ) -> CandidateResult:
         """Produce candidate posts for the given user.
 
@@ -76,6 +77,9 @@ class CandidateGenerator(ABC):
             AT URIs to exclude from results via an ES ``must_not`` filter.
         max_age_hours:
             Maximum candidate-post age based on ``created_at``.
+        require_rankable:
+            Only count posts with nonblank body text and a MiniLM embedding
+            toward the requested allocation.
 
         Returns
         -------

@@ -110,6 +110,7 @@ class TestLlmQueryVectorCandidateGenerator:
                 video_only=True,
                 exclude_uris=["at://old/1"],
                 max_age_hours=48,
+                require_rankable=True,
             )
 
         knn.assert_awaited_once_with(
@@ -122,6 +123,7 @@ class TestLlmQueryVectorCandidateGenerator:
             exclude_uris=["at://old/1"],
             max_age_hours=48,
             index=POSTS_QUALITY_KNN_INDEX,
+            require_rankable=True,
         )
         assert result.generator_name == GENERATOR_NAME
         assert result.candidates == candidates

@@ -349,6 +349,7 @@ async def test_candidates_are_hydrated_only_when_a_stage_reads_their_features(
 
     assert generate.await_args is not None
     assert generate.await_args.kwargs["hydrate_per_generator"] is hydrates
+    assert generate.await_args.kwargs["require_rankable"] is ranked
 
 
 # --- finish_slate: the post-ranking tail ----------------------------------

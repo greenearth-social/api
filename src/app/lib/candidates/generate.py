@@ -265,6 +265,7 @@ async def run_generate(
     extra_generators: Mapping[str, CandidateGenerator] | None = None,
     feed_name: str,
     hydrate_per_generator: bool = False,
+    require_rankable: bool = False,
 ) -> CandidateGenerateResult:
     """Execute a candidate-generation pipeline described by *request*.
 
@@ -329,6 +330,7 @@ async def run_generate(
                             video_only=request.video_only,
                             exclude_uris=request.exclude_uris or None,
                             max_age_hours=request.max_age_hours,
+                            require_rankable=require_rankable,
                         )
                     ]
             if hydrate_per_generator and results[0].candidates:
@@ -473,6 +475,7 @@ async def run_generate(
                     video_only=request.video_only,
                     exclude_uris=infill_exclude_uris or None,
                     max_age_hours=request.max_age_hours,
+                    require_rankable=require_rankable,
                 )
             if mc := get_metric_collector():
                 if infill_result.status == "not_run":

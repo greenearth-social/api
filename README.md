@@ -1755,8 +1755,9 @@ instance at a time (a transactional lease on the document). A user request never
 waits on a refresh — a stale pool is served while the new one is built. See
 `src/app/lib/candidates/popularity_cache.py`.
 
-There is one document per (freshness window, `video_only`) combination, created
-on demand — real traffic typically populates two or three of them.
+Pools are created on demand for each freshness window and `video_only` setting.
+Ranked slates use separate pools with a `-rankable` suffix so only posts with a
+MiniLM embedding and nonblank body text can fill their popularity allocation.
 
 | Variable | Default | What it controls |
 |---|---|---|

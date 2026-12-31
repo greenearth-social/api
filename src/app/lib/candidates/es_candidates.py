@@ -8,7 +8,8 @@ from ..elasticsearch import POSTS_KNN_INDEX
 from .utils import (
     CANDIDATE_EMBEDDING_DOCVALUE_FIELDS,
     CANDIDATE_SOURCE_FIELDS,
-    candidate_posts_from_es_response,
+    post_filters,
+    search_candidate_posts,
 )
 from ..telemetry import timed
 
@@ -27,6 +28,7 @@ async def knn_search_posts(
     min_like_count: int | None = None,
     max_age_hours: int = 168,
     index: str = POSTS_KNN_INDEX,
+    require_rankable: bool = False,
 ) -> list[CandidatePost]:
     """Run a kNN search against a posts index and return candidate posts.
 
@@ -53,11 +55,7 @@ async def knn_search_posts(
     """
     # Freshness filters returned candidate posts only. Actual availability can
     # be shorter when posts_recent retains less data than the requested bound.
-    filters: list[dict] = [
-        {"range": {"created_at": {"gte": f"now-{max_age_hours}h"}}},
-    ]
-    if video_only:
-        filters.append({"term": {"contains_video": True}})
+    filters = post_filters(max_age_hours, video_only, require_rankable)
 
     if ge_post_embedding_model_uuid:
         filters.append({"term": {"ge_post_embedding_model_uuid": ge_post_embedding_model_uuid}})
@@ -73,7 +71,7 @@ async def knn_search_posts(
         "field": search_field,
         "query_vector": query_vector,
         "k": num_candidates,
-        "num_candidates": max(100, num_candidates * 10),
+        "num_candidates": min(10_000, max(100, num_candidates * 10)),
     }
     if filters or must_not:
         knn_clause["filter"] = {
@@ -89,14 +87,16 @@ async def knn_search_posts(
         index=index,
         num_candidates=num_candidates,
     ):
-        resp = await es.search(
+        candidates, _ = await search_candidate_posts(
+            es,
+            generator_name=generator_name,
+            require_rankable=require_rankable,
             index=index,
             op="knn",
             knn=knn_clause,
             size=num_candidates,
             _source=CANDIDATE_SOURCE_FIELDS,
-            # The hits are exactly the candidates, so fetching their embeddings
-            # here saves the ranker's hydration lookup. (Politics scores still
+            # Fetching embeddings here saves the ranker's lookup. (Politics scores still
             # come from hydration: the quality index has no topic_scores.)
             docvalue_fields=CANDIDATE_EMBEDDING_DOCVALUE_FIELDS,
             # Callers abandon this search after a few seconds (the candidate
@@ -106,4 +106,4 @@ async def knn_search_posts(
             request_timeout=10,
         )
 
-    return candidate_posts_from_es_response(resp, generator_name=generator_name)
+    return candidates

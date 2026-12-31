@@ -21,9 +21,11 @@ from __future__ import annotations
 import logging
 
 from ...models import EXTERNAL_GENERATOR_NAME, ExternalCandidate, MaxAgeHours
+from ..elasticsearch import post_has_embedding_source, unwrap_es_response
+from ..embeddings import MINILM_L12_EMBEDDING_FIELD
 from ..telemetry import timed
 from .base import CandidateGenerator, CandidateResult
-from .utils import CANDIDATE_SOURCE_FIELDS, candidate_posts_from_es_response
+from .utils import CANDIDATE_SOURCE_FIELDS, candidate_post_from_hit
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +63,7 @@ class SuppliedCandidatesGenerator(CandidateGenerator):
         video_only: bool = False,
         exclude_uris: list[str] | None = None,
         max_age_hours: MaxAgeHours = 168,
+        require_rankable: bool = False,
     ) -> CandidateResult:
         # max_age_hours is deliberately not applied: anything still in the
         # recent-posts index is recent enough, and the caller chose these.
@@ -72,31 +75,45 @@ class SuppliedCandidatesGenerator(CandidateGenerator):
             )
 
         uris = [c.at_uri for c in wanted]
+        query: dict = {"terms": {"at_uri": uris}}
+        if require_rankable:
+            # A named optional clause distinguishes missing vectors from unknown
+            # URIs without downloading vectors for the entire supplied list.
+            query = {"bool": {
+                "filter": [query],
+                "should": [{"exists": {"field": MINILM_L12_EMBEDDING_FIELD, "_name": "minilm"}}],
+            }}
         async with timed(logger, "es_supplied_candidates", n_uris=len(uris)):
             resp = await es.search(
                 index=SUPPLIED_CANDIDATES_INDEX,
                 op="supplied",
-                query={"terms": {"at_uri": uris}},
+                query=query,
                 size=len(uris),
                 _source=CANDIDATE_SOURCE_FIELDS,
             )
-        found = {
-            post.at_uri: post
-            for post in candidate_posts_from_es_response(resp, generator_name=self.name)
-            if post.at_uri
-        }
+        hits = unwrap_es_response(resp).get("hits", {}).get("hits", [])
+        found = {hit["_source"]["at_uri"]: hit for hit in hits}
 
         posts = []
+        empty_reason = "not_in_index" if not found else "video_only_excluded"
         for candidate in wanted:
-            post = found.get(candidate.at_uri)
-            if post is None:
+            hit = found.get(candidate.at_uri)
+            if hit is None:
                 continue
-            if video_only and not post.contains_video:
+            if video_only and not hit["_source"].get("contains_video"):
+                continue
+            if require_rankable and (
+                "minilm" not in hit.get("matched_queries", [])
+                or not post_has_embedding_source(hit["_source"])
+            ):
+                empty_reason = "missing_embedding"
                 continue
             # A terms query's _score is meaningless; the caller's score is the
             # generator score for this post.
+            post = candidate_post_from_hit(hit, generator_name=self.name)
             posts.append(post.model_copy(update={"score": candidate.score}))
-        posts = posts[:num_candidates]
+            if len(posts) == num_candidates:
+                break
 
         if len(found) < len(wanted):
             logger.info(
@@ -108,8 +125,7 @@ class SuppliedCandidatesGenerator(CandidateGenerator):
                 },
             )
         if not posts:
-            reason = "not_in_index" if not found else "video_only_excluded"
             return CandidateResult(
-                generator_name=self.name, candidates=[], status="empty", reason=reason
+                generator_name=self.name, candidates=[], status="empty", reason=empty_reason
             )
         return CandidateResult(generator_name=self.name, candidates=posts)

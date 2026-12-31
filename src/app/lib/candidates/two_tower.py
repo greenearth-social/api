@@ -102,6 +102,7 @@ class TwoTowerCandidateGenerator(CandidateGenerator):
         video_only: bool = False,
         exclude_uris: list[str] | None = None,
         max_age_hours: MaxAgeHours = 168,
+        require_rankable: bool = False,
     ) -> CandidateResult:
         prior = get_average_user_embedding()
         fallback_reason = None
@@ -282,6 +283,7 @@ class TwoTowerCandidateGenerator(CandidateGenerator):
                 min_like_count=min_like_count,
                 max_age_hours=max_age_hours,
                 index=resolved_index,
+                require_rankable=require_rankable,
             )
 
         logger.info(

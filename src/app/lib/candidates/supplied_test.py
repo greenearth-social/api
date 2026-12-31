@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from ...models import ExternalCandidate
+from ..embeddings import MINILM_L12_EMBEDDING_FIELD
 from .supplied import SUPPLIED_CANDIDATES_INDEX, SuppliedCandidatesGenerator
 
 
@@ -59,6 +60,53 @@ async def test_keeps_caller_order_and_score_drops_unknown_uris():
         "terms": {"at_uri": ["at://a/post/1", "at://a/post/missing", "at://a/post/2"]}
     }
     assert kwargs["size"] == 3
+    assert "docvalue_fields" not in kwargs
+
+
+@pytest.mark.asyncio
+async def test_ranked_allocation_skips_blank_bodies_and_missing_vectors_in_caller_order():
+    supplied = [ExternalCandidate(at_uri=f"at://a/post/{i}", score=i) for i in range(5)]
+    gen = SuppliedCandidatesGenerator(supplied)
+    hits = [_hit(c.at_uri) for c in supplied]
+    hits[0]["_source"]["content"] = "   "
+    for i in (0, 2, 3, 4):
+        hits[i]["matched_queries"] = ["minilm"]
+    es = AsyncMock()
+    es.search.return_value = {"hits": {"hits": hits[::-1]}}
+
+    result = await gen.generate(es, "did:plc:user", num_candidates=2, require_rankable=True)
+
+    assert [(c.at_uri, c.score) for c in result.candidates] == [
+        ("at://a/post/2", 2.0),
+        ("at://a/post/3", 3.0),
+    ]
+    kwargs = es.search.await_args.kwargs
+    assert "docvalue_fields" not in kwargs
+    assert kwargs["query"]["bool"]["should"] == [
+        {"exists": {"field": MINILM_L12_EMBEDDING_FIELD, "_name": "minilm"}}
+    ]
+
+    unranked = await gen.generate(es, "did:plc:user", num_candidates=2)
+    assert [c.at_uri for c in unranked.candidates] == ["at://a/post/0", "at://a/post/1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("hits", "reason"),
+    [
+        ([], "not_in_index"),
+        ([("at://a/post/1", False)], "video_only_excluded"),
+        ([("at://a/post/1", True)], "missing_embedding"),
+    ],
+)
+async def test_ranked_empty_distinguishes_missing_embedding_from_other_filters(hits, reason):
+    gen = SuppliedCandidatesGenerator([ExternalCandidate(at_uri="at://a/post/1")])
+    es = _es_returning(*hits)
+
+    result = await gen.generate(es, "did:plc:user", video_only=True, require_rankable=True)
+
+    assert result.status == "empty"
+    assert result.reason == reason
 
 
 @pytest.mark.asyncio

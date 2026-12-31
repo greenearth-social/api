@@ -308,6 +308,20 @@ class TestGetPool:
 
         assert doc_ref.get.await_count == 2
 
+    @pytest.mark.asyncio
+    async def test_ranked_requests_do_not_reuse_unfiltered_pools(self):
+        cache, doc_ref = _cache()
+        cache._local["168h"] = _local_entry(_candidates(1), age_seconds=5)
+        doc_ref.get.return_value = _snapshot(_document(_candidates(1, prefix="at://rankable/")))
+
+        pool = await cache.get_pool(
+            video_only=False, max_age_hours=168, fetch=AsyncMock(), require_rankable=True
+        )
+
+        assert pool is not None
+        assert pool.candidates[0].at_uri == "at://rankable/0"
+        _db_of(cache).collection.return_value.document.assert_called_once_with("168h-rankable")
+
 
 # ---------------------------------------------------------------------------
 # Refresh single-flighting

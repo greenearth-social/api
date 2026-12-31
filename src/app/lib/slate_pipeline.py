@@ -200,6 +200,9 @@ async def run_ranking_pipeline(
                 # stage reads what it loads (e.g. BridgEU's DA feed: external
                 # candidates, no rankers, no MMR).
                 hydrate_per_generator=slate.needs_post_features,
+                # MMR alone can use posts without embeddings. Only a ranker
+                # requires every generator to fill its allocation with usable ones.
+                require_rankable=slate.rank_request_template is not None,
             )
         candidates = result.candidates
 

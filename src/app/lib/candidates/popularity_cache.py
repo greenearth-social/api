@@ -100,14 +100,16 @@ def lease_seconds() -> int:
 _CANDIDATES_ADAPTER = TypeAdapter(list[CandidatePost])
 
 
-def pool_key(*, video_only: bool, max_age_hours: MaxAgeHours) -> str:
+def pool_key(
+    *, video_only: bool, max_age_hours: MaxAgeHours, require_rankable: bool = False
+) -> str:
     """Document ID for a pool.
 
-    Both inputs change the Elasticsearch query — ``max_age_hours`` sets the
-    hard window *and* scales the recency decay — so each combination needs its
-    own pool. Only the combinations real traffic asks for are ever populated.
+    Ranked feeds need their own pool because cached posts omit vectors and
+    an unfiltered pool cannot tell us which posts have embeddings in the index.
     """
-    return f"{max_age_hours}h{'-video' if video_only else ''}"
+    key = f"{max_age_hours}h{'-video' if video_only else ''}"
+    return f"{key}-rankable" if require_rankable else key
 
 
 def serialize_pool(candidates: list[CandidatePost]) -> bytes:
@@ -191,6 +193,7 @@ class PopularityCache:
         video_only: bool,
         max_age_hours: MaxAgeHours,
         fetch: PoolFetcher,
+        require_rankable: bool = False,
     ) -> PopularityPool | None:
         """Return the cached pool, refreshing it in the background if stale.
 
@@ -199,7 +202,9 @@ class PopularityCache:
         raises: a cache that is down must degrade to the uncached path rather
         than break feed serving.
         """
-        key = pool_key(video_only=video_only, max_age_hours=max_age_hours)
+        key = pool_key(
+            video_only=video_only, max_age_hours=max_age_hours, require_rankable=require_rankable
+        )
         ttl = ttl_seconds()
 
         pool = self._local_get(key, ttl)

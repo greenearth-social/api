@@ -555,6 +555,7 @@ async def test_forwards_all_retrieval_options(generator, dependencies, fresh_hou
         video_only=True,
         exclude_uris=["at://seen/1"],
         max_age_hours=fresh_hours,
+        require_rankable=True,
     )
     dependencies.knn.assert_awaited_once_with(
         es,
@@ -568,6 +569,7 @@ async def test_forwards_all_retrieval_options(generator, dependencies, fresh_hou
         min_like_count=None,
         max_age_hours=fresh_hours,
         index=POSTS_QUALITY_KNN_INDEX,
+        require_rankable=True,
     )
     assert result.candidates == dependencies.knn.return_value
 

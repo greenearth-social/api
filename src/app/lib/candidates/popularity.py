@@ -21,7 +21,7 @@ import logging
 from ...models import CandidatePost, MaxAgeHours
 from .base import CandidateGenerator, CandidateResult
 from .popularity_cache import get_popularity_cache, pool_size
-from .utils import CANDIDATE_SOURCE_FIELDS, candidate_posts_from_es_response
+from .utils import CANDIDATE_SOURCE_FIELDS, post_filters, search_candidate_posts
 from ..metrics import get_metric_collector
 from ..telemetry import timed
 
@@ -61,20 +61,17 @@ async def popularity_search(
     video_only: bool = False,
     exclude_uris: list[str] | None = None,
     max_age_hours: MaxAgeHours = 168,
+    require_rankable: bool = False,
 ) -> list[CandidatePost]:
     """Run a function_score query combining recency and like_count."""
 
     # Freshness applies to candidate post created_at. Scaling the Gaussian with
     # the hard window keeps wider presets meaningful rather than scoring their
     # oldest eligible posts effectively at zero.
-    filters: list[dict] = [
-        {"range": {"created_at": {"gte": f"now-{max_age_hours}h"}}},
-    ]
-    if video_only:
-        filters.append({"term": {"contains_video": True}})
+    filters = post_filters(max_age_hours, video_only, require_rankable)
 
-    # Exclusions go into the query as must_not so we can fetch exactly
-    # num_candidates docs. The previous approach — overfetching
+    # Exclusions go into the query as must_not so the size of the exclusion
+    # list doesn't affect the fetch size. The previous approach — overfetching
     # num_candidates + len(exclude_uris) and filtering client-side — made
     # fetch sizes balloon to ~2000 as a user's seen-post list grew, which
     # dominated query cost (fetch phase + response payload).
@@ -119,7 +116,10 @@ async def popularity_search(
     }
 
     async with timed(logger, "es_popularity", num_candidates=num_candidates):
-        resp = await es.search(
+        candidates, _ = await search_candidate_posts(
+            es,
+            generator_name=generator_name,
+            require_rankable=require_rankable,
             index="posts_recent",
             op="popularity",
             query=query,
@@ -127,7 +127,6 @@ async def popularity_search(
             _source=CANDIDATE_SOURCE_FIELDS,
         )
 
-    candidates = candidate_posts_from_es_response(resp, generator_name=generator_name)
     if exclude_uris:
         # ES already excluded these; kept as a cheap safety net.
         exclude_set = set(exclude_uris)
@@ -198,6 +197,7 @@ class PopularityCandidateGenerator(CandidateGenerator):
         video_only: bool = False,
         exclude_uris: list[str] | None = None,
         max_age_hours: MaxAgeHours = 168,
+        require_rankable: bool = False,
     ) -> CandidateResult:
         cache = get_popularity_cache()
         if cache is not None:
@@ -205,20 +205,20 @@ class PopularityCandidateGenerator(CandidateGenerator):
                 # No exclusions: the pool is shared by every user.
                 return await popularity_search(
                     es, size, generator_name=self.name, video_only=video_only,
-                    max_age_hours=max_age_hours,
+                    max_age_hours=max_age_hours, require_rankable=require_rankable,
                 )
 
             pool = await cache.get_pool(
-                video_only=video_only, max_age_hours=max_age_hours, fetch=fetch_pool
+                video_only=video_only, max_age_hours=max_age_hours, fetch=fetch_pool,
+                require_rankable=require_rankable,
             )
             if pool is not None:
                 candidates = take_from_pool(pool.candidates, exclude_uris, num_candidates)
-                # A pool that came back short of the size we asked for holds
-                # every eligible post there is, so a direct query can't beat
-                # it. Short of that, coming up empty-handed means this user's
-                # exclusions ate the pool — query directly rather than
-                # short-change their feed.
-                if len(candidates) >= num_candidates or len(pool.candidates) < pool_size():
+                # Filtering blank bodies can leave a ranked pool short even
+                # when more eligible posts exist beyond the fetched hits.
+                if len(candidates) >= num_candidates or (
+                    len(pool.candidates) < pool_size() and not (require_rankable and exclude_uris)
+                ):
                     return CandidateResult(generator_name=self.name, candidates=candidates)
                 logger.info(
                     "Popularity pool yielded %d/%d after exclusions; querying directly",
@@ -234,5 +234,6 @@ class PopularityCandidateGenerator(CandidateGenerator):
         candidates = await popularity_search(
             es, num_candidates, generator_name=self.name, video_only=video_only,
             exclude_uris=exclude_uris, max_age_hours=max_age_hours,
+            require_rankable=require_rankable,
         )
         return CandidateResult(generator_name=self.name, candidates=candidates)

@@ -12,7 +12,7 @@ from ..candidates.network_likes import (
     liked_post_scan_size,
     network_likes_search,
 )
-from ..embeddings import MINILM_L12_EMBEDDING_KEY
+from ..embeddings import MINILM_L12_EMBEDDING_FIELD, MINILM_L12_EMBEDDING_KEY
 
 
 @pytest.fixture
@@ -319,6 +319,28 @@ class TestFetchPostsByUris:
 
 
 class TestNetworkLikesSearch:
+    @pytest.mark.asyncio
+    async def test_ranked_likes_keep_search_order_after_skipping_blank_posts(self, monkeypatch):
+        stub_followed_dids(monkeypatch, ["did:plc:follow1"])
+        uris = ["at://blank", "at://first", "at://second", "at://extra"]
+        posts = {uri: post_hit(uri) for uri in uris}
+        posts["at://blank"]["_source"]["content"] = "  "
+        es = FakeEs(
+            likes=likes_response([like_hit(uri, i) for i, uri in enumerate(uris)]),
+            posts_by_uri=posts,
+            posts_return_order=uris[::-1],
+        )
+
+        result = await NetworkLikesCandidateGenerator().generate(
+            es, "did:plc:user1", num_candidates=2, require_rankable=True
+        )
+
+        assert [post.at_uri for post in result.candidates] == ["at://first", "at://second"]
+        likes, hydration = es.calls
+        exists = {"exists": {"field": MINILM_L12_EMBEDDING_FIELD}}
+        assert exists not in likes["query"]["bool"]["filter"]
+        assert exists in hydration["query"]["bool"]["filter"]
+
     @pytest.mark.asyncio
     async def test_uses_one_likes_and_one_hydrate_call_and_scores_by_like_count(
         self,

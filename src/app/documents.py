@@ -795,8 +795,8 @@ class FeedSnapshotDocument(BaseModel):
 class PopularityCacheDocument(BaseModel):
     """A shared pool of popularity candidates, cached for every user.
 
-    One document per (freshness window, video_only) combination in the
-    ``popularity_cache`` collection; the document ID is that combination
+    One document per (freshness window, video_only, require_rankable) combination
+    in the ``popularity_cache`` collection. The document ID encodes that combination
     (see ``lib.candidates.popularity_cache.pool_key``).
 
     ``payload`` holds the whole candidate pool as one opaque blob rather than

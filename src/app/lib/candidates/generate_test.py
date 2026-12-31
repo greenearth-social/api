@@ -16,7 +16,7 @@ from ..candidates.base import CandidateGenerator, CandidateResult
 from ..candidates.generate import GeneratorError, run_generate
 from ..candidates.llm_query_vector import LlmQueryVectorCandidateGenerator
 from ..config import set_fail_fast_for_request
-from ..embeddings import decode_float32_b64, encode_float32_b64
+from ..embeddings import MINILM_L12_EMBEDDING_FIELD, decode_float32_b64, encode_float32_b64
 from ..feed_debug import FeedDebugRecorder, feed_debug_scope
 from ..metrics import MetricCollector, set_metric_collector
 from ..pipeline_context import (
@@ -47,6 +47,7 @@ class _HangingGenerator(CandidateGenerator):
         video_only=False,
         exclude_uris=None,
         max_age_hours=168,
+        require_rankable=False,
     ):
         await asyncio.sleep(9999)
         raise AssertionError("unreachable")
@@ -69,6 +70,7 @@ class _FailingGenerator(CandidateGenerator):
         video_only=False,
         exclude_uris=None,
         max_age_hours=168,
+        require_rankable=False,
     ):
         raise self._exc
 
@@ -89,6 +91,7 @@ class _EmptyGenerator(CandidateGenerator):
         video_only=False,
         exclude_uris=None,
         max_age_hours=168,
+        require_rankable=False,
     ):
         return CandidateResult(generator_name=self.name, candidates=[])
 
@@ -111,6 +114,7 @@ class _StaticGenerator(CandidateGenerator):
         video_only=False,
         exclude_uris=None,
         max_age_hours=168,
+        require_rankable=False,
     ):
         self.calls.append(
             {
@@ -143,6 +147,7 @@ class _FailThenReturnGenerator(CandidateGenerator):
         video_only=False,
         exclude_uris=None,
         max_age_hours=168,
+        require_rankable=False,
     ):
         self.calls += 1
         if self.calls == 1:
@@ -1034,6 +1039,7 @@ class _FakeGenerator(CandidateGenerator):
         video_only=False,
         exclude_uris=None,
         max_age_hours=168,
+        require_rankable=False,
     ):
         if self._fail:
             raise self._cause
@@ -1170,6 +1176,7 @@ class _FixedGenerator(CandidateGenerator):
         video_only=False,
         exclude_uris=None,
         max_age_hours=168,
+        require_rankable=False,
     ):
         return CandidateResult(generator_name=self._name, candidates=list(self._candidates))
 
@@ -1491,6 +1498,7 @@ class _UriGenerator(CandidateGenerator):
         video_only=False,
         exclude_uris=None,
         max_age_hours=168,
+        require_rankable=False,
     ):
         self.calls.append({"num_candidates": num_candidates, "exclude_uris": exclude_uris})
         return CandidateResult(
@@ -1633,7 +1641,7 @@ class _SlowGenerator(_FixedGenerator):
         self._release = release
 
     async def generate(self, es, user_did, num_candidates=100, video_only=False,
-                       exclude_uris=None, max_age_hours=168):
+                       exclude_uris=None, max_age_hours=168, require_rankable=False):
         await asyncio.wait_for(self._release.wait(), timeout=2)
         return await super().generate(es, user_did)
 
@@ -1697,6 +1705,43 @@ class TestPostFeaturesCacheInHydration:
 
         assert fetch.calls == []
         assert result == [candidate]
+
+
+@pytest.mark.asyncio
+async def test_ranked_primary_and_infill_skip_blank_posts_before_allocation(monkeypatch):
+    async def follows(user_did):
+        return ["did:plc:followed"]
+
+    monkeypatch.setattr("app.lib.candidates.followed_users.get_followed_dids_cached", follows)
+    vector = {MINILM_L12_EMBEDDING_FIELD: [[0.1, 0.2]]}
+    blank = {"_source": {"at_uri": "at://blank", "content": " \t"}, "fields": vector}
+    followed = {"_source": {"at_uri": "at://followed", "content": "body"}, "fields": vector}
+    random = {"_source": {"at_uri": "at://random", "content": "body"}}
+    es = AsyncMock()
+    es.search.side_effect = [
+        {"hits": {"hits": [blank, followed]}},
+        {"hits": {"hits": [blank, random]}},
+    ]
+    fetch = AsyncMock(return_value=[("at://random", [0.1, 0.2], 0.5)])
+    monkeypatch.setattr(generate_module, "fetch_post_embeddings_and_politics_scores", fetch)
+
+    result = await run_generate(
+        _make_request("followed_users", num_candidates=2, infill="random_posts"),
+        es,
+        feed_name="your-feed",
+        hydrate_per_generator=True,
+        require_rankable=True,
+    )
+
+    assert [c.at_uri for c in result.candidates] == ["at://followed", "at://random"]
+    assert all(c.minilm_l12_embedding for c in result.candidates)
+    primary, infill = [call.kwargs["query"] for call in es.search.await_args_list]
+    exists = {"exists": {"field": MINILM_L12_EMBEDDING_FIELD}}
+    assert exists in primary["bool"]["filter"]
+    infill_query = infill["function_score"]["query"]["bool"]
+    assert exists in infill_query["filter"]
+    assert infill_query["must_not"] == [{"terms": {"at_uri": ["at://followed"]}}]
+    fetch.assert_awaited_once_with(es, ["at://random"], index="posts_recent")
 
 
 class TestPerGeneratorHydration:

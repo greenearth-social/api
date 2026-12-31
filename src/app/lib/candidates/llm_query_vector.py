@@ -55,6 +55,7 @@ class LlmQueryVectorCandidateGenerator(CandidateGenerator):
         video_only: bool = False,
         exclude_uris: list[str] | None = None,
         max_age_hours: MaxAgeHours = 168,
+        require_rankable: bool = False,
     ) -> CandidateResult:
         db = get_llm_query_vector_db()
         if db is None:
@@ -84,6 +85,7 @@ class LlmQueryVectorCandidateGenerator(CandidateGenerator):
             exclude_uris=exclude_uris,
             max_age_hours=max_age_hours,
             index=POSTS_QUALITY_KNN_INDEX,
+            require_rankable=require_rankable,
         )
 
         reason = None
