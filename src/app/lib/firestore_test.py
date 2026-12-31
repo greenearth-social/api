@@ -1461,15 +1461,15 @@ class TestGetRecentSeenUris:
     @pytest.mark.asyncio
     async def test_unions_buckets_newest_first_and_dedups(self):
         buckets = [
-            _mock_bucket("2026-06-01", ["at://a", "at://b"]),
-            _mock_bucket("2026-06-02", ["at://b", "at://c"]),
+            _mock_bucket("2026-06-01", ["at://a", "at://b", "at://c"]),
+            _mock_bucket("2026-06-02", ["at://c", "at://d"]),
         ]
         db, query = _mock_seen_posts_query_client(buckets)
 
-        uris = await get_recent_seen_uris(db, USER_DID)
+        uris = await get_recent_seen_uris(db, USER_DID, max_uris=3)
 
-        # Newest bucket first, duplicate "at://b" collapsed.
-        assert uris == ["at://b", "at://c", "at://a"]
+        # The duplicate in the older bucket doesn't consume the last slot.
+        assert uris == ["at://d", "at://c", "at://b"]
         # Query filters on a future expiry.
         seen_posts = db.collection.return_value.document.return_value.collection
         where_args = seen_posts.return_value.where.call_args[0]
@@ -1484,9 +1484,7 @@ class TestGetRecentSeenUris:
 
         uris = await get_recent_seen_uris(db, USER_DID, max_uris=1000)
 
-        assert len(uris) == 1000
-        assert uris[0] == "at://post/0"
-        assert uris[-1] == "at://post/999"
+        assert uris == list(reversed(many[-1000:]))
 
     @pytest.mark.asyncio
     async def test_reads_load_test_suffixed_buckets_too(self):
@@ -1552,7 +1550,7 @@ class TestDiscardedPosts:
 
         uris = await get_recent_discarded_uris(db, USER_DID)
 
-        assert uris == ["at://b", "at://c", "at://a"]
+        assert uris == ["at://c", "at://b", "at://a"]
         db.collection.return_value.document.return_value.collection.assert_called_with(
             DISCARDED_POSTS_COLLECTION
         )
@@ -1565,7 +1563,7 @@ class TestDiscardedPosts:
 
         uris = await get_recent_discarded_uris(db, USER_DID, max_uris=1000)
 
-        assert len(uris) == 1000
+        assert uris == list(reversed(many[-1000:]))
 
 
 # ---------------------------------------------------------------------------
