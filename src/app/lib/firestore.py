@@ -1134,9 +1134,9 @@ async def _get_recent_bucket_uris(
 
     Reads the non-expired daily buckets (filtering on ``expires_at`` so buckets
     not yet reaped by TTL are still excluded once stale) and walks them
-    newest-first, collecting URIs until ``max_uris`` is reached.  Within a day
-    ``ArrayUnion`` preserves append order, so the result is roughly the most
-    recent URIs.
+    newest-first, collecting URIs until ``max_uris`` is reached. Within each
+    bucket, read in reverse append order so the newest additions take priority.
+    ``ArrayUnion`` leaves repeat URIs in their original positions.
     """
     now = datetime.now(UTC)
     query = (
@@ -1154,7 +1154,7 @@ async def _get_recent_bucket_uris(
     seen: set[str] = set()
     for doc in buckets:
         data = doc.to_dict() or {}
-        for uri in data.get("post_uris", []):
+        for uri in reversed(data.get("post_uris", [])):
             if uri in seen:
                 continue
             seen.add(uri)
